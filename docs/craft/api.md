@@ -318,6 +318,12 @@ auto vol = co_await hb->create_volume(std::move(info));
 3. `create_volume` returns once the entry committed and the receiver created its replica; the other members
    create theirs as they apply it. `get_volume` returns each member's replica on that member.
 
+As `CreateVolume` reaches a member, before it commits, the member checks whether its devices have room for the
+replica, as the allocation will: the volume's data chunks free on one device, and its index chunks. If not, it logs a
+warning, nothing more. A member whose own create then fails, out of space for instance, stays without a replica: the
+partition runs on the other two until a partition move replaces it (see [Members without a
+replica](#members-without-a-replica)).
+
 If a create that formed the group fails, or nothing commits within `craft_create_volume_timeout_ms` (default 30s), it
 destroys the group again: a member that already created its replica removes it when the group is destroyed. The page
 size must be 4096, the node's data block size, the volume size a positive multiple of it, the name at most 99 bytes
@@ -330,9 +336,88 @@ into, or destroys, a group of the volume that it didn't form, and fails with `op
 concurrent create on another member installs here, or one that outlived an earlier create without a replica on this
 member (the member crashed before the rollback, or its own create failed), which stays until it is destroyed.
 
-A restart reopens each replica's journal and reattaches its `CraftReplDev` (the partition's CRAFT state itself
-is not recovered yet). A replica whose group is gone is removed. The legacy `async_read` / `async_write` /
-`async_unmap` and `remove_volume` return `operation_not_supported` on a CRAFT volume.
+The legacy `async_read` / `async_write` / `async_unmap` and `remove_volume` return `operation_not_supported` on a CRAFT
+volume. What follows a create, a restart included, is next.
+
+---
+
+## A CRAFT partition's lifecycle
+
+### What a partition keeps on disk
+
+- Its replica: the volume's superblock and data chunks, its index table, and its CRAFT journal, a log store of its own.
+- Its state record, a `CraftState` meta block: the session (term and client token), the last RAFT entry applied, the
+  durable commit frontier (the highest slot a completed checkpoint covers in the index), the highest Sync watermark,
+  every Empty verdict, every login that took effect with its watermark, and the RAFT entries committed but not applied
+  yet. It is written ahead of what depends on it: a login's session before the session is admitted, a verdict or a
+  login before any block it voids or drops is freed, the frontier once the checkpoint covering it completes. A
+  checkpoint saves every record before HomeStore records its own progress.
+- Its group's last RAFT snapshot position, a `CraftSnapshot` meta block.
+
+### Restart
+
+Each replica's journal is reopened and its `CraftReplDev` recovered before any RAFT entry reaches it (the volume holds
+them meanwhile):
+
+1. The state record is restored. A record that can't be read faults the partition.
+2. The journal above the durable frontier is walked: each live slot's blocks are committed to the allocator again and
+   the slot becomes readable again. A slot's record that a login dropped (logins truncate logically: the record stays)
+   or that an Empty verdict voided is skipped, and its blocks, freed before the restart, are never committed again. A
+   slot the journal doesn't hold is missing, and catch-up fills it.
+3. The entries committed but not applied are queued again; the RAFT log's replay skips them.
+
+Until recovery completes, CRAFT ops return `volume_error::OFFLINE`. A recovery that fails faults the partition for
+good: its ops return `volume_error::INTERNAL_ERROR`, and its record is marked, so a later restart faults it at once. A
+read below the slots the index may already hold from before the restart (a checkpoint can run ahead of the frontier)
+fails `HORIZON_STALE`.
+
+A graceful shutdown first takes each partition's frontier to its `commit_lsn` with one checkpoint, so the blocks its
+index writes superseded are freed before it stops.
+
+### Journal reclaim
+
+A partition's journal is reclaimed below the lower of its persisted durable frontier and the client's
+`all_committed_lsn` (carried on every op), and below every slot a committed Sync has yet to free. It runs when the
+frontier is persisted, on each `keep_alive`, after a Sync's frees, and every second.
+
+### Proposals and leadership
+
+Each replica proposes through its volume's RAFT group: on the leader, a resolution (`request_resolution`) commits its
+`SyncRSCommitLSN`; a follower returns `NOT_LEADER`. A proposal on a group that is starting or being destroyed fails
+`volume_error::OFFLINE`.
+
+### Members without a replica
+
+A member holding no replica of a group it belongs to (its own create failed, or its replica was removed), or one that
+can't serve (faulted, offline, or the node restricted), hands RAFT leadership to another member whenever it is elected,
+at most once per `craft_leadership_handoff_backoff_ms` (default 10 s): while it led, every login for the partition
+would fail. The gauge `craft_groups_without_replica` counts the groups without one on the node.
+
+### Destroying a group
+
+A group destroy (a failed create's rollback, for now) removes every member's replica when HomeStore's reaper runs, a
+minute after the destroy commits, with the replica's state record. Its CRAFT ops are refused from the destroy on.
+
+### Snapshots and member changes
+
+HomeStore compacts each group's RAFT log. CRAFT can't serve a RAFT snapshot yet, so a member that falls behind the
+compaction isn't sent one: it stays behind until a partition move replaces it. `replace_member` returns
+`not_supported`, and membership changes reaching a group are logged, nothing more.
+
+### Limitations
+
+- A member that is down when the partition is created fails the create: HomeStore adds the members one at a time and
+  gives up on one it can't reach, and the receiver then rolls the create back. The partition contract wants the create
+  to succeed once two of three members have it, the third joining when it is back (tracked with S8 in
+  [subtasks.md](subtasks.md)).
+- `remove_volume` doesn't delete a CRAFT volume yet (SDSTOR-26581).
+- No journal retention cap: a member that stops committing holds `all_committed_lsn`, and with it every member's
+  journal (S10).
+- A crash leaks blocks, never frees one twice: those superseded since the last checkpoint, and those it catches
+  between the persist of a verdict or a login and the frees that follow.
+- The Empty verdicts and the login history are kept for the partition's lifetime.
+- A member behind the compaction keeps serving the session it knows: it can serve, and index, a slot a Sync past the
+  compaction voided if it holds that slot.
 
 ---
 
