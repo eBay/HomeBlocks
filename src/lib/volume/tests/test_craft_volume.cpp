@@ -343,6 +343,38 @@ TEST_F(CraftVolumeTest, CreateRejectsInvalidRequests) {
     EXPECT_TRUE(hb()->get_volume(existing.id)); // untouched
 }
 
+#ifdef _PRERELEASE
+// A CreateVolume entry is log data: as it arrives and as it commits, it is held to the rules its proposer applied. One
+// no proposer here would let through (a zero page size) is refused rather than sized: no replica, no division by zero.
+// Its group is here, as a real entry's is: a create of the volume failed its apply here and left it without a replica.
+TEST_F(CraftVolumeTest, AMalformedCreateVolumeEntryIsRefused) {
+    auto info = craft_vol_info("craft_vol_zero_page");
+    auto const id = info.id;
+    g_helper->set_flip_point("craft_create_volume_apply_error", 1);
+    g_helper->set_flip_point("craft_create_volume_no_rollback", 1);
+    ASSERT_FALSE(create(clone(info)));
+    g_helper->remove_flip("craft_create_volume_apply_error");
+    g_helper->remove_flip("craft_create_volume_no_rollback");
+    ASSERT_NE(group(id), nullptr);
+
+    info.page_size = 0;
+    std::vector< uint8_t > key(create_volume_key_size(info.members.size(), info.name.size()));
+    serialize_create_volume(key.data(), info);
+    sisl::blob const entry{key.data(), static_cast< uint32_t >(key.size())};
+    auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(g_helper->inst());
+    impl->warn_if_create_wont_fit(1 /* lsn */, entry);
+    impl->on_create_volume_commit(1 /* lsn */, entry, {} /* ctx */, false /* replaying */);
+    EXPECT_FALSE(hb()->get_volume(id));
+
+    ASSERT_TRUE(wait_until([&id] {
+        auto const rd = group(id);
+        return rd != nullptr && rd->is_leader();
+    }));
+    ASSERT_TRUE(homeblocks::detail::sync_get(homestore::hs()->repl_service().remove_repl_dev(id)));
+    ASSERT_TRUE(wait_for_group_gone(id));
+}
+#endif
+
 TEST_F(CraftVolumeTest, LegacyOpsRejected) {
     auto vol = create(craft_vol_info("craft_vol_legacy_ops"));
     ASSERT_TRUE(vol);

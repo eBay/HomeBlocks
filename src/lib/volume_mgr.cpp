@@ -461,7 +461,8 @@ void HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
 void HomeBlocksImpl::warn_if_create_wont_fit(int64_t lsn, sisl::blob const& key) {
     if (!volume_chunk_selector_ || !index_chunk_selector_) return;
     auto const info = parse_create_volume(key);
-    if (!info || get_volume(info->id)) return; // malformed (its commit fails it), or already here
+    // Already here, or malformed (its commit refuses it): a zero page size would divide below.
+    if (!info || get_volume(info->id) || !validate_craft_volume(*info)) return;
     auto const data = volume_chunk_selector_->room_for(info->size_bytes);
     auto const index = index_chunk_selector_->room_for(volume::index_size_for(info->size_bytes, info->page_size));
     if (data.needed <= data.most_free && index.needed <= index.most_free) return;
@@ -480,9 +481,11 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
         return;
     }
     auto const vol_str = craft_vol_str(*entry);
-    if (std::find(entry->members.begin(), entry->members.end(), our_uuid()) == entry->members.end()) {
-        LOGE("vol={} lsn={}: this node is not a member of the volume, CreateVolume ignored", vol_str, lsn);
-        create_volume_ctx::complete(ctx, std::unexpected(std::errc::invalid_argument));
+    // Held to the rules its proposer applied, this node a member included: the entry is log data, and a page size
+    // this node can't serve (zero, say) would get as far as the index sizing.
+    if (auto const valid = validate_craft_volume(*entry); !valid) {
+        LOGE("vol={} lsn={}: CreateVolume refused here, ignored", vol_str, lsn);
+        create_volume_ctx::complete(ctx, std::unexpected(valid.error()));
         return;
     }
     if (auto vol = get_volume(entry->id)) {
