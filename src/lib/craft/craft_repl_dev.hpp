@@ -371,6 +371,9 @@ struct CraftDurableState {
     int64_t durable_commit_lsn{-1};    // commit frontier covered by a completed checkpoint
     int64_t sync_watermark{-1};        // highest SyncRSCommitLSN rs_commit_lsn applied; last_append_lsn >= this
     std::set< int64_t > empty_lsns{};  // every Empty verdict, as empty_lsns_ (a late write or a resolution retry asks)
+    // Every login that took effect, term -> watermark, as login_rs_: a restart tells a journal record a login dropped
+    // by it (the first login after the record's term has a watermark below the record's slot).
+    std::map< uint64_t, int64_t > logins{};
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -379,9 +382,10 @@ struct CraftDurableState {
     bool operator==(CraftDurableState const&) const = default;
 };
 
-// On-disk image of CraftDurableState: a fixed header, the Empty verdicts as int64s, then the pending entries. decode
-// returns nullopt for anything malformed (bad magic or version, wrong length, verdicts negative or not strictly
-// ascending, pending entries not strictly ascending or of a type the queue doesn't apply): an image that doesn't decode
+// On-disk image of CraftDurableState: a fixed header, the Empty verdicts as int64s, the logins as (term, watermark)
+// pairs, then the pending entries. decode returns nullopt for anything malformed (bad magic or version, wrong length,
+// verdicts negative or not strictly ascending, logins not strictly ascending by term or with a watermark that
+// decreases, pending entries not strictly ascending or of a type the queue doesn't apply): an image that doesn't decode
 // faults the partition, it never restarts it empty. Verdicts at or below durable_commit_lsn are normal: the image keeps
 // every one for the partition's lifetime.
 std::vector< uint8_t > encode_durable_state(CraftDurableState const& s);
@@ -581,10 +585,12 @@ public:
     // Reconstructs the journal-tail overlay from the journal after a restart (a fresh instance's
     // overlay_ starts empty -- nothing else repopulates it). Walks (commit_lsn, last_append_lsn],
     // skipping missing/Empty-verdicted lsns, and applies the same highest-dLSN-wins rule write()'s
-    // own post-flight overlay population uses; a slot the journal doesn't hold becomes missing (catch-up fills it).
+    // own post-flight overlay population uses; a slot the journal doesn't hold, or holds as a record a committed login
+    // dropped, becomes missing (catch-up fills it). Returns the highest slot it found live, -1 if none.
     // Called (via recover(), which also gates client I/O for the duration -- see recovering_) from
-    // CraftRaftListener::on_restart(), after restore_state() set the range up.
-    async_status rebuild_overlay();
+    // CraftRaftListener::on_restart(), after restore_state() set the range up; and by a login's truncation, to make an
+    // older write it uncovered readable again.
+    async_result< int64_t > rebuild_overlay();
 
     // ── observability ─────────────────────────────────────────────────────
 
@@ -782,6 +788,12 @@ public:
     bool overlay_has_extent(int64_t lsn) const {
         std::lock_guard lk{overlay_mu_};
         return overlay_extent_.contains(lsn);
+    }
+
+    // Slots the journal reclaim stays below until a committed Sync's apply frees them (awaiting_free_).
+    size_t awaiting_free_count() const {
+        std::lock_guard lk{state_mu_};
+        return awaiting_free_.size();
     }
 
     // Holds the apply queue: committed entries still make their commit-time effects, but none applies until
@@ -1139,9 +1151,9 @@ private:
     // reaches replacing_lsn (until then a restart re-applies older slots, which may still need them).
     async_status release_superseded(int64_t replacing_lsn, std::vector< homestore::blk_id > blocks);
     async_status free_blocks(int64_t lsn, std::vector< homestore::blk_id > blocks);
-    // Frees the blocks of a write or fill an Empty verdict voided at lsn, once the verdict is durable; leaks them if it
-    // can't be made durable (see the .cpp).
-    async_status free_voided(int64_t lsn, homestore::multi_blk_id blkid);
+    // Frees the blocks of a write or fill an Empty verdict voided or a committed login dropped at lsn, once the image
+    // holding the verdict or the login is durable; leaks them if it can't be made durable (see the .cpp).
+    async_status free_once_durable(int64_t lsn, homestore::multi_blk_id blkid);
 
     // ── journal reclaim (S8) ──
     // The journal is reclaimed up to floor = min(durable commit frontier as persisted, all_committed_lsn), and below
@@ -1357,8 +1369,8 @@ private:
     // queue. keep_alive changes over at the apply. Guarded by state_mu_.
     uint64_t login_fence_term_{0};
     // Each committed login's watermark by term, recorded at its commit with its truncation; rejected and not-newer
-    // logins aren't. dropped_by_login_locked() reads it. In memory only: S8 must persist it, with empty_lsns_ (never
-    // pruned), so recovery can tell a dead journal record. Guarded by state_mu_.
+    // logins aren't. dropped_by_login_locked() reads it. The image keeps it too (durable_.logins), with the Empty
+    // verdicts: recovery tells a dead journal record by both. Never pruned. Guarded by state_mu_.
     std::map< uint64_t, int64_t > login_rs_;
     // Writes at or below this term are quiesced by a login poll (STALE_TERM); unset until the first poll. Only rises.
     // Fences writes only: reads, keep_alive and leader rounds go on. In memory only: a member that restarts before the
@@ -1382,9 +1394,8 @@ private:
     //     rather than adding suspension-point-granularity re-checks for a window that cannot occur under
     //     that contract; revisit if HomeStore's on_restart() timing guarantee ever changes.
     //   - login() (still a stub -- see the "stubs" section) is NOT gated by this flag either; whoever implements it
-    //     must gate it here. Nor is an InternalLogin committing during recovery: its truncation can race
-    //     rebuild_overlay(), which may then republish a slot it dropped. S8, which makes recovery real, must order
-    //     the two.
+    //     must gate it here. An InternalLogin can't commit during recovery: no RAFT entry reaches the device before
+    //     recover() completes (the volume's listener holds them, see recover()).
     //
     // A plain atomic bool suffices for the single-writer part: on_restart()/recover() are the only
     // writers, and HomeStore's OWN calling contract (not a runtime property of this class) is what

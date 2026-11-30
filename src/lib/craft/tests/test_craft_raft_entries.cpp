@@ -1419,6 +1419,7 @@ TEST_F(CraftRaftEntriesTest, InternalLoginFreesTheSlotsItDroppedWhenItApplies) {
 // A login whose watermark is below a slot this member has already indexed can't truncate: the member faults rather
 // than start a session below data it serves, and the login isn't applied.
 TEST_F(CraftRaftEntriesTest, InternalLoginBelowAnIndexedSlotFaultsThePartition) {
+    auto* store = with_store();
     dev_->seed_lsns(7, {});
     dev_->seed_commit_lsn(6);
     auto login_hdr = make_header(CraftEntryType::InternalLogin);
@@ -1432,6 +1433,7 @@ TEST_F(CraftRaftEntriesTest, InternalLoginBelowAnIndexedSlotFaultsThePartition) 
     ASSERT_FALSE(outcome->has_value());
     EXPECT_EQ(outcome->error(), make_error_condition(volume_error::INTERNAL_ERROR));
     EXPECT_TRUE(dev_->is_faulted());
+    EXPECT_TRUE(store->faulted) << "the state record carries the fault";
     EXPECT_EQ(dev_->term(), 0u);
     EXPECT_EQ(dev_->last_append_lsn(), 7); // nothing dropped
 }
@@ -2957,6 +2959,38 @@ TEST(CraftDurableStateCodec, RoundTripsPendingEntries) {
     EXPECT_EQ(*d, s);
 }
 
+// The login history goes with the image, between the verdicts and the pending entries.
+TEST(CraftDurableStateCodec, RoundTripsTheLoginHistory) {
+    auto s = sample_state();
+    s.logins = {{2, 4}, {3, 6}};
+    s.pending = {pending_sync(10, 7, {5})};
+    auto const bytes = encode_durable_state(s);
+    auto const d = decode_durable_state(bytes.data(), bytes.size());
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(*d, s);
+}
+
+// Logins ascend by term and their watermarks never decrease: a restart tells a dead record by the first login after its
+// term, which is enough only then.
+TEST(CraftDurableStateCodec, RejectsAMalformedLoginHistory) {
+    auto s = sample_state();
+    s.logins = {{2, 4}, {3, 6}};
+    auto const good = encode_durable_state(s); // no pending entries: the second login ends the image
+    ASSERT_TRUE(decode_durable_state(good.data(), good.size()).has_value());
+    size_t const second = good.size() - sizeof(uint64_t) - sizeof(int64_t);
+    auto const with_second = [&](uint64_t term, int64_t rs) {
+        auto b = good;
+        std::memcpy(b.data() + second, &term, sizeof(term));
+        std::memcpy(b.data() + second + sizeof(term), &rs, sizeof(rs));
+        return decode_durable_state(b.data(), b.size());
+    };
+    EXPECT_FALSE(with_second(2, 6).has_value()) << "a term repeated";
+    EXPECT_FALSE(with_second(1, 6).has_value()) << "terms out of order";
+    EXPECT_FALSE(with_second(3, 3).has_value()) << "a watermark below the one before it";
+    EXPECT_TRUE(with_second(3, 4).has_value()) << "an equal watermark is fine";
+    EXPECT_FALSE(decode_durable_state(good.data(), good.size() - 1).has_value()) << "cut short";
+}
+
 TEST(CraftDurableStateCodec, RejectsMalformedPendingEntries) {
     auto s = sample_state();
     s.pending = {pending_sync(10, 7, {5}), pending_login(11, 55, 6)};
@@ -3097,6 +3131,86 @@ TEST_F(CraftRaftEntriesTest, RestartFreesTheVoidedSlotsOfAQueuedSync) {
         << "kept until freed";
     EXPECT_EQ(journal_->free_data_calls, 1);
     EXPECT_EQ(dev_->durable_state().last_applied_raft_idx, 10);
+}
+
+// A login's truncation is logical: the records it dropped stay in the journal, their blocks freed. A restart tells them
+// by the image's login history: they aren't live and their blocks aren't committed again, one below a live slot is
+// missing, and the appended range ends at the highest live slot.
+TEST_F(CraftRaftEntriesTest, RestartSkipsTheRecordsALoginDropped) {
+    auto image = sample_state(); // frontier 1
+    image.term = 5;
+    image.sync_watermark = 3;
+    image.empty_lsns.clear();
+    image.logins = {{5, 3}}; // the login at term 5 dropped what term 4 wrote above 3
+    auto slots = page_slots({0, 1, 2, 3, 4, 5, 6});
+    for (auto& [lsn, slot] : slots) {
+        slot.term = 4;
+        slot.blkid = homestore::multi_blk_id{static_cast< homestore::blk_num_t >(100 + lsn), 1, 0};
+    }
+    slots[5].term = 5; // written again in the new session
+    restart(image, std::move(slots));
+    ASSERT_FALSE(dev_->is_faulted());
+    EXPECT_EQ(dev_->last_append_lsn(), 5);
+    EXPECT_TRUE(dev_->is_missing(4)) << "dropped, below a live slot";
+    EXPECT_FALSE(dev_->is_missing(6)) << "dropped, above every live slot";
+    EXPECT_EQ(dev_->overlay_lsn_for(4), -1);
+    EXPECT_EQ(dev_->overlay_lsn_for(5), 5);
+    EXPECT_EQ(dev_->overlay_lsn_for(6), -1);
+    EXPECT_EQ(journal_->commits,
+              (std::vector< std::pair< homestore::blk_num_t, bool > >{{102, true}, {103, true}, {105, true}}))
+        << "a dropped record's blocks were freed: never committed again";
+}
+
+// A login committed but not applied before a restart frees, when it applies again, the slots its truncation dropped:
+// the recovery keeps their blocks allocated until then. It holds nothing below the journal reclaim, as a Sync does:
+// nothing would release it.
+TEST_F(CraftRaftEntriesTest, RestartFreesTheSlotsAPendingLoginDropped) {
+    auto image = sample_state(); // frontier 1, session term 3
+    image.sync_watermark = 3;
+    image.empty_lsns.clear();
+    image.logins = {{4, 3}};
+    image.pending = {pending_login(10, 44, 4, /*rs_commit_lsn=*/3)};
+    image.pending[0].to_free = {5};
+    auto slots = page_slots({0, 1, 2, 3, 5});
+    for (auto& [lsn, slot] : slots) {
+        slot.term = 3;
+        slot.blkid = homestore::multi_blk_id{static_cast< homestore::blk_num_t >(100 + lsn), 1, 0};
+    }
+    restart(image, std::move(slots));
+    ASSERT_FALSE(dev_->is_faulted());
+    EXPECT_EQ(dev_->term(), 4u);
+    EXPECT_EQ(journal_->commits,
+              (std::vector< std::pair< homestore::blk_num_t, bool > >{{102, true}, {103, true}, {105, true}}))
+        << "slot 5's blocks are kept until the login frees them";
+    EXPECT_EQ(journal_->free_data_calls, 1);
+    EXPECT_EQ(dev_->awaiting_free_count(), 0u) << "the login holds the journal reclaim";
+}
+
+// A write a committed login dropped frees its blocks as it lands, but only once the image holds that login: a restart
+// in between would count the write's record live, and the login, applied again, would free its blocks a second time.
+// The apply is held, so the login's own persist doesn't come first.
+TEST_F(CraftRaftEntriesTest, ADroppedWriteFreesItsBlocksOnceTheLoginIsDurable) {
+    auto* store = with_store();
+    dev_->pause_apply();
+    std::optional< bool > login_durable;
+    journal_->on_write = [&](int64_t lsn) {
+        if (lsn == 5)
+            commit(1, make_header(CraftEntryType::InternalLogin),
+                   make_internal_login_key(42, /*term=*/1, /*rs_commit_lsn=*/3));
+    };
+    journal_->on_free = [&] { login_durable = store->saved && store->saved->logins.contains(1); };
+    std::vector< uint8_t > buf(k_page_size, 'x');
+    sisl::sg_list data;
+    data.size = k_page_size;
+    data.iovs.push_back(iovec{buf.data(), buf.size()});
+    auto const w = homeblocks::detail::sync_get(
+        dev_->write(craft::client_hdr{0, -1, -1}, /*dlsn=*/5, /*addr=*/0, k_page_size, std::move(data)));
+    ASSERT_FALSE(w.has_value());
+    EXPECT_EQ(w.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    ASSERT_TRUE(login_durable.has_value()) << "the dropped write freed nothing";
+    EXPECT_TRUE(*login_durable) << "freed before the login was durable";
+    dev_->resume_apply();
+    EXPECT_EQ(dev_->term(), 1u);
 }
 
 // A slot a queued Sync frees that can't be read at the restart fails the recovery: skipped, its blocks would stay free,

@@ -1294,10 +1294,7 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
     }
 
     if (dropped) {
-        if (blkid_allocated) {
-            if (auto fr = co_await journal_->free_data(blkid); !fr)
-                LOGE("free_data failed for dropped write dlsn={}: {}", dlsn, fr.error().message());
-        }
+        if (blkid_allocated) co_await free_once_durable(dlsn, blkid);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
     }
     if (kept) {
@@ -1307,7 +1304,7 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
     if (voided) {
         // Apply didn't free this slot (it was still missing then), so free its blocks here: those in hand, as the
         // slot's journal record may be reclaimed by now (the verdict lets the commit step over it).
-        if (blkid_allocated) co_await free_voided(dlsn, blkid);
+        if (blkid_allocated) co_await free_once_durable(dlsn, blkid);
         co_return std::unexpected(make_error_condition(volume_error::EMPTY_SLOT));
     }
 
@@ -1466,15 +1463,18 @@ async_status CraftReplDev::free_blocks(int64_t lsn, std::vector< homestore::blk_
 
 // Every block an Empty verdict voids is freed only once the verdict is durable, wherever the free happens (a Sync's
 // apply, a voided write or fill). Otherwise a restart replaying the Sync with no memory of the verdict finds the slot's
-// journal record and frees the same blocks a second time. If the verdict can't be made durable, the blocks leak.
-async_status CraftReplDev::free_voided(int64_t lsn, homestore::multi_blk_id blkid) {
+// journal record and frees the same blocks a second time. The same for a write or fill a committed login dropped (its
+// apply persists the login before freeing the slots its truncation dropped): without the login in the image, a restart
+// counts the record live, and the login applied again frees its blocks a second time. If the image can't be made
+// durable, the blocks leak.
+async_status CraftReplDev::free_once_durable(int64_t lsn, homestore::multi_blk_id blkid) {
     if (auto r = co_await persist_state(); !r) {
-        LOGE("verdict voiding lsn={} not durable: {} -- leaking its blocks rather than risk freeing them twice", lsn,
+        LOGE("lsn={} voided or dropped, not durable: {} -- leaking its blocks rather than risk freeing them twice", lsn,
              r.error().message());
         co_return ok();
     }
     if (auto fr = co_await journal_->free_data(blkid); !fr)
-        LOGE("freeing the blocks of voided lsn={} failed: {} -- they may leak", lsn, fr.error().message());
+        LOGE("freeing the blocks of voided or dropped lsn={} failed: {} -- they may leak", lsn, fr.error().message());
     co_return ok();
 }
 
@@ -2594,16 +2594,18 @@ async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector<
 //
 // A fresh CraftReplDev's overlay_ starts empty -- nothing else repopulates the appended-but-not-
 // yet-committed entries after a restart. It also commits each live slot's blocks to the allocator again
-// (CraftJournalBackend::commit_data()). Walks (commit_lsn, last_append_lsn], skipping missing/
-// Empty-verdicted lsns (nothing to read for those), and applies the exact same highest-dLSN-wins
-// rule write()'s own post-flight update uses via the shared populate_overlay() helper. Missing lsns
-// are skipped, not a stop condition (unlike commit_impl(), which must stall at the first gap since
-// it advances a CONTIGUOUS prefix): a hole only means that ONE lsn's entry isn't locally present;
-// later lsns in the same range can still hold real, out-of-order-appended entries that must not be
-// skipped too.
+// (CraftJournalBackend::commit_data()). A record a committed login dropped isn't live: the login's truncation is
+// logical, so the record stays in the log, but its blocks were freed and may belong to someone else by now. It reads as
+// missing, as before the restart, until a write or catch-up replaces it. Walks (commit_lsn, last_append_lsn], skipping
+// missing/ Empty-verdicted lsns (nothing to read for those), and applies the exact same highest-dLSN-wins rule
+// write()'s own post-flight update uses via the shared populate_overlay() helper. Missing lsns are skipped, not a stop
+// condition (unlike commit_impl(), which must stall at the first gap since it advances a CONTIGUOUS prefix): a hole
+// only means that ONE lsn's entry isn't locally present; later lsns in the same range can still hold real,
+// out-of-order-appended entries that must not be skipped too.
 
-async_status CraftReplDev::rebuild_overlay() {
+async_result< int64_t > CraftReplDev::rebuild_overlay() {
     int64_t commit_lsn, last_append_lsn;
+    int64_t live = -1;
     {
         std::lock_guard lk{state_mu_};
         commit_lsn = state_.commit_lsn;
@@ -2630,16 +2632,25 @@ async_status CraftReplDev::rebuild_overlay() {
             missing_lsns_.insert(lsn);
             continue;
         }
+        bool dropped;
+        {
+            std::lock_guard lk{state_mu_};
+            dropped = dropped_by_login_locked(lsn, slot_r->term);
+            if (dropped) missing_lsns_.insert(lsn);
+        }
+        if (dropped) continue;
+        live = lsn;
         // A live slot's blocks: the allocator's record of them may not have been persisted before the restart, and
         // nothing holds them in memory after it. Committed again before anything here can allocate.
         if (!slot_r->all_zeros) {
-            if (auto r = journal_->commit_data(slot_r->blkid, /* recovering = */ true); !r) co_return r;
+            if (auto r = journal_->commit_data(slot_r->blkid, /* recovering = */ true); !r)
+                co_return std::unexpected(r.error());
         }
         // A malformed record is skipped, not fatal: the replayed journal isn't being mutated.
         populate_overlay_from_slot(lsn, *slot_r, slot_r->blkid);
     }
 
-    co_return ok();
+    co_return live;
 }
 
 // ─── RAFT listener ────────────────────────────────────────────────────────────
@@ -2756,8 +2767,10 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                         entry.republish = dropped->overlay_dropped;
                         // The old session can't write while the login waits for its turn; the login applies in order.
                         login_fence_term_ = entry.term;
-                        // A peer that missed this login can still hand over a slot it dropped.
+                        // A peer that missed this login can still hand over a slot it dropped, and after a restart
+                        // this member's journal still holds them: the image keeps it too.
                         login_rs_.emplace(entry.term, entry.rs_commit_lsn);
+                        durable_.logins.emplace(entry.term, entry.rs_commit_lsn);
                     } else {
                         // This member has indexed past the watermark: the session would start below data it serves.
                         LOGE("InternalLogin(term={}) lsn={}: can't truncate to {} -- faulting the partition",
@@ -2960,6 +2973,9 @@ std::vector< std::string > CraftReplDev::invariant_violations() {
                                     state_.commit_lsn));
     for (int64_t lsn : durable_.empty_lsns)
         if (!empty_lsns_.contains(lsn)) found.push_back(fmt::format("durable verdict {} is not in effect", lsn));
+    if (durable_.logins != login_rs_)
+        found.push_back(fmt::format("the image's login history ({} logins) differs from the one in effect ({})",
+                                    durable_.logins.size(), login_rs_.size()));
     // dropped_by_login_locked() consults only the first login after a slot's term, which is enough only while
     // committed logins' watermarks never decrease.
     for (auto it = login_rs_.begin(); it != login_rs_.end() && std::next(it) != login_rs_.end(); ++it)
@@ -3093,8 +3109,17 @@ async_status CraftReplDev::recover() {
         pending = co_await restore_state();
         if (!pending) {
             r = std::unexpected(pending.error());
+        } else if (auto live = co_await rebuild_overlay(); !live) {
+            r = std::unexpected(live.error());
         } else {
-            r = co_await rebuild_overlay();
+            // The journal's tail may be a record a login dropped: the appended range ends at the highest live slot, or
+            // at what the image says was reached (a Sync's watermark marks the slots up to it missing, catch-up fills
+            // them), and so does the replay window, as nothing above it was ever indexed.
+            std::lock_guard lk{state_mu_};
+            state_.last_append_lsn =
+                std::max({*live, durable_.sync_watermark, durable_.durable_commit_lsn, applied_sync_lsn_});
+            missing_lsns_.erase(missing_lsns_.upper_bound(state_.last_append_lsn), missing_lsns_.end());
+            replay_upto_ = std::min(replay_upto_, state_.last_append_lsn);
         }
         // A Sync still queued frees, when it applies, the slots its verdicts voided: their blocks stay the
         // allocator's until then (rebuild_overlay() skips Empty slots).
@@ -3140,7 +3165,9 @@ async_status CraftReplDev::recover() {
 // and its watermark (restore_state()), the journal walk rebuilt the rest, and making the change again could find a
 // verdict the restored frontier has passed. A Sync still queued at the restart frees the slots its verdicts voided, as
 // it would have (recover() kept their blocks allocated); the one being applied comes without them, as its frees may
-// have happened: freeing twice is worse than leaking. An InternalLogin raises the login fence again, as at commit.
+// have happened: freeing twice is worse than leaking. An InternalLogin raises the login fence again, as at commit, and
+// frees the slots its commit dropped the same way: the image holds it in the login history, so the walk skipped their
+// records, and recover() kept their blocks allocated.
 void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
     bool start = false;
     {
@@ -3150,7 +3177,10 @@ void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
             {
                 std::lock_guard sl{state_mu_};
                 if (p.type == CraftEntryType::InternalLogin) login_fence_term_ = std::max(login_fence_term_, p.term);
-                awaiting_free_.insert(p.to_free.begin(), p.to_free.end());
+                // A Sync's apply releases the holds; a login's drops slots above its watermark, which the reclaim
+                // floor can't pass before the login has applied.
+                if (p.type == CraftEntryType::SyncRSCommitLSN)
+                    awaiting_free_.insert(p.to_free.begin(), p.to_free.end());
             }
             apply_queue_.push_back(PendingApply{.lsn = p.raft_idx,
                                                 .type = p.type,
@@ -3169,18 +3199,23 @@ void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
 
 namespace {
 constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" little-endian
-constexpr uint32_t k_durable_version = 2;
+constexpr uint32_t k_durable_version = 3;
 #pragma pack(push, 1)
 struct DurableHeader {
     uint64_t magic;
     uint32_t version;
     uint32_t n_empty;
+    uint32_t n_logins;
     uint32_t n_pending;
     uint64_t term;
     uint64_t client_token;
     int64_t last_applied_raft_idx;
     int64_t durable_commit_lsn;
     int64_t sync_watermark;
+};
+struct LoginRecord {
+    uint64_t term;
+    int64_t rs_commit_lsn;
 };
 struct PendingRecord { // followed by n_free int64_t: CraftPendingEntry::to_free
     int64_t raft_idx;
@@ -3194,16 +3229,19 @@ struct PendingRecord { // followed by n_free int64_t: CraftPendingEntry::to_free
 } // namespace
 
 std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
-    // Empty verdicts are rare, and the pending entries are the apply queue's: neither gets near 2^32.
+    // Empty verdicts and logins are rare, and the pending entries are the apply queue's: none gets near 2^32.
     RELEASE_ASSERT(s.empty_lsns.size() <= std::numeric_limits< uint32_t >::max() &&
+                       s.logins.size() <= std::numeric_limits< uint32_t >::max() &&
                        s.pending.size() <= std::numeric_limits< uint32_t >::max(),
-                   "{} Empty verdicts or {} pending entries overflow the image", s.empty_lsns.size(), s.pending.size());
+                   "{} Empty verdicts, {} logins or {} pending entries overflow the image", s.empty_lsns.size(),
+                   s.logins.size(), s.pending.size());
     size_t frees = 0;
     for (auto const& p : s.pending)
         frees += p.to_free.size();
     DurableHeader const h{k_durable_magic,
                           k_durable_version,
                           static_cast< uint32_t >(s.empty_lsns.size()),
+                          static_cast< uint32_t >(s.logins.size()),
                           static_cast< uint32_t >(s.pending.size()),
                           s.term,
                           s.client_token,
@@ -3211,12 +3249,18 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
                           s.durable_commit_lsn,
                           s.sync_watermark};
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
-                               s.pending.size() * sizeof(PendingRecord) + frees * sizeof(int64_t));
+                               s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecord) +
+                               frees * sizeof(int64_t));
     std::memcpy(out.data(), &h, sizeof(h));
     size_t off = sizeof(h);
     for (int64_t lsn : s.empty_lsns) {
         std::memcpy(out.data() + off, &lsn, sizeof(lsn));
         off += sizeof(lsn);
+    }
+    for (auto const& [term, rs] : s.logins) {
+        LoginRecord const r{.term = term, .rs_commit_lsn = rs};
+        std::memcpy(out.data() + off, &r, sizeof(r));
+        off += sizeof(r);
     }
     for (auto const& p : s.pending) {
         PendingRecord const r{.raft_idx = p.raft_idx,
@@ -3256,6 +3300,16 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         prev = lsn;
     }
     size_t off = sizeof(h) + static_cast< size_t >(h.n_empty) * sizeof(int64_t);
+    if ((len - off) / sizeof(LoginRecord) < h.n_logins) return std::nullopt;
+    for (uint32_t i = 0; i < h.n_logins; ++i) {
+        LoginRecord r;
+        std::memcpy(&r, buf + off, sizeof(r));
+        off += sizeof(r);
+        // Ascending terms, watermarks that never decrease: dropped_by_login_locked() relies on both.
+        if (!s.logins.empty() && (r.term <= s.logins.rbegin()->first || r.rs_commit_lsn < s.logins.rbegin()->second))
+            return std::nullopt;
+        s.logins.emplace_hint(s.logins.end(), r.term, r.rs_commit_lsn);
+    }
     int64_t prev_idx = -1;
     for (uint32_t i = 0; i < h.n_pending; ++i) {
         PendingRecord r;
@@ -3486,7 +3540,10 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         durable_.pending.clear(); // returned instead, and queued again by recover()
         state_.term = d.term;
         state_.client_token = d.client_token;
-        login_fence_term_ = std::max(login_fence_term_, d.term);
+        login_rs_ = d.logins;
+        // A login that committed but didn't apply is in the history: its fence holds again.
+        login_fence_term_ =
+            std::max({login_fence_term_, d.term, d.logins.empty() ? uint64_t{0} : d.logins.rbegin()->first});
         state_.commit_lsn = d.durable_commit_lsn;
         indexing_lsn_ = d.durable_commit_lsn;
         state_.last_append_lsn = std::max({*tail, d.sync_watermark, d.durable_commit_lsn});
@@ -3502,10 +3559,10 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         std::lock_guard lk{apply_mu_};
         restored_raft_idx_ = d.last_applied_raft_idx;
     }
-    LOGI("restore_state: term={} commit_lsn={} journal tail={} sync_watermark={} empties={} last_applied_raft_idx={} "
-         "pending={}",
-         d.term, d.durable_commit_lsn, *tail, d.sync_watermark, d.empty_lsns.size(), d.last_applied_raft_idx,
-         d.pending.size());
+    LOGI("restore_state: term={} commit_lsn={} journal tail={} sync_watermark={} empties={} logins={} "
+         "last_applied_raft_idx={} pending={}",
+         d.term, d.durable_commit_lsn, *tail, d.sync_watermark, d.empty_lsns.size(), d.logins.size(),
+         d.last_applied_raft_idx, d.pending.size());
     co_return d.pending;
 }
 
@@ -3844,12 +3901,7 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
             fenced = !session_current_locked(term);
         }
         // Freed while the claim is still held, so no other writer can journal the slot in between.
-        if (dropped && blkid_allocated) {
-            if (auto fr = co_await journal_->free_data(blkid); !fr)
-                LOGE("pre_resolve_slots: free_data failed for dropped fill lsn={}: {}", slot->lsn,
-                     fr.error().message());
-        }
-        if (voided && blkid_allocated) co_await free_voided(slot->lsn, blkid);
+        if ((dropped || voided) && blkid_allocated) co_await free_once_durable(slot->lsn, blkid);
         if (dropped || fenced) {
             LOGW("pre_resolve_slots: term changed during write_slot -- abandoning at lsn={}", slot->lsn);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
@@ -3933,10 +3985,10 @@ result< std::vector< int64_t > > CraftReplDev::install_sync_rs_commit_lsn(int64_
     state_.last_append_lsn = std::max(state_.last_append_lsn, rs_commit_lsn);
 
     // The image takes the verdicts and the watermark now, with the state change: every block a verdict voids, here or
-    // by a write or fill it beats, is freed only once an image holding the verdict is durable (free_voided()). It keeps
-    // them as long as empty_lsns_ does. Without a store nothing is persisted.
-    // ponytail: every verdict for the partition's lifetime, in memory and in the image; prune below the client's
-    // acknowledged commit if Empty verdicts ever pile up.
+    // by a write or fill it beats, is freed only once an image holding the verdict is durable (free_once_durable()). It
+    // keeps them as long as empty_lsns_ does. Without a store nothing is persisted. ponytail: every verdict for the
+    // partition's lifetime, in memory and in the image; prune below the client's acknowledged commit if Empty verdicts
+    // ever pile up.
     if (state_store_) durable_.empty_lsns.insert(empty_slots.begin(), empty_slots.end());
     durable_.sync_watermark = std::max(durable_.sync_watermark, rs_commit_lsn);
 
@@ -3954,7 +4006,8 @@ async_status CraftReplDev::finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint
     // external owner drops it mid-apply (drain_apply() holds one too). Requires a shared_ptr-owned CraftReplDev.
     auto self = shared_from_this();
 
-    // The verdicts are durable before any of their blocks is freed (free_voided() says why): one persist for them all.
+    // The verdicts are durable before any of their blocks is freed (free_once_durable() says why): one persist for them
+    // all.
     if (!to_free.empty()) {
         if (auto r = co_await persist_state(); !r) {
             LOGE("apply_sync_rs_commit_lsn: verdicts not durable: {} -- leaking {} voided slot(s) rather than risk "
@@ -4077,7 +4130,7 @@ async_status CraftReplDev::finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint
                     }
                 }
                 // Freed while the claim is still held, as in pre_resolve_slots.
-                if (voided && blkid_allocated) co_await free_voided(slot.lsn, blkid);
+                if (voided && blkid_allocated) co_await free_once_durable(slot.lsn, blkid);
             }
         }
     }
