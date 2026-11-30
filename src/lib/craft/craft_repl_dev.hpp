@@ -650,10 +650,12 @@ public:
     void set_raft_proposer(CraftRaftProposer* p) { raft_proposer_ = p; }
     // HomeBlocks' timer, every second: the proposals (CraftRaftProposer::expire_overdue()) and the journal writes
     // (CraftJournalBackend::expire_overdue()) past their deadline fail, and a checkpoint trigger that didn't checkpoint
-    // is tried again (retry_checkpoint()), and the journal is reclaimed up to a floor that moved (request_reclaim()).
+    // is tried again (retry_checkpoint()), and the journal is reclaimed up to a floor that moved (request_reclaim()):
+    // neither of these two once the partition faulted (see faulted_).
     void expire_overdue() {
         if (raft_proposer_) raft_proposer_->expire_overdue();
         journal_->expire_overdue();
+        if (is_faulted()) return; // its journal and index stay as the fault left them
         retry_checkpoint();
         request_reclaim(); // up to a floor writes and reads raised
     }
