@@ -702,6 +702,11 @@ TEST_F(CraftVolumeTest, AJournalThatNeverReplaysFaultsThePartitionForGood) {
     auto again = hb()->get_volume(id);
     ASSERT_TRUE(again);
     EXPECT_EQ((*again)->craft_dev(), nullptr) << "a device without its journal";
+    // Its CRAFT ops fail as a faulted partition's do, not as those of a volume without a CRAFT backend.
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    auto const alive = homeblocks::detail::sync_get(homeblocks::keep_alive(*again, hdr));
+    ASSERT_FALSE(alive);
+    EXPECT_EQ(alive.error(), make_error_condition(volume_error::INTERNAL_ERROR));
     auto records = std::dynamic_pointer_cast< HomeBlocksImpl >(g_helper->inst())->read_craft_state_records();
     ASSERT_TRUE(records.contains(id));
     auto const loaded = make_homestore_state_store(id, std::move(records.at(id)))->load();

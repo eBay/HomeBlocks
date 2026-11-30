@@ -249,6 +249,11 @@ public:
         std::lock_guard lk{craft_hold_mu_};
         return craft_dev_expected_ || (craft_dev_ && !craft_dev_->is_faulted());
     }
+    // CRAFT: faulted for good at a restart, without a device: its journal never replayed (fault_unreplayed_craft()).
+    bool craft_unreplayed() const {
+        std::lock_guard lk{craft_hold_mu_};
+        return craft_unreplayed_;
+    }
     // CRAFT recovery, at load: reopens the volume's journal, before HomeStore purges the logdevs nobody reopened, and
     // hands its store to `replayed` once HomeStore's log replay has replayed it. HomeStore calls that with the log
     // device locked: it only passes the store on. From here on the volume expects its device: the committed entries
@@ -367,6 +372,7 @@ private:
     mutable std::mutex craft_hold_mu_;
     std::vector< held_craft_entry > craft_held_;
     bool craft_dev_expected_{false};
+    bool craft_unreplayed_{false}; // fault_unreplayed_craft() ran
 };
 
 // RAII: marks an IO in-flight on its volume for the op's duration -- so destroy()/shutdown() wait for it (and

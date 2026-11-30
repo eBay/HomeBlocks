@@ -298,6 +298,7 @@ void volume::fault_unreplayed_craft() {
     mark_craft_state_faulted(id(), craft_state_sb_);
     craft_held_.clear();
     craft_dev_expected_ = false;
+    craft_unreplayed_ = true;
 }
 
 bool volume::deliver_craft_entry(int64_t lsn, sisl::blob const& header, sisl::blob const& key,

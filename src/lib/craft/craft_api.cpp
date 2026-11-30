@@ -65,7 +65,14 @@ std::optional< std::error_condition > craft_unavailable(volume_handle const& vol
         LOGE("Can't serve CRAFT {}: the RAFT group of volume {} is being destroyed.", op, vol->id_str());
         return std::make_error_condition(std::errc::operation_not_supported);
     }
-    if (!vol->craft_dev()) { return std::make_error_condition(std::errc::not_supported); }
+    if (!vol->craft_dev()) {
+        // Faulted for good, as a partition whose recovery failed: not a volume without a CRAFT backend.
+        if (vol->craft_unreplayed()) {
+            LOGE("Can't serve CRAFT {}: volume {} is faulted: its journal never replayed.", op, vol->id_str());
+            return std::error_condition{volume_error::INTERNAL_ERROR};
+        }
+        return std::make_error_condition(std::errc::not_supported);
+    }
     return std::nullopt;
 }
 

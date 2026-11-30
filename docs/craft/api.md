@@ -366,10 +366,10 @@ them meanwhile):
    slot the journal doesn't hold is missing, and catch-up fills it.
 3. The entries committed but not applied are queued again; the RAFT log's replay skips them.
 
-Until recovery completes, CRAFT ops return `volume_error::OFFLINE`. A recovery that fails faults the partition for
-good: its ops return `volume_error::INTERNAL_ERROR`, and its record is marked, so a later restart faults it at once. A
-read below the slots the index may already hold from before the restart (a checkpoint can run ahead of the frontier)
-fails `HORIZON_STALE`.
+Until recovery completes, CRAFT ops return `volume_error::OFFLINE`. A recovery that fails, or a journal that never
+replays (its log store is gone), faults the partition for good: its ops return `volume_error::INTERNAL_ERROR`, and its
+record is marked, so a later restart faults it at once. A read below the slots the index may already hold from before
+the restart (a checkpoint can run ahead of the frontier) fails `HORIZON_STALE`.
 
 A graceful shutdown first takes each partition's frontier to its `commit_lsn`, with checkpoints the partitions share
 rather than one each, so the blocks its index writes superseded are freed before it stops.
