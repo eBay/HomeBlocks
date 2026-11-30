@@ -546,17 +546,13 @@ void JournalWriteDeadlines::sweep(clock::time_point now) {
     std::vector< shared< Wait > > expired;
     {
         std::lock_guard lk{mu_};
-        while (!pending_.empty()) {
-            auto const& [w, deadline] = pending_.front();
-            if (!w->completed.load(std::memory_order_acquire)) {
-                if (deadline > now) break; // the rest are due later still
-                expired.push_back(w);
-            }
-            pending_.pop_front();
-        }
-        // A write still in flight at the front, a slow one or one whose completion was lost, would hold every completed
-        // write behind it until its own deadline: they go now.
-        std::erase_if(pending_, [](auto const& e) { return e.first->completed.load(std::memory_order_acquire); });
+        std::erase_if(pending_, [&](auto const& e) {
+            auto const& [w, deadline] = e;
+            if (w->completed.load(std::memory_order_acquire)) return true;
+            if (deadline > now) return false;
+            expired.push_back(w);
+            return true;
+        });
     }
     // Outside the lock: failing a wait resumes its writer.
     for (auto const& w : expired)

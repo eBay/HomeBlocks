@@ -1842,6 +1842,21 @@ TEST_F(CraftRaftEntriesTest, JournalWriteDeadlinesForgetCompletedWritesOnAdd) {
     EXPECT_EQ(deadlines.pending(), 1u);
 }
 
+// A write whose deadline is earlier than one ahead of it, as after the timeout is lowered at runtime, fails at its own
+// deadline, not once the one ahead leaves.
+TEST_F(CraftRaftEntriesTest, JournalWriteDeadlinesExpireEachAtItsOwnDeadline) {
+    JournalWriteDeadlines deadlines;
+    auto const t0 = JournalWriteDeadlines::clock::now();
+    auto const slow = std::make_shared< JournalWriteDeadlines::Wait >();
+    auto const quick = std::make_shared< JournalWriteDeadlines::Wait >();
+    deadlines.add(slow, t0 + std::chrono::seconds{30});
+    deadlines.add(quick, t0 + std::chrono::seconds{1});
+    deadlines.sweep(t0 + std::chrono::seconds{2});
+    EXPECT_TRUE(quick->completed.load()) << "waits behind the write ahead of it";
+    EXPECT_FALSE(slow->completed.load()) << "failed before its deadline";
+    EXPECT_EQ(deadlines.pending(), 1u);
+}
+
 // A sweep drops the completed writes behind one still in flight at the front: one whose completion is lost would
 // otherwise hold them all until its own deadline.
 TEST_F(CraftRaftEntriesTest, JournalWriteDeadlinesDropCompletedWritesBehindAStuckOne) {
