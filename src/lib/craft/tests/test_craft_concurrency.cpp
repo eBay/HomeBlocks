@@ -99,8 +99,6 @@ public:
             co_return std::unexpected(std::make_error_condition(std::errc::no_such_file_or_directory));
         co_return it->second;
     }
-
-    async_status truncate_to(int64_t) override { co_return ok(); }
     async_status free_data(homestore::multi_blk_id) override { co_return ok(); }
     async_status free_slot(int64_t) override {
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
@@ -638,6 +636,22 @@ TEST(AsyncMutexTest, LockOnAFreeMutexDoesNotWait) {
         EXPECT_TRUE(mu.locked());
     }
     EXPECT_FALSE(mu.locked());
+}
+
+// holds() is true only for a lock on this mutex that hasn't been released.
+TEST(AsyncMutexTest, HoldsOnlyItsOwnLock) {
+    AsyncMutex mu;
+    AsyncMutex other;
+    auto lock = mu.try_lock();
+    auto other_lock = other.try_lock();
+    ASSERT_TRUE(lock.has_value());
+    ASSERT_TRUE(other_lock.has_value());
+
+    EXPECT_TRUE(mu.holds(*lock));
+    EXPECT_FALSE(mu.holds(*other_lock));
+    EXPECT_FALSE(mu.holds(AsyncMutex::Lock{}));
+    lock->reset();
+    EXPECT_FALSE(mu.holds(*lock));
 }
 
 // Waiters get the mutex in arrival order, each straight from the last holder: it never goes free in between, so a

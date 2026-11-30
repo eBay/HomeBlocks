@@ -24,6 +24,7 @@
 // craft_repl_dev.cpp directly (same pattern as test_craft_truncate.cpp).
 
 #include <condition_variable>
+#include <functional>
 #include <gtest/gtest.h>
 #include <map>
 #include <mutex>
@@ -59,8 +60,11 @@ class MockCraftJournalBackend : public CraftJournalBackend {
 public:
     std::map< int64_t, JournalSlot > slots;
     int free_data_calls{0};
+    int free_slot_calls{0};
+    std::vector< homestore::multi_blk_id > freed_blkids; // every free_data() call, in order
     homestore::blk_num_t next_blk_num{1000};
     std::optional< int64_t > fail_on_read; // if set, read_slot for that lsn returns an error
+    std::function< void() > on_read_data;  // if set, runs at the start of each read_data()
     std::vector< int64_t > read_lsns;      // every lsn read_slot() was asked for, in order
     // Opt-in blocking gate for read_slot(), default open (no blocking) -- lets a test create a real,
     // observable window during rebuild_overlay()'s walk (e.g. to verify recovering_'s client-I/O gate
@@ -119,13 +123,13 @@ public:
             co_return std::unexpected(std::make_error_condition(std::errc::no_such_file_or_directory));
         co_return it->second;
     }
-
-    async_status truncate_to(int64_t) override { co_return ok(); }
-    async_status free_data(homestore::multi_blk_id) override {
+    async_status free_data(homestore::multi_blk_id blkid) override {
         ++free_data_calls;
+        freed_blkids.push_back(blkid);
         co_return ok();
     }
     async_status free_slot(int64_t) override {
+        ++free_slot_calls;
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     }
     // Same error category HomeStoreCraftJournalBackend::read_data returns for a real async_read
@@ -133,6 +137,7 @@ public:
     // filesystem-shaped condition, so this mirrors production's actual error vocabulary rather than
     // borrowing an unrelated POSIX errno.
     async_status read_data(homestore::multi_blk_id blkid, sisl::sg_list& dest) override {
+        if (on_read_data) on_read_data();
         auto* buf = static_cast< uint8_t* >(dest.iovs[0].iov_base);
         size_t offset = 0;
         auto pieces = blkid.iterate();
@@ -280,6 +285,16 @@ protected:
                                         sisl::blob{key.data(), static_cast< uint32_t >(key.size())}, {}, ctx);
     }
 
+    // Commits an InternalLogin at term with watermark rs_commit_lsn, as RAFT would; it applies unless the queue's busy.
+    void commit_login(uint64_t term, int64_t rs_commit_lsn) {
+        std::vector< uint8_t > header(sizeof(CraftEntryHeader));
+        reinterpret_cast< CraftEntryHeader* >(header.data())->type = CraftEntryType::InternalLogin;
+        std::vector< uint8_t > key(sizeof(InternalLoginPayload));
+        serialize_internal_login(key.data(), /*client_token=*/7, term, rs_commit_lsn);
+        dev_->raft_listener().on_commit(1, sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
+                                        sisl::blob{key.data(), static_cast< uint32_t >(key.size())}, {}, {});
+    }
+
     auto do_read(int64_t read_lsn, lba_t lba, uint32_t nlbas) {
         dest_buf_.assign(nlbas * k_page_size, 0xFF); // non-zero filler so hole-zeroing is actually observable
         sisl::sg_list dest;
@@ -290,6 +305,22 @@ protected:
             [this](lba_t s, lba_t e, std::vector< std::pair< VolumeIndexKey, VolumeIndexValue > >& out) {
                 return index_.read_from_index(s, e, out);
             }));
+    }
+
+    // do_read() as a read from the session at `term`; `on_lookup` runs as the read looks up the index.
+    auto do_read_as(uint64_t term, int64_t read_lsn, lba_t lba, uint32_t nlbas,
+                    std::function< void() > on_lookup = {}) {
+        dest_buf_.assign(nlbas * k_page_size, 0xFF);
+        sisl::sg_list dest;
+        dest.size = dest_buf_.size();
+        dest.iovs.push_back(iovec{dest_buf_.data(), dest_buf_.size()});
+        return homeblocks::detail::sync_get(dev_->read_with(
+            read_lsn, lba * k_page_size, nlbas * k_page_size, std::move(dest),
+            [this, on_lookup](lba_t s, lba_t e, std::vector< std::pair< VolumeIndexKey, VolumeIndexValue > >& out) {
+                if (on_lookup) on_lookup();
+                return index_.read_from_index(s, e, out);
+            },
+            term));
     }
 
     std::vector< uint8_t > dest_buf_;
@@ -1197,6 +1228,126 @@ TEST_F(CraftCommitTest, TruncateRemovesOverlayEntriesAboveLsn) {
     EXPECT_EQ(dev_->overlay_lsn_for(1), -1); // pruned: 5 > truncation point 4, rolled back
 }
 
+// truncate() runs the login's sequence: dropping an LBA's newest overlay entry re-publishes the older write at or below
+// the truncation point, which a read would otherwise skip for the index's value.
+TEST_F(CraftCommitTest, TruncateRepublishesTheWriteItUncovered) {
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 0, /* lba = */ 0, /* nlbas = */ 1).has_value());
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 1, /* lba = */ 0, /* nlbas = */ 1).has_value());
+    ASSERT_EQ(dev_->overlay_lsn_for(0), 1);
+
+    auto r = homeblocks::detail::sync_get(dev_->truncate(0));
+    ASSERT_TRUE(r.has_value());
+
+    EXPECT_EQ(dev_->last_append_lsn(), 0);
+    EXPECT_EQ(dev_->overlay_lsn_for(0), 0);
+}
+
+// A login commits while a commit run is indexing slot 1, with that slot as its watermark: the run had planned to reach
+// slot 3, but stops at the slots the login dropped rather than index them.
+TEST_F(CraftCommitTest, CommitRunStopsAtSlotsALoginDropped) {
+    for (int64_t dlsn = 0; dlsn <= 3; ++dlsn)
+        ASSERT_TRUE(do_write_data(0, dlsn, /* lba = */ dlsn, /* nlbas = */ 1).has_value());
+    bool committed = false;
+
+    auto r = homeblocks::detail::sync_get(dev_->commit_with(
+        /* upto_lsn = */
+        3,
+        [&](lba_t s, lba_t e, std::unordered_map< lba_t, BlockInfo >& info) {
+            if (s == 1 && !std::exchange(committed, true)) commit_login(/*term=*/1, /*rs_commit_lsn=*/1);
+            return index_.write_to_index(s, e, info);
+        },
+        [this](lba_t s, lba_t e, std::vector< homestore::blk_id >& freed) {
+            return index_.delete_lba_range(s, e, freed);
+        }));
+
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(dev_->commit_lsn(), 1);
+    EXPECT_TRUE(index_.entries.contains(1));
+    EXPECT_FALSE(index_.entries.contains(2));
+    EXPECT_FALSE(index_.entries.contains(3));
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
+// The same login, with the slot being indexed above its watermark: commit_lsn is still 2 while the run indexes slot 3,
+// so truncating to 2 would free blocks the index is about to point at. The member faults instead, keeping its term, its
+// tail and the slot's blocks, and the run indexes the slot.
+TEST_F(CraftCommitTest, ALoginBelowTheSlotBeingIndexedFaultsThePartition) {
+    for (int64_t dlsn = 0; dlsn <= 3; ++dlsn)
+        ASSERT_TRUE(do_write_data(0, dlsn, /* lba = */ dlsn, /* nlbas = */ 1).has_value());
+    auto const committed_to = do_commit(2);
+    ASSERT_TRUE(committed_to.has_value());
+    ASSERT_EQ(*committed_to, 2);
+    bool committed = false;
+
+    auto r = homeblocks::detail::sync_get(dev_->commit_with(
+        /* upto_lsn = */
+        3,
+        [&](lba_t s, lba_t e, std::unordered_map< lba_t, BlockInfo >& info) {
+            if (s == 3 && !std::exchange(committed, true)) commit_login(/*term=*/1, /*rs_commit_lsn=*/2);
+            return index_.write_to_index(s, e, info);
+        },
+        [this](lba_t s, lba_t e, std::vector< homestore::blk_id >& freed) {
+            return index_.delete_lba_range(s, e, freed);
+        }));
+
+    ASSERT_TRUE(committed);
+    EXPECT_TRUE(dev_->is_faulted());
+    EXPECT_EQ(dev_->term(), 0u);
+    EXPECT_EQ(dev_->last_append_lsn(), 3);
+    EXPECT_EQ(journal_->free_slot_calls, 0);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+    EXPECT_TRUE(index_.entries.contains(3));
+}
+
+// An old-session read looks up the index while a login commits with a watermark below the LBA's newest write: the
+// truncation drops that write from the overlay, and the older one at the watermark isn't back until the login applies,
+// so all that's left to serve is the index's value, older than both. The read fails STALE_TERM instead.
+TEST_F(CraftCommitTest, ALoginCommittingWhileAReadLooksUpTheIndexFailsTheRead) {
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 0, /* lba = */ 0, /* nlbas = */ 1).has_value());
+    ASSERT_TRUE(do_commit(0).has_value());
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 1, /* lba = */ 0, /* nlbas = */ 1).has_value());
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 2, /* lba = */ 0, /* nlbas = */ 1).has_value());
+    ASSERT_EQ(dev_->commit_lsn(), 0);
+    ASSERT_EQ(dev_->overlay_lsn_for(0), 2);
+    dev_->pause_apply();
+
+    auto const r = do_read_as(/*term=*/0, /*read_lsn=*/2, /*lba=*/0, /*nlbas=*/1,
+                              [this] { commit_login(/*term=*/1, /*rs_commit_lsn=*/1); });
+
+    EXPECT_EQ(dev_->overlay_lsn_for(0), -1); // 2 is dropped, and 1 isn't back yet
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+
+    dev_->resume_apply();
+
+    EXPECT_EQ(dev_->term(), 1u);
+    EXPECT_EQ(dev_->overlay_lsn_for(0), 1);
+}
+
+// An old-session read has resolved the LBA's newest write, above a login's watermark, and is reading its blocks when
+// the login commits and applies: the apply frees them, and a new-session write may reuse them. The read fails
+// STALE_TERM rather than return what it read.
+TEST_F(CraftCommitTest, ALoginAppliedWhileAReadReadsItsBlocksFailsTheRead) {
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 0, /* lba = */ 0, /* nlbas = */ 1).has_value());
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 1, /* lba = */ 0, /* nlbas = */ 1).has_value());
+    ASSERT_EQ(dev_->overlay_lsn_for(0), 1);
+    bool committed = false;
+    journal_->on_read_data = [this, &committed] {
+        if (!std::exchange(committed, true)) commit_login(/*term=*/1, /*rs_commit_lsn=*/0);
+    };
+
+    auto const r = do_read_as(/*term=*/0, /*read_lsn=*/1, /*lba=*/0, /*nlbas=*/1);
+    journal_->on_read_data = nullptr;
+
+    ASSERT_TRUE(committed);
+    EXPECT_EQ(dev_->term(), 1u);             // applied during the read
+    EXPECT_EQ(journal_->free_slot_calls, 1); // slot 1, whose blocks the read was reading
+    EXPECT_EQ(dev_->overlay_lsn_for(0), 0);
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+}
+
 // ── commit() resume after a gap fills ─────────────────────────────────────────
 
 // After a previously-missing dLSN is filled, a subsequent commit() must apply through it and reach
@@ -1532,11 +1683,15 @@ TEST_F(CraftCommitTest, SyncAdvanceWaitsOutARunningCommit) {
 }
 
 // An index failure stops a Sync's advance just below the failing slot, as it does a piggybacked commit's. The apply
-// itself still succeeds: the advance is best effort, and a login sees commit_lsn short of its watermark.
-TEST_F(CraftCommitTest, SyncAdvanceStopsBelowAnIndexFailure) {
+// itself still succeeds: the advance is best effort, and a login sees commit_lsn short of its watermark. Once the
+// failure clears, the next advance resumes at that slot and indexes each remaining slot exactly once.
+TEST_F(CraftCommitTest, SyncAdvanceStopsBelowAnIndexFailureAndResumesOnceItClears) {
+    bool failing = true;
+    std::map< lba_t, int > writes;
     dev_->use_test_index(
-        [this](lba_t s, lba_t e, std::unordered_map< lba_t, BlockInfo >& info) -> status {
-            if (s == 3) return std::unexpected(volume_error::INDEX_ERROR);
+        [&](lba_t s, lba_t e, std::unordered_map< lba_t, BlockInfo >& info) -> status {
+            if (s == 3 && failing) return std::unexpected(volume_error::INDEX_ERROR);
+            ++writes[s];
             return index_.write_to_index(s, e, info);
         },
         [this](lba_t s, lba_t e, std::vector< homestore::blk_id >& freed) {
@@ -1557,11 +1712,30 @@ TEST_F(CraftCommitTest, SyncAdvanceStopsBelowAnIndexFailure) {
     EXPECT_EQ(dev_->commit_lsn(), 2);
     EXPECT_TRUE(index_.entries.count(2));
     EXPECT_FALSE(index_.entries.count(3));
+    auto const stop = dev_->last_commit_stop(); // what login_sync() names
+    ASSERT_TRUE(stop.has_value());
+    EXPECT_EQ(stop->lsn, 3);
+    EXPECT_EQ(stop->error, make_error_condition(volume_error::INDEX_ERROR));
+
+    failing = false;
+    commit_sync(/*rs_commit_lsn=*/5);
+
+    EXPECT_FALSE(dev_->last_commit_stop().has_value());
+    EXPECT_EQ(dev_->commit_lsn(), 5);
+    EXPECT_EQ(writes, (std::map< lba_t, int >{{0, 1}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}}));
 }
 
 // Same for a slot that can't be read back from the journal.
-TEST_F(CraftCommitTest, SyncAdvanceStopsBelowAJournalReadFailure) {
-    use_fake_index();
+TEST_F(CraftCommitTest, SyncAdvanceStopsBelowAJournalReadFailureAndResumesOnceItClears) {
+    std::map< lba_t, int > writes;
+    dev_->use_test_index(
+        [&](lba_t s, lba_t e, std::unordered_map< lba_t, BlockInfo >& info) {
+            ++writes[s];
+            return index_.write_to_index(s, e, info);
+        },
+        [this](lba_t s, lba_t e, std::vector< homestore::blk_id >& freed) {
+            return index_.delete_lba_range(s, e, freed);
+        });
     dev_->seed_lsns(5, {});
     for (int64_t lsn = 0; lsn <= 5; ++lsn)
         journal_->add_data_slot(lsn, /*lba=*/static_cast< lba_t >(lsn), /*nlbas=*/1,
@@ -1578,6 +1752,111 @@ TEST_F(CraftCommitTest, SyncAdvanceStopsBelowAJournalReadFailure) {
     EXPECT_EQ(dev_->commit_lsn(), 2);
     EXPECT_TRUE(index_.entries.count(2));
     EXPECT_FALSE(index_.entries.count(3));
+    auto const stop = dev_->last_commit_stop();
+    ASSERT_TRUE(stop.has_value());
+    EXPECT_EQ(stop->lsn, 3);
+    EXPECT_EQ(stop->error, std::make_error_condition(std::errc::io_error));
+
+    journal_->fail_on_read.reset();
+    commit_sync(/*rs_commit_lsn=*/5);
+
+    EXPECT_FALSE(dev_->last_commit_stop().has_value());
+    EXPECT_EQ(dev_->commit_lsn(), 5);
+    EXPECT_EQ(writes, (std::map< lba_t, int >{{0, 1}, {1, 1}, {2, 1}, {3, 1}, {4, 1}, {5, 1}}));
+}
+
+// A client's piggybacked commit (keep_alive() here) records the stop the same way, and a later run that gets past the
+// slot clears it.
+TEST_F(CraftCommitTest, PiggybackedCommitRecordsAndClearsTheStop) {
+    bool failing = true;
+    dev_->use_test_index(
+        [&](lba_t s, lba_t e, std::unordered_map< lba_t, BlockInfo >& info) -> status {
+            if (s == 1 && failing) return std::unexpected(volume_error::INDEX_ERROR);
+            return index_.write_to_index(s, e, info);
+        },
+        [this](lba_t s, lba_t e, std::vector< homestore::blk_id >& freed) {
+            return index_.delete_lba_range(s, e, freed);
+        });
+    dev_->seed_lsns(2, {});
+    for (int64_t lsn = 0; lsn <= 2; ++lsn)
+        journal_->add_data_slot(lsn, /*lba=*/static_cast< lba_t >(lsn), /*nlbas=*/1,
+                                /*blk_num=*/static_cast< homestore::blk_num_t >(100 + lsn),
+                                {static_cast< homestore::csum_t >(lsn)});
+
+    auto const failed =
+        homeblocks::detail::sync_get(dev_->keep_alive(craft::client_hdr{0, /*commit_lsn=*/2, /*all_committed=*/-1}));
+
+    EXPECT_FALSE(failed.has_value()); // keep_alive() surfaces its commit's failure
+    EXPECT_EQ(dev_->commit_lsn(), 0);
+    auto const stop = dev_->last_commit_stop();
+    ASSERT_TRUE(stop.has_value());
+    EXPECT_EQ(stop->lsn, 1);
+
+    failing = false;
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->keep_alive(craft::client_hdr{0, 2, -1})).has_value());
+
+    EXPECT_EQ(dev_->commit_lsn(), 2);
+    EXPECT_FALSE(dev_->last_commit_stop().has_value());
+}
+
+// A Sync's advance over an index that already maps the LBAs: a write and an unmap acked with no piggybacked commit
+// read back as the new data and as zeros once a Sync passes them, and the blocks they supersede are freed.
+TEST_F(CraftCommitTest, SyncAdvanceOverAMappedIndexServesNewDataAndFreesOldBlocks) {
+    use_fake_index();
+    seed_index_entry(/*lba=*/0, /*blk_num=*/500, std::vector< uint8_t >(k_page_size, 0x11));
+    seed_index_entry(/*lba=*/1, /*blk_num=*/501, std::vector< uint8_t >(k_page_size, 0x22));
+    ASSERT_TRUE(do_write_data(0, /*dlsn=*/0, /*lba=*/0, /*nlbas=*/1).has_value());
+    ASSERT_TRUE(do_write_zeros(0, /*dlsn=*/1, /*lba=*/1, /*nlbas=*/1).has_value());
+    ASSERT_EQ(dev_->commit_lsn(), -1);
+
+    commit_sync(/*rs_commit_lsn=*/1);
+
+    EXPECT_EQ(dev_->commit_lsn(), 1);
+    std::vector< homestore::blk_num_t > freed;
+    for (auto const& blkid : journal_->freed_blkids)
+        freed.push_back(blkid.blk_num());
+    EXPECT_EQ(freed, (std::vector< homestore::blk_num_t >{500, 501})); // the superseded blocks, not the new one
+    auto r = do_read(/*read_lsn=*/1, /*lba=*/0, /*nlbas=*/2);
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r->extents.size(), 2u);
+    EXPECT_FALSE(r->extents[0].hole);
+    EXPECT_TRUE(r->extents[1].hole);
+    std::vector< uint8_t > expected(k_page_size, 0xAB); // do_write_data's fill
+    expected.insert(expected.end(), k_page_size, 0);
+    EXPECT_EQ(dest_buf_, expected);
+}
+
+// A Sync whose watermark commit_lsn has already reached has nothing to index, so it doesn't wait for a commit run
+// that's going: it applies at once, rather than parking the apply queue behind a client's commit.
+TEST_F(CraftCommitTest, SyncAlreadyCoveredDoesNotWaitForARunningCommit) {
+    dev_->seed_lsns(3, {});
+    for (int64_t lsn = 0; lsn <= 3; ++lsn)
+        journal_->add_data_slot(lsn, /*lba=*/static_cast< lba_t >(lsn), /*nlbas=*/1,
+                                /*blk_num=*/static_cast< homestore::blk_num_t >(100 + lsn),
+                                {static_cast< homestore::csum_t >(lsn)});
+    ASSERT_TRUE(do_commit(1).has_value());
+    ASSERT_EQ(dev_->commit_lsn(), 1);
+    bool synced = false;
+    std::optional< status > during_run;
+
+    auto r = homeblocks::detail::sync_get(dev_->commit_with(
+        3,
+        [&](lba_t s, lba_t e, std::unordered_map< lba_t, BlockInfo >& info) {
+            if (s == 2 && !std::exchange(synced, true)) {
+                auto const ctx = make_test_proposal_ctx();
+                commit_sync(/*rs_commit_lsn=*/1, ctx);
+                during_run = take_test_proposal_outcome(ctx);
+            }
+            return index_.write_to_index(s, e, info);
+        },
+        [this](lba_t s, lba_t e, std::vector< homestore::blk_id >& freed) {
+            return index_.delete_lba_range(s, e, freed);
+        }));
+
+    ASSERT_TRUE(r.has_value());
+    ASSERT_TRUE(during_run.has_value()); // applied inside the run, not once it ended
+    EXPECT_TRUE(during_run->has_value());
+    EXPECT_EQ(dev_->commit_lsn(), 3);
 }
 
 } // namespace

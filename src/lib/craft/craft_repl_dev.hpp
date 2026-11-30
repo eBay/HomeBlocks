@@ -28,13 +28,14 @@
 #include <deque>
 #include <functional>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace homestore {
@@ -77,9 +78,12 @@ struct CraftPartitionState {
 
 // One journal slot returned by fetch_data() (server-to-server resync; never crosses the CLIENT wire). Four-way:
 // data (is_empty=false, all_zeros=false), zero write (all_zeros=true, no data), Empty (is_empty=true), or
-// omitted from the response (not-present-here).
+// omitted from the response (not-present-here). A fetched slot must carry its real journal term: one left at 0 looks
+// written before every login, so after the first login a live copy counts as dropped. Don't wire a transport whose
+// wire has no term (craft_client's slot_desc today; craft-client-changes.md 3.6).
 struct JournalSlot {
     int64_t lsn{-1};
+    uint64_t term{0}; // session term the slot was written at; a requester rejects one a later login dropped
     bool is_empty{false};
     bool all_zeros{false};
     lba_t lba_off_bytes{0};
@@ -122,16 +126,14 @@ public:
     // Allocate blocks and write the data payload. Called BEFORE write_slot for non-zero writes.
     // all_zeros=true and empty data bypass this; write_slot receives an empty multi_blk_id.
     virtual async_result< homestore::multi_blk_id > alloc_write_data(sisl::sg_list const& data, lba_count_t len) = 0;
-    // term is the session term captured from state_.term at write() time — stored in
-    // CraftJournalEntry so recovery can skip stale-tail entries written under a deposed leader.
+    // term is the session term the slot was written at: write()'s session, or a fetched slot's own term for a fill.
+    // Stored in CraftJournalEntry, so recovery and peers can tell a slot a later login dropped.
     // csums is one crc16 per LBA in [lba, lba+len) (byte len / this device's lba_size), computed by
     // the caller while the data is still in memory; empty for all_zeros (no data, nothing to sum).
     virtual async_status write_slot(int64_t lsn, uint64_t term, lba_t lba, lba_count_t len,
                                     homestore::multi_blk_id blkid, bool all_zeros,
                                     std::vector< homestore::csum_t > const& csums) = 0;
     virtual async_result< JournalSlot > read_slot(int64_t lsn) = 0;
-    // Drop all entries with seq_num > lsn; lsn becomes the new journal tail.
-    virtual async_status truncate_to(int64_t lsn) = 0;
     // Release blocks previously allocated by alloc_write_data. Called when write_slot fails or
     // when the write is discarded post-flight (stale term). Free errors are logged but non-fatal.
     virtual async_status free_data(homestore::multi_blk_id blkid) = 0;
@@ -195,6 +197,8 @@ public:
     // (S9) must treat a missed deadline as a hard failure, same as an unreachable peer -- this interface
     // only carries the contract; there's nothing to enforce yet since today's only implementations are
     // direct function calls (production is unwired, tests call synchronously).
+    // Each slot comes back with its journal term (see JournalSlot). A slot the peer holds but a login dropped stays
+    // missing here until a later catch-up reaches a member holding the live one, so don't keep asking the same peer.
     virtual async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >& lsns,
                                                                   uint32_t timeout_ms) = 0;
     // Broadcasts fetch_data(lsns) to every OTHER responding replica-set member; a non-responding member
@@ -547,15 +551,15 @@ public:
     // pass is_login=false and never quiesce.
     async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t term, bool is_login);
 
-    // Drop all journal entries with dLSN > lsn; clear missing-set entries above lsn; clamp last_append_lsn and
-    // the periodic-sync baseline; prune any overlay entry whose recorded lsn > lsn (it referenced a now-rolled-back
-    // write -- leaving it would let a later read serve stale data from a write that no longer exists in the
-    // journal). Called only during login (quiesced -- no concurrent writes). commit_lsn is NOT changed.
-    // FIXME(S4/S7): before dropping entries here, force a completed checkpoint --
-    // co_await checkpoint_trigger_(true). Once entries above/below lsn are gone, the journal is
-    // no longer a durable record of them; if HomeStore's checkpoint has only been requested and not yet
-    // completed, a crash in between loses that data. HomeStore's own IndexTable::destroy() hits the
-    // identical problem and force-flushes before removing its superblock for exactly this reason.
+    // Drops every slot above lsn: clamps last_append_lsn and the Sync baselines, clears the missing and Empty marks
+    // above lsn and prunes the overlay above it, then waits for writes in flight, frees the dropped slots' blocks and
+    // re-publishes an older surviving write for an LBA whose newest entry it dropped. commit_lsn is not changed, and an
+    // lsn below a slot already indexed fails with invalid_argument, changing nothing. The journal records stay, as
+    // HomeStore's rollback assumes in-order appends: nothing reads past last_append_lsn, and a new write to the dLSN
+    // replaces the record. Recovery (S8) must skip them using every login's (term, rs_commit_lsn), as rpcs.md #10
+    // describes, and must not re-commit their freed blocks. The caller fences writes first and keeps lsn at
+    // or above every committed Sync's watermark. InternalLogin runs the same two halves: truncate_tail_locked() at its
+    // commit, finish_tail_truncation() at its apply.
     async_status truncate(int64_t lsn);
 
     // LEADER-only. Proposes a SyncRSCommitLSN RAFT entry and waits for it to commit. The proposer behind the
@@ -583,6 +587,12 @@ public:
     async_status rebuild_overlay();
 
     // ── observability ─────────────────────────────────────────────────────
+
+    // Where a commit run last stopped on a failure: the slot it couldn't read back or index, and why.
+    struct CommitStop {
+        int64_t lsn{-1};
+        std::error_condition error{};
+    };
 
     size_t missing_count() const {
         std::lock_guard lk{state_mu_};
@@ -702,7 +712,8 @@ public:
     // Seeds partition watermarks and the missing set directly, bypassing write().
     // Only compiled when _PRERELEASE is defined; never present in production binaries.
     void seed_lsns(int64_t last_append, std::initializer_list< int64_t > missing = {});
-    // Seeds commit_lsn independently of seed_lsns (which only touches last_append + missing).
+    // Seeds commit_lsn, raising last_append_lsn to it and dropping missing slots at or below it, so the state stays
+    // reachable (seed_lsns only touches last_append and missing).
     void seed_commit_lsn(int64_t commit);
     // The journal's record of slot lsn.
     async_result< JournalSlot > journal_slot_for_test(int64_t lsn) { return journal_->read_slot(lsn); }
@@ -714,6 +725,8 @@ public:
     void seed_term(uint64_t term);
     // Marks lsn as having a journal write in flight, as write() does while its write is outstanding.
     void seed_in_flight(int64_t lsn);
+    // Lands a seeded in-flight write: releases its claim as the write would, waking any drain.
+    void release_in_flight(int64_t lsn) { release_slot_write(lsn); }
 
     // Test seam for commit(): runs the same apply-one-slot algorithm, but the index write/delete
     // operations are injected rather than routed through indx_tbl_, so tests can exercise commit()'s
@@ -727,9 +740,10 @@ public:
     // Test seam for read(): runs the same read algorithm, but the index read operation is injected
     // rather than routed through indx_tbl_, so tests can exercise read()'s logic (index/overlay merge,
     // horizon clamp, checksum verification, read-time all-zero collapse) against a fake index instead
-    // of a real VolumeIndexTable.
+    // of a real VolumeIndexTable. With a term, it reads as that session's read() does.
     async_result< craft::read_result > read_with(int64_t read_lsn, uint64_t addr, uint64_t len, sisl::sg_list dest,
-                                                 read_index_fn_t read_fn);
+                                                 read_index_fn_t read_fn,
+                                                 std::optional< uint64_t > term = std::nullopt);
 
     // Test-only observability for the watchdog: counts ticks that found the session stale, on any member
     // (counted before the leader check, so it's independent of whether a CraftRaftProposer is wired).
@@ -758,6 +772,11 @@ public:
     int64_t client_commit_lsn() const {
         std::lock_guard lk{state_mu_};
         return client_commit_lsn_;
+    }
+
+    std::optional< CommitStop > last_commit_stop() const {
+        std::lock_guard lk{state_mu_};
+        return last_commit_stop_;
     }
 
     bool overlay_has_extent(int64_t lsn) const {
@@ -919,7 +938,8 @@ private:
     };
     async_result< LoginPoll > login_poll(uint64_t term);
 
-    // Login step 2, leader-only: resolves every slot this member lacks up to rs_commit_lsn, holes below its own
+    // Login step 2, leader-only: waits for this member's writes still in flight (the poll quiesced them, so each lands
+    // published), then resolves every slot this member lacks up to rs_commit_lsn, holes below its own
     // last_append_lsn included, counting only the quiesced members' lacks. All or nothing: the watermark is fixed by
     // the poll, so any slot left unresolved fails NO_QUORUM before anything is proposed; a partition that is or becomes
     // faulted fails INTERNAL_ERROR. Returns the Empty verdicts the login's SyncRSCommitLSN carries.
@@ -928,10 +948,10 @@ private:
 
     // Login step 3, leader-only, under watermark_mu_ (`lock` is the proof): proposes SyncRSCommitLSN{rs_commit_lsn,
     // the new client's token, the step-2 verdicts} and waits for the leader to apply it, then checks the leader is
-    // exactly at rs_commit_lsn. Always proposes, even if rs_commit_lsn is already covered. Fails NO_QUORUM if
-    // commit_lsn isn't rs_commit_lsn afterwards (a late Sync past it, or a slot still missing), STALE_TERM if a login
-    // replaced the session meanwhile, INTERNAL_ERROR if the partition is or becomes faulted, and otherwise with
-    // propose_entry()'s error (NOT_LEADER, timed_out, ...).
+    // exactly at rs_commit_lsn. Always proposes, even if rs_commit_lsn is already covered. Never waits for a commit
+    // run. Fails NO_QUORUM if the leader isn't exactly at rs_commit_lsn afterwards (it holds a slot past it after a
+    // late Sync, or a slot is still missing), STALE_TERM if a login replaced the session meanwhile, INTERNAL_ERROR if
+    // the partition is or becomes faulted, and otherwise with propose_entry()'s error (NOT_LEADER, timed_out, ...).
     async_status login_sync(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
                             std::vector< int64_t > empty_slots, uint64_t term);
 
@@ -977,7 +997,10 @@ private:
         CraftEntryType type{};
         int64_t rs_commit_lsn{-1}; // SyncRSCommitLSN, InternalLogin
         uint64_t client_token{0};
-        std::vector< int64_t > to_free{}; // SyncRSCommitLSN: held slots its verdicts voided
+        // Slots whose blocks the apply frees. SyncRSCommitLSN: held slots its verdicts voided. InternalLogin: journaled
+        // slots its truncation dropped.
+        std::vector< int64_t > to_free{};
+        bool republish{false}; // InternalLogin: its truncation dropped overlay entries
         // InternalLogin: its new term. SyncRSCommitLSN: the session it was proposed in.
         uint64_t term{0};
         intrusive< homestore::repl_req_ctx > ctx{}; // this member's own proposal, if any; completed once applied
@@ -993,9 +1016,9 @@ private:
         }
     };
     // Admits a committed entry: unless the queue is stopped, makes its commit-time effects (a Sync's state change from
-    // empty_slots, or its rejection if a committed login replaced its session; an InternalLogin's write fence, or its
-    // rejection if a committed Sync is past its watermark) and queues the rest. Under apply_mu_, so once stop_apply()
-    // has run, nothing changes.
+    // empty_slots, or its rejection if a committed login replaced its session; a newer InternalLogin's write fence and
+    // truncation, or its rejection if a committed Sync is past its watermark) and queues the rest. Under apply_mu_, so
+    // once stop_apply() has run, nothing changes.
     void enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots = {});
     std::optional< PendingApply > next_apply();
     async_status drain_apply();
@@ -1030,9 +1053,27 @@ private:
     // Both halves back to back, for tests that apply a Sync without the queue.
     async_status apply_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint64_t client_token,
                                           std::vector< int64_t > empty_slots);
-    // InternalLogin's apply, run by the apply queue: the new session is made durable, then admitted. Fails STALE_TERM
-    // if the entry's term isn't newer, and it was ignored.
-    async_status apply_internal_login(uint64_t client_token, uint64_t term);
+    // What truncate_tail_locked() dropped: the journaled slots, whose blocks the caller frees, and whether overlay
+    // entries went with them (an older write to one of their LBAs may then need re-publishing).
+    struct TailTruncation {
+        std::vector< int64_t > slots;
+        bool overlay_dropped{false};
+    };
+    // truncate()'s state change, under state_mu_: InternalLogin's at its commit, so it lands in log order before a
+    // later Sync's install. Also marks writes in flight above lsn in truncated_in_flight_. Fails with
+    // invalid_argument, changing nothing, below a slot already indexed or being indexed.
+    result< TailTruncation > truncate_tail_locked(int64_t lsn);
+    // truncate()'s I/O, after truncate_tail_locked(): waits for writes in flight, frees the dropped slots (to_free),
+    // and re-publishes the overlay if entries were dropped from it (republish). If that fails it faults the partition
+    // and returns INTERNAL_ERROR. `who` prefixes its logs.
+    async_status finish_tail_truncation(std::vector< int64_t > const& to_free, bool republish, std::string_view who);
+    // Frees each slot's blocks; a failure is logged, and the blocks leak.
+    sisl::async::task< void > free_slots(std::vector< int64_t > const& lsns, std::string_view who);
+    // InternalLogin's apply, run by the apply queue: makes the new session durable, then finish_tail_truncation() for
+    // what its commit dropped (to_free, republish), then admits the session. STALE_TERM if the entry's term isn't
+    // newer, and it was ignored.
+    async_status apply_internal_login(uint64_t client_token, uint64_t term, std::vector< int64_t > const& to_free,
+                                      bool republish);
 
     // Advance commit_lsn toward upto_lsn by applying each committable slot to the index (internal
     // helper; never a wire op -- there is no standalone commit verb on the CRAFT wire). Stalls
@@ -1047,8 +1088,13 @@ private:
 
     // A SyncRSCommitLSN apply's commit advance up to rs_commit_lsn: waits for a running commit (commit_mu_), then runs
     // its own through commit_impl(), so each slot it steps over reaches the index. Best effort: an indexing failure
-    // stops it just below the failing slot, logged, and the apply still succeeds.
+    // stops it just below the failing slot, logged, and the apply still succeeds. Returns at once if commit_lsn has
+    // already reached rs_commit_lsn.
     async_status advance_commit_for_sync(int64_t rs_commit_lsn);
+    // commit_impl() for every caller: records a failed run's stop in last_commit_stop_ (and in `stop`, if given), and
+    // clears it once a run gets past that slot.
+    async_result< int64_t > run_commit(AsyncMutex::Lock const& lock, int64_t upto_lsn, IndexOps const* index,
+                                       CommitStop* stop = nullptr);
 
     // Core apply-one-slot algorithm behind every commit_lsn advance, under commit_mu_ (`lock`); only its run writes
     // commit_lsn. `index` is the index to apply each slot to: the volume's (commit(), a Sync's advance), a test
@@ -1130,6 +1176,9 @@ private:
     // a hole extent at read time (never at write time).
     async_result< craft::read_result > read_impl(int64_t read_lsn, uint64_t addr, uint64_t len, sisl::sg_list dest,
                                                  read_index_fn_t const& read_fn);
+    // read_impl() for a read from the session at `term`: STALE_TERM if a login committed while it ran.
+    async_result< craft::read_result > read_in_session(uint64_t term, int64_t read_lsn, uint64_t addr, uint64_t len,
+                                                       sisl::sg_list dest, read_index_fn_t const& read_fn);
 
     // Core overlay-population rule shared by write()'s post-flight update and rebuild_overlay():
     // highest-dLSN-wins per LBA -- an entry only replaces whatever's already at that LBA if dlsn is
@@ -1162,15 +1211,27 @@ private:
     bool missing_at_capacity_locked(int64_t lsn) const;
     // True if term is the current session and no newer login has committed. Caller holds state_mu_.
     bool session_current_locked(uint64_t term) const { return term == state_.term && term >= login_fence_term_; }
+    // True if a committed login dropped slot lsn as written at term: the first one after term has a watermark below
+    // lsn. That one is enough, as committed logins' watermarks never decrease (a login below a committed Sync's or an
+    // earlier login's is rejected at commit). Caller holds state_mu_.
+    bool dropped_by_login_locked(int64_t lsn, uint64_t term) const {
+        auto const first_after = login_rs_.upper_bound(term);
+        return first_after != login_rs_.end() && lsn > first_after->second;
+    }
+    // Erases the fetched slots a committed login dropped (dropped_by_login_locked()), which a peer that missed the
+    // login still holds, and logs them under `who`. Takes state_mu_.
+    void erase_login_dropped(std::vector< JournalSlot >& slots, std::string_view who);
     // True if a login poll has quiesced writes at term. Caller holds state_mu_.
     bool write_quiesced_locked(uint64_t term) const { return quiesce_term_ && term <= *quiesce_term_; }
+    // Releases lsn's write claim. The release that empties in_flight_write_dlsns_ resumes the drain_writes() callers on
+    // this thread, one at a time; a release made while it does leaves them to it.
+    void release_slot_write(int64_t lsn);
+    // Waits until no journal write is in flight. The caller fences new writes first, or the wait may not end.
+    sisl::async::task< void > drain_writes();
     struct SlotWriteClaim {
         CraftReplDev* dev;
         int64_t lsn;
-        ~SlotWriteClaim() {
-            std::lock_guard lk{dev->state_mu_};
-            dev->in_flight_write_dlsns_.erase(lsn);
-        }
+        ~SlotWriteClaim() { dev->release_slot_write(lsn); }
     };
 
     // Records write()/keep_alive() activity and, on the first call after login, arms the watchdog's
@@ -1202,11 +1263,12 @@ private:
     // TODO: Can this be replaced with boost::icl::interval_set? Particularly helpful when a write
     // comes in with a huge gap -- gap-fill loops (write(), apply_sync_rs_commit_lsn()) currently
     // insert one LSN at a time under state_mu_, which is O(gap width) instead of O(log ranges).
-    std::set< int64_t > missing_lsns_;         // gaps between commit_lsn and last_append_lsn
-    size_t max_missing_lsns_{2'000'000};       // see missing_at_capacity_locked(); overridden only by tests
-    std::unordered_set< int64_t > empty_lsns_; // slots positively verdicted Empty by a prior SyncRSCommitLSN (S5)
+    std::set< int64_t > missing_lsns_;   // gaps between commit_lsn and last_append_lsn
+    size_t max_missing_lsns_{2'000'000}; // see missing_at_capacity_locked(); overridden only by tests
+    std::set< int64_t > empty_lsns_;     // slots positively verdicted Empty by a prior SyncRSCommitLSN (S5)
     // Held by the one commit_impl() run allowed at a time, the only writer of commit_lsn: a piggybacked commit
-    // try_lock()s and skips, a Sync's advance lock()s and waits its turn.
+    // try_lock()s and skips, a Sync's advance (unless commit_lsn already covers its watermark) lock()s and waits its
+    // turn.
     AsyncMutex commit_mu_;
     // indx_tbl_'s operations, built once in the constructor; or the test double use_test_index() set; or none
     // (write-path-only tests).
@@ -1214,12 +1276,20 @@ private:
     // Highest slot commit_impl() has started indexing, so apply's Empty guard sees it before commit_lsn moves. Reset
     // to commit_lsn when the run ends. Guarded by state_mu_.
     int64_t indexing_lsn_{-1};
+    // Where the last failed commit run stopped (run_commit()), until a later run gets past that slot or a truncation
+    // drops it. Names the slot in login_sync()'s failure. Guarded by state_mu_.
+    std::optional< CommitStop > last_commit_stop_;
     // dlsns with a journal write outstanding, from write(), pre-resolution or apply catch-up -- see
     // write()'s doc comment at the in_flight_write_dlsns_.contains() check for why this exists.
     std::set< int64_t > in_flight_write_dlsns_;
+    // In-flight writes above a committed login's watermark: the login dropped their slots, so each discards itself
+    // when it lands. Erased with the claim.
+    std::set< int64_t > truncated_in_flight_;
+    std::vector< std::shared_ptr< sisl::async::value_awaitable< bool > > > drain_waiters_; // drain_writes() callers
+    bool resuming_drains_{false}; // a release_slot_write() is resuming drain_waiters_
     mutable std::mutex state_mu_; // guards state_, missing_lsns_, empty_lsns_, in_flight_write_dlsns_,
-                                  // last_checkpoint_lsn_, client_commit_lsn_, and the durable-state members
-                                  // (durable_ and its bookkeeping)
+                                  // truncated_in_flight_, drain_waiters_, resuming_drains_, last_checkpoint_lsn_,
+                                  // client_commit_lsn_, and the durable-state members (durable_ and its bookkeeping)
 
     // One highest-dLSN-unapplied entry per LBA in (commit_lsn, last_append_lsn]: makes an appended-
     // but-not-yet-committed write locally readable ahead of commit() applying it to the index.
@@ -1282,10 +1352,14 @@ private:
     // resolved prefix, so nothing at or below it is still in flight.
     // Reset when InternalLogin starts a new session. Guarded by state_mu_.
     int64_t client_commit_lsn_{-1};
-    // The term of the latest committed InternalLogin, raised at commit ahead of its apply: writes and leader rounds at
-    // a lower term are rejected (STALE_TERM), so the old session can't act while the login waits in the apply queue.
-    // Guarded by state_mu_.
+    // The term of the latest committed InternalLogin, raised at commit ahead of its apply: writes, reads and leader
+    // rounds at a lower term are rejected (STALE_TERM), so the old session can't act while the login waits in the apply
+    // queue. keep_alive changes over at the apply. Guarded by state_mu_.
     uint64_t login_fence_term_{0};
+    // Each committed login's watermark by term, recorded at its commit with its truncation; rejected and not-newer
+    // logins aren't. dropped_by_login_locked() reads it. In memory only: S8 must persist it, with empty_lsns_ (never
+    // pruned), so recovery can tell a dead journal record. Guarded by state_mu_.
+    std::map< uint64_t, int64_t > login_rs_;
     // Writes at or below this term are quiesced by a login poll (STALE_TERM); unset until the first poll. Only rises.
     // Fences writes only: reads, keep_alive and leader rounds go on. In memory only: a member that restarts before the
     // login finishes comes back unquiesced, a case left undefined. Guarded by state_mu_.
@@ -1307,9 +1381,10 @@ private:
     //     call can be in flight when it fires. Held to be an acceptable, explicitly documented limitation
     //     rather than adding suspension-point-granularity re-checks for a window that cannot occur under
     //     that contract; revisit if HomeStore's on_restart() timing guarantee ever changes.
-    //   - login() (still a stub -- see the "stubs" section) is NOT gated by this flag either. Once login()
-    //     is real, a concurrent login()->truncate() during recovery could destroy journal entries
-    //     rebuild_overlay() is still walking. Whoever implements real login() must also gate it here.
+    //   - login() (still a stub -- see the "stubs" section) is NOT gated by this flag either; whoever implements it
+    //     must gate it here. Nor is an InternalLogin committing during recovery: its truncation can race
+    //     rebuild_overlay(), which may then republish a slot it dropped. S8, which makes recovery real, must order
+    //     the two.
     //
     // A plain atomic bool suffices for the single-writer part: on_restart()/recover() are the only
     // writers, and HomeStore's OWN calling contract (not a runtime property of this class) is what

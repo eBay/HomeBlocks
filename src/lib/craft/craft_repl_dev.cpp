@@ -345,6 +345,7 @@ public:
 
         JournalSlot slot;
         slot.lsn = hdr.lsn;
+        slot.term = hdr.term;
         // Corruption / misplaced-record guard: hdr.lsn is a redundant copy of the seq_num this record
         // was written under. A mismatch means a corrupt on-disk blob (or, in principle, a misrouted
         // log-store sequence number) -- either way, trusting the record's other fields (lba/len/blkid)
@@ -388,14 +389,6 @@ public:
         slot.blkid.deserialize(blkid_blob, /* copy = */ true);
 
         co_return slot;
-    }
-
-    // Drop all journal entries with seq_num > lsn; lsn becomes the new tail.
-    // home_log_store::rollback(to_lsn) removes everything ABOVE to_lsn, which is exactly what we need.
-    async_status truncate_to(int64_t lsn) override {
-        if (!logstore_->rollback(static_cast< homestore::logstore_seq_num_t >(lsn)))
-            co_return std::unexpected(std::make_error_condition(std::errc::io_error));
-        co_return ok();
     }
 
     async_status free_data(homestore::multi_blk_id blkid) override {
@@ -839,6 +832,17 @@ async_result< std::vector< int64_t > > CraftReplDev::login_resolve(int64_t rs_co
         LOGE("login_resolve rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
+    {
+        // A login committed since the poll has replaced this session: the writes in flight may be the new session's.
+        std::lock_guard lk{state_mu_};
+        if (!session_current_locked(term)) {
+            LOGW("login_resolve: session {} was replaced -- abandoning rs_commit_lsn={}", term, rs_commit_lsn);
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+        }
+    }
+    // The poll quiesced this member's writes; one still in flight would leave its slot unresolved, so wait for each to
+    // land (published, not acked).
+    co_await drain_writes();
     auto pre = co_await pre_resolve_slots(rs_commit_lsn, term, std::move(quiesced));
     if (!pre) co_return std::unexpected(pre.error());
     // Rechecked after the await: a partition that faulted meanwhile can't vouch for these verdicts (a Sync that
@@ -857,7 +861,7 @@ async_result< std::vector< int64_t > > CraftReplDev::login_resolve(int64_t rs_co
 
 async_status CraftReplDev::login_sync(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
                                       std::vector< int64_t > empty_slots, uint64_t term) {
-    DEBUG_ASSERT(static_cast< bool >(lock), "login_sync without holding watermark_mu_");
+    DEBUG_ASSERT(watermark_mu_.holds(lock), "login_sync without holding watermark_mu_");
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login_sync rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -881,18 +885,29 @@ async_status CraftReplDev::login_sync(AsyncMutex::Lock const& lock, int64_t rs_c
              rs_commit_lsn);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
     }
-    // InternalLogin will truncate to rs_commit_lsn, so this member must be exactly there: past it (or past an applied
-    // Sync's watermark it couldn't yet catch up to), an earlier round's timed-out Sync committed late and the watermark
-    // is stale; short of it, a slot login_resolve() settled is somehow still missing. Either way the login fails and
-    // the client retries.
-    if (state_.commit_lsn > rs_commit_lsn || applied_sync_lsn_ > rs_commit_lsn) {
-        LOGW("login_sync: commit_lsn {} / applied Sync {} past the login's watermark {} -- a late Sync; login fails",
-             state_.commit_lsn, applied_sync_lsn_, rs_commit_lsn);
+    // InternalLogin will truncate to rs_commit_lsn, so this member must be exactly there, and stay there. A commit run
+    // never moves commit_lsn past last_append_lsn, which the poll left at or below the watermark here, so no run, going
+    // or to come, can pass it: there's nothing to wait for. Holding a slot past it (or having applied a Sync past it),
+    // an earlier round's timed-out Sync committed late and the watermark is stale; short of it, a slot login_resolve()
+    // settled is somehow still missing. Either way the login fails and the client retries.
+    if (state_.last_append_lsn > rs_commit_lsn || applied_sync_lsn_ > rs_commit_lsn) {
+        LOGW("login_sync: last_append_lsn {} (commit_lsn {}) / applied Sync {} past the login's watermark {} -- a late "
+             "Sync; login fails",
+             state_.last_append_lsn, state_.commit_lsn, applied_sync_lsn_, rs_commit_lsn);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NO_QUORUM));
     }
     if (state_.commit_lsn < rs_commit_lsn) {
-        LOGE("login_sync: commit_lsn {} stopped short of the login's watermark {} (first missing {}) -- login fails",
-             state_.commit_lsn, rs_commit_lsn, missing_lsns_.empty() ? -1 : *missing_lsns_.begin());
+        // Name what stopped it: the next slot still missing, or else a slot the advance couldn't read back or index.
+        int64_t const next = state_.commit_lsn + 1;
+        if (!missing_lsns_.contains(next) && last_commit_stop_ && last_commit_stop_->lsn == next) {
+            LOGE("login_sync: commit_lsn {} stopped short of the login's watermark {}: slot {} can't be read back or "
+                 "indexed ({}) -- login fails",
+                 state_.commit_lsn, rs_commit_lsn, last_commit_stop_->lsn, last_commit_stop_->error.message());
+        } else {
+            LOGE("login_sync: commit_lsn {} stopped short of the login's watermark {} (first missing {}) -- login "
+                 "fails",
+                 state_.commit_lsn, rs_commit_lsn, missing_lsns_.empty() ? -1 : *missing_lsns_.begin());
+        }
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NO_QUORUM));
     }
     co_return ok();
@@ -900,7 +915,7 @@ async_status CraftReplDev::login_sync(AsyncMutex::Lock const& lock, int64_t rs_c
 
 async_status CraftReplDev::login_install(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
                                          uint64_t term) {
-    DEBUG_ASSERT(static_cast< bool >(lock), "login_install without holding watermark_mu_");
+    DEBUG_ASSERT(watermark_mu_.holds(lock), "login_install without holding watermark_mu_");
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login_install rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -934,83 +949,88 @@ async_status CraftReplDev::login_install(AsyncMutex::Lock const& lock, int64_t r
 
 // ─── truncate (S4) ────────────────────────────────────────────────────────────
 //
-// Called only during the login sequence, while no writes are in-flight (the
-// CRAFT write path is quiesced by login serialisation). Four atomic steps:
-//   1. Journal rollback: drop all entries with dLSN > lsn (tail truncation).
-//   2. Clamp last_append_lsn to lsn if it is higher.
-//   3. Erase all missing-set entries above lsn.
-//   4. Prune any journal-tail overlay entry referencing a now-rolled-back dLSN (see the S3 overlay's
-//      own doc comment on overlay_ in the header) -- otherwise a stale entry above lsn would keep
-//      pointing at a write the journal no longer has.
-// commit_lsn is not touched: the new rs_commit_lsn passed by the caller is the
-// dLSN up to which RAFT consensus has RESOLVED entries. Entries above that are
-// the ones being dropped. The missing set tracks gaps in [commit_lsn+1,
-// last_append_lsn]; after truncation every entry > lsn is gone from both the
-// journal and the missing set.
+// Logical: the journal records above lsn stay, since HomeStore's rollback assumes in-order appends and CRAFT's dLSNs
+// arrive out of order. This replica's state stops pointing at them (last_append_lsn, the missing and Empty sets, the
+// overlay), so nothing reads them, and a new write to one of their dLSNs replaces the record. Their blocks are freed.
+// commit_lsn isn't touched: every slot at or below it is already indexed.
+//
+// InternalLogin runs it on the RAFT commit thread under apply_mu_ and state_mu_, so IO waits for it: it costs the
+// dropped range, plus a scan of the overlay. A member with a long, sparse stale tail stalls that long.
+
+result< CraftReplDev::TailTruncation > CraftReplDev::truncate_tail_locked(int64_t lsn) {
+    // Dropping an indexed slot, or one a running commit_impl() has started indexing, would leave the index pointing at
+    // freed blocks.
+    if (lsn < std::max(state_.commit_lsn, indexing_lsn_)) {
+        LOGE("truncate to {} rejected: below commit_lsn {} (indexing_lsn {})", lsn, state_.commit_lsn, indexing_lsn_);
+        return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
+    // Journaled here: a missing slot has no record, an Empty one's blocks were freed when it was voided, and a write
+    // still in flight frees its own when it lands.
+    TailTruncation dropped;
+    for (int64_t l = lsn + 1; l <= state_.last_append_lsn; ++l)
+        if (!missing_lsns_.contains(l) && !empty_lsns_.contains(l)) dropped.slots.push_back(l);
+    truncated_in_flight_.insert(in_flight_write_dlsns_.upper_bound(lsn), in_flight_write_dlsns_.end());
+    state_.last_append_lsn = std::min(state_.last_append_lsn, lsn);
+    // What is journalled again above lsn isn't a replay of what the index may hold from before a restart: lsn is at or
+    // above every slot this replica committed before it (a login's watermark is).
+    replay_upto_ = std::min(replay_upto_, lsn);
+    missing_lsns_.erase(missing_lsns_.upper_bound(lsn), missing_lsns_.end());
+    empty_lsns_.erase(empty_lsns_.upper_bound(lsn), empty_lsns_.end());
+    // From the image too: a write to one of those dLSNs in a later session must not read as voided after a restart.
+    durable_.empty_lsns.erase(durable_.empty_lsns.upper_bound(lsn), durable_.empty_lsns.end());
+    // The Sync cadences count from the append frontier, so their baselines can't sit above the new one.
+    last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, lsn);
+    last_proposed_sync_lsn_ = std::min(last_proposed_sync_lsn_, lsn);
+    // A stop recorded at a dropped slot is about a record nothing reads any more.
+    if (last_commit_stop_ && last_commit_stop_->lsn > lsn) last_commit_stop_.reset();
+    // A read must not find a dropped slot's data once its blocks are freed.
+    std::lock_guard lk{overlay_mu_};
+    for (auto it = overlay_.begin(); it != overlay_.end();) {
+        if (it->second.lsn > lsn) {
+            it = drop_overlay_entry_locked(it);
+            dropped.overlay_dropped = true;
+        } else {
+            ++it;
+        }
+    }
+    return dropped;
+}
 
 async_status CraftReplDev::truncate(int64_t lsn) {
-    // Guard before touching the journal: truncating below commit_lsn would drop
-    // committed entries and break the commit_lsn <= last_append_lsn invariant.
-    int64_t last_append_snapshot;
+    TailTruncation dropped;
     {
         std::lock_guard lk{state_mu_};
-        DEBUG_ASSERT_GE(lsn, state_.commit_lsn, "truncate below committed prefix");
-        last_append_snapshot = state_.last_append_lsn;
+        auto r = truncate_tail_locked(lsn);
+        if (!r) co_return std::unexpected(r.error());
+        dropped = std::move(*r);
     }
+    auto r = co_await finish_tail_truncation(dropped.slots, dropped.overlay_dropped, "truncate");
+    co_return r;
+}
 
-    // Step 0 (before rollback): every entry above lsn that's about to be dropped may reference a
-    // real data block -- home_log_store::rollback (behind truncate_to below) only removes the
-    // journal RECORDS; block lifecycle (HS_DATA_LINKED) is this class's job, not HomeStore's. Each
-    // entry's blkid must be read BEFORE truncate_to() destroys the record -- there is no way to
-    // recover it afterward. A read_slot() failure here just means this specific lsn was never
-    // journaled locally (a genuine gap): nothing to free, not an error, and must never abort the
-    // truncate itself over a slot that was already absent.
-    std::vector< homestore::multi_blk_id > freed_blkids;
-    for (int64_t l = lsn + 1; l <= last_append_snapshot; ++l) {
-        auto slot_r = co_await journal_->read_slot(l);
-        if (slot_r && !slot_r->all_zeros && slot_r->blkid.is_valid()) freed_blkids.push_back(slot_r->blkid);
-    }
-
-    // Step 1: journal rollback — synchronous; fails fast on I/O error.
-    if (auto r = co_await journal_->truncate_to(lsn); !r) co_return r;
-
-    // Step 1.5: free every block collected above, now that the rollback has succeeded. Non-fatal on
-    // individual failure -- same as every other reclaim call site in this class -- since the journal
-    // record is already gone from the log either way; a failed free merely leaks that one block
-    // rather than aborting an otherwise-successful truncate.
-    for (auto const& blkid : freed_blkids) {
-        if (auto fr = co_await journal_->free_data(blkid); !fr)
-            LOGE("truncate: free_data failed reclaiming blk={} (dropped above lsn={}): {}", blkid.to_string(), lsn,
-                 fr.error().message());
-    }
-
-    // Steps 2 + 3 under the same mutex write() uses.
-    {
-        std::lock_guard lk{state_mu_};
-        if (state_.last_append_lsn > lsn) state_.last_append_lsn = lsn;
-        // What is journalled again above lsn isn't a replay of what the index may hold from before a restart: lsn is at
-        // or above every slot this replica committed before it (a login's watermark is).
-        replay_upto_ = std::min(replay_upto_, std::max(lsn, state_.commit_lsn));
-        missing_lsns_.erase(missing_lsns_.upper_bound(lsn), missing_lsns_.end());
-        // The periodic cadence counts from the append frontier, so its baseline can't sit above the new one.
-        last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, lsn);
-    }
-
-    // Step 4: prune any overlay entry referencing a now-rolled-back dLSN. Without this, a stale
-    // entry above lsn would keep pointing at a write the journal no longer has -- a subsequent read
-    // could serve data from a block that's since been freed or reallocated to something else
-    // entirely under the new term.
-    {
-        std::lock_guard lk{overlay_mu_};
-        for (auto it = overlay_.begin(); it != overlay_.end();) {
-            if (it->second.lsn > lsn) {
-                it = drop_overlay_entry_locked(it);
-            } else {
-                ++it;
-            }
+async_status CraftReplDev::finish_tail_truncation(std::vector< int64_t > const& to_free, bool republish,
+                                                  std::string_view who) {
+    // A write caught in flight above the truncation point discards itself as it lands.
+    co_await drain_writes();
+    co_await free_slots(to_free, who);
+    if (republish) {
+        // The truncation dropped the newest overlay entry of each LBA it touched; an older write to one, at or below
+        // the truncation point and not yet indexed, must be readable again. No commit run may retire entries meanwhile.
+        auto const commit_lock = co_await commit_mu_.lock();
+        if (auto r = co_await rebuild_overlay(); !r) {
+            LOGE("{}: re-publishing the overlay failed: {} -- faulting the partition", who, r.error().message());
+            fault();
+            co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
         }
     }
     co_return ok();
+}
+
+sisl::async::task< void > CraftReplDev::free_slots(std::vector< int64_t > const& lsns, std::string_view who) {
+    for (int64_t lsn : lsns) {
+        if (auto r = co_await journal_->free_slot(lsn); !r)
+            LOGE("{}: free_slot failed lsn={}: {} -- blocks may leak", who, lsn, r.error().message());
+    }
 }
 
 #ifdef _PRERELEASE
@@ -1024,6 +1044,9 @@ void CraftReplDev::seed_lsns(int64_t last_append, std::initializer_list< int64_t
 void CraftReplDev::seed_commit_lsn(int64_t commit) {
     std::lock_guard lk{state_mu_};
     state_.commit_lsn = commit;
+    // Keep the seeded state reachable: a slot at or below commit_lsn is appended and not missing.
+    state_.last_append_lsn = std::max(state_.last_append_lsn, commit);
+    missing_lsns_.erase(missing_lsns_.begin(), missing_lsns_.upper_bound(commit));
 }
 
 void CraftReplDev::seed_term(uint64_t term) {
@@ -1184,18 +1207,9 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         state_.last_append_lsn = std::max(state_.last_append_lsn, dlsn);
         in_flight_write_dlsns_.insert(dlsn);
     }
-    // Erased on every exit from here on (success or failure) -- see the in_flight_write_dlsns_ check
-    // above for why this exists. A coroutine's local objects are destroyed on any co_return exactly
-    // like a normal function's, so this RAII guard is safe across every path below, including ones
-    // that suspend (co_await) before returning.
-    struct InFlightDlsnGuard {
-        CraftReplDev* self;
-        int64_t dlsn;
-        ~InFlightDlsnGuard() {
-            std::lock_guard lk{self->state_mu_};
-            self->in_flight_write_dlsns_.erase(dlsn);
-        }
-    } in_flight_guard{this, dlsn};
+    // Released on every exit, success or failure (see the in_flight_write_dlsns_ check above). Not until write()
+    // returns, piggybacked commit included, so a drain waits for the whole write; the release resumes it here.
+    SlotWriteClaim const in_flight_guard{this, dlsn};
 
     // HS_DATA_LINKED: allocate blocks and write payload before journalling the block reference.
     // all_zeros=true skips this; the early-return above guarantees !all_zeros implies data.size > 0.
@@ -1251,48 +1265,46 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         }
     }
 
-    // Post-flight recheck: while write_slot was in flight, a login may have committed or applied (the session moved
-    // on), a login poll may have quiesced this term, or the slot may have been voted Empty.
-    //
-    // A write whose session moved on is discarded, but do NOT call free_data: write_slot already wrote a durable
-    // journal entry at dlsn that references blkid. There are only two orderings:
-    //   truncate ran after write_slot  — truncate drops the entry; no free needed.
-    //   truncate ran before write_slot — the entry survives above the new tail; freeing blkid here
-    //                                    leaves it dangling (re-allocatable blocks, journal still
-    //                                    references them). Actively harmful.
-    // In both orderings free_data is either unnecessary or wrong. blkid is intentionally not freed.
-    // CraftJournalEntry.term lets recovery skip the stale entry; the next login truncates it durably.
-    bool stale_post_flight = false;
-    bool voided_post_flight = false;
-    bool quiesced_post_flight = false;
+    // Post-flight recheck: while write_slot was in flight, a login may have committed (fencing this session, and maybe
+    // dropping this slot), a login poll may have quiesced this term, or the slot may have been voted Empty.
+    //   dropped: above a committed login's watermark. Nothing reads the record, so this write frees its own blocks.
+    //            (The session term itself can't have moved: the login's apply waits for this write first.)
+    //   voided:  voted Empty. Apply found the slot still missing and freed nothing, so this write frees them.
+    //   kept:    published, as a login's watermark may count the slot, but not acked if fenced or quiesced.
+    bool dropped = false;
+    bool voided = false;
+    bool kept = false;
     craft::lsn_pair snapshot;
     {
         std::lock_guard lock{state_mu_};
-        if (!session_current_locked(hdr.term)) {
-            LOGW("write discarded post-flight: term changed or fenced dlsn={}", dlsn);
-            stale_post_flight = true;
+        if (truncated_in_flight_.contains(dlsn)) {
+            LOGW("write discarded post-flight: slot dropped by a committed login dlsn={}", dlsn);
+            dropped = true;
         } else if (empty_lsns_.contains(dlsn)) {
-            // Voted Empty while this write was in flight.
             LOGW("write discarded post-flight: slot verdicted Empty while in flight dlsn={}", dlsn);
-            voided_post_flight = true;
+            voided = true;
         } else {
             missing_lsns_.erase(dlsn);
             // Locally readable ahead of commit() indexing it. Under state_mu_, so an Empty verdict either voids this
             // write above or retires this entry.
             populate_overlay(dlsn, static_cast< lba_t >(addr) / lba_size_, static_cast< uint32_t >(len / lba_size_),
                              all_zeros, blkid, csums);
-            // Caught in flight by a login poll: the slot stays, as the poll counted it in last_append_lsn, but the
-            // write isn't acked.
-            quiesced_post_flight = write_quiesced_locked(hdr.term);
+            kept = !session_current_locked(hdr.term) || write_quiesced_locked(hdr.term);
         }
     }
 
-    if (stale_post_flight) { co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM)); }
-    if (quiesced_post_flight) {
-        LOGW("write kept but not acked: quiesced by a login poll while in flight dlsn={}", dlsn);
+    if (dropped) {
+        if (blkid_allocated) {
+            if (auto fr = co_await journal_->free_data(blkid); !fr)
+                LOGE("free_data failed for dropped write dlsn={}: {}", dlsn, fr.error().message());
+        }
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
     }
-    if (voided_post_flight) {
+    if (kept) {
+        LOGW("write kept but not acked: a login fenced or quiesced its session while in flight dlsn={}", dlsn);
+        co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+    }
+    if (voided) {
         // Apply didn't free this slot (it was still missing then), so free its blocks here: those in hand, as the
         // slot's journal record may be reclaimed by now (the verdict lets the commit step over it).
         if (blkid_allocated) co_await free_voided(dlsn, blkid);
@@ -1471,7 +1483,8 @@ async_status CraftReplDev::free_voided(int64_t lsn, homestore::multi_blk_id blki
 // Advances commit_lsn toward upto_lsn by applying each committable slot to the index. At most one
 // run is ever active at a time, its caller holding commit_mu_; only that run writes commit_lsn. A
 // piggybacked caller that finds a run active is a safe no-op -- the in-flight run covers the same ground,
-// and every subsequent write()/keep_alive() retries the advance -- while a Sync's advance waits its turn.
+// and every subsequent write()/keep_alive() retries the advance -- while a Sync's advance, unless commit_lsn already
+// covers its watermark, waits its turn.
 // Never holds state_mu_ across the co_await read_slot() suspension point below (same rule fetch_data's
 // doc comment already establishes).
 
@@ -1484,7 +1497,7 @@ async_result< int64_t > CraftReplDev::commit(int64_t upto_lsn) {
         std::lock_guard lk{state_mu_};
         co_return state_.commit_lsn;
     }
-    co_return co_await commit_impl(*lock, upto_lsn, index);
+    co_return co_await run_commit(*lock, upto_lsn, index);
 }
 
 #ifdef _PRERELEASE
@@ -1496,28 +1509,54 @@ async_result< int64_t > CraftReplDev::commit_with(int64_t upto_lsn, write_index_
         co_return state_.commit_lsn;
     }
     IndexOps const index{std::move(write_fn), std::move(delete_fn)};
-    co_return co_await commit_impl(*lock, upto_lsn, &index);
+    co_return co_await run_commit(*lock, upto_lsn, &index);
 }
 
 void CraftReplDev::use_test_index(write_index_fn_t write_fn, delete_index_fn_t delete_fn) {
+    // Swapped in place, so no commit run may be using the current ops: set it up before any traffic.
+    auto const idle = commit_mu_.try_lock();
+    RELEASE_ASSERT(idle.has_value(), "use_test_index() while a commit run holds commit_mu_");
     index_ops_ = IndexOps{std::move(write_fn), std::move(delete_fn)};
 }
 #endif
 
-// A Sync's commit advance: waits for a running commit, then runs its own, so each slot it steps over reaches the index
-// and nothing can lower commit_lsn afterwards. Best effort, like the catch-up before it: a slot that can't be indexed
-// stops the advance just below it.
+// Runs commit_impl() and records where it stopped on a failure: the slot just above the commit_lsn it reached, handed
+// back through `stop` too if given. A run that gets past a recorded stop clears it.
+async_result< int64_t > CraftReplDev::run_commit(AsyncMutex::Lock const& lock, int64_t upto_lsn, IndexOps const* index,
+                                                 CommitStop* stop) {
+    auto r = co_await commit_impl(lock, upto_lsn, index);
+    std::lock_guard lk{state_mu_};
+    if (!r) {
+        last_commit_stop_ = CommitStop{.lsn = state_.commit_lsn + 1, .error = r.error()};
+        if (stop) *stop = *last_commit_stop_;
+    } else if (last_commit_stop_ && state_.commit_lsn >= last_commit_stop_->lsn) {
+        last_commit_stop_.reset();
+    }
+    co_return r;
+}
+
+// A Sync's commit advance: unless commit_lsn already covers rs_commit_lsn, waits for a running commit, then runs its
+// own, so each slot it steps over reaches the index and nothing can lower commit_lsn afterwards. Best effort, like the
+// catch-up before it: a slot that can't be indexed stops the advance just below it.
 async_status CraftReplDev::advance_commit_for_sync(int64_t rs_commit_lsn) {
+    {
+        // Already indexed this far: only the commit_mu_ holder writes commit_lsn, and it never decreases. Waiting for a
+        // client's run would only park the apply queue behind it.
+        std::lock_guard lk{state_mu_};
+        if (rs_commit_lsn <= state_.commit_lsn) co_return ok();
+    }
     auto self = shared_from_this();
     auto const lock = co_await commit_mu_.lock();
-    if (auto r = co_await commit_impl(lock, rs_commit_lsn, index_ops()); !r)
-        LOGE("apply_sync_rs_commit_lsn: commit advance toward {} stopped: {}", rs_commit_lsn, r.error().message());
+    CommitStop stop;
+    if (auto r = co_await run_commit(lock, rs_commit_lsn, index_ops(), &stop); !r)
+        LOGE("apply_sync_rs_commit_lsn: commit advance toward {} stopped at {}: {}", rs_commit_lsn, stop.lsn,
+             r.error().message());
     co_return ok();
 }
 
 async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::Lock const& lock, int64_t upto_lsn,
                                                   IndexOps const* index) {
-    DEBUG_ASSERT(static_cast< bool >(lock), "commit_impl without holding commit_mu_");
+    DEBUG_ASSERT(commit_mu_.holds(lock), "commit_impl without holding commit_mu_");
     int64_t commit_lsn, last_append_lsn, replay_upto;
     {
         std::lock_guard lk{state_mu_};
@@ -1557,9 +1596,11 @@ async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::L
         bool is_missing, is_empty;
         {
             std::lock_guard lk{state_mu_};
-            is_missing = missing_lsns_.contains(lsn);
+            // A slot a truncation dropped since this run began is gone, like a missing one.
+            is_missing = missing_lsns_.contains(lsn) || lsn > state_.last_append_lsn;
             is_empty = empty_lsns_.contains(lsn);
-            // Same lock as apply's Empty guard: once set, a verdict for lsn faults instead of freeing.
+            // Same lock as apply's Empty guard and truncate_tail_locked(): once set, a verdict for lsn faults, and a
+            // truncation below it fails, instead of freeing.
             if (!is_missing && !is_empty) indexing_lsn_ = lsn;
         }
         if (is_missing) break; // stall at the first hole -- not an error
@@ -1705,8 +1746,75 @@ CraftReplDev::SlotClaim CraftReplDev::claim_slot_write_locked(int64_t lsn) {
     return claim;
 }
 
+void CraftReplDev::release_slot_write(int64_t lsn) {
+    {
+        std::lock_guard lk{state_mu_};
+        in_flight_write_dlsns_.erase(lsn);
+        truncated_in_flight_.erase(lsn);
+        // Only one release resumes waiters at a time; the one doing so rechecks after each. Two could each take a
+        // waiter off the list before either ran, and the first resumed could then destroy the other's caller.
+        if (resuming_drains_ || !in_flight_write_dlsns_.empty() || drain_waiters_.empty()) return;
+        resuming_drains_ = true;
+    }
+    // Waiters come off the list one at a time, each just before it resumes: one resumed ahead of it may have started a
+    // write (the rest then wait for that one), or destroyed another waiter, whose guard has taken it off the list.
+    while (true) {
+        std::shared_ptr< sisl::async::value_awaitable< bool > > next;
+        {
+            std::lock_guard lk{state_mu_};
+            if (!in_flight_write_dlsns_.empty() || drain_waiters_.empty()) {
+                resuming_drains_ = false;
+                return;
+            }
+            next = std::move(drain_waiters_.front());
+            drain_waiters_.erase(drain_waiters_.begin());
+        }
+        next->complete(true); // outside the lock: resumes its caller here
+    }
+}
+
+sisl::async::task< void > CraftReplDev::drain_writes() {
+    // Rechecked after each wake-up: a caller resumed ahead of this one may have started a write since.
+    while (true) {
+        auto drained = std::make_shared< sisl::async::value_awaitable< bool > >();
+        {
+            std::lock_guard lk{state_mu_};
+            if (in_flight_write_dlsns_.empty()) co_return;
+            drain_waiters_.push_back(drained);
+        }
+        // If this frame is destroyed while it waits (its caller gave up), the waiter leaves the list, so no release
+        // resumes it. Destroying it while another thread releases it is a race the caller must avoid, as for
+        // AsyncMutex.
+        struct AbandonGuard {
+            CraftReplDev* dev;
+            std::shared_ptr< sisl::async::value_awaitable< bool > > const& waiter;
+            ~AbandonGuard() {
+                std::lock_guard lk{dev->state_mu_};
+                std::erase(dev->drain_waiters_, waiter);
+            }
+        } const guard{this, drained};
+        co_await *drained;
+    }
+}
+
 bool CraftReplDev::missing_at_capacity_locked(int64_t lsn) const {
     return lsn > state_.last_append_lsn + 1 && missing_lsns_.size() >= max_missing_lsns_;
+}
+
+void CraftReplDev::erase_login_dropped(std::vector< JournalSlot >& slots, std::string_view who) {
+    std::optional< std::pair< int64_t, uint64_t > > first; // (lsn, term), for the log
+    size_t erased;
+    {
+        std::lock_guard lk{state_mu_};
+        erased = std::erase_if(slots, [&](JournalSlot const& slot) {
+            if (slot.is_empty || !dropped_by_login_locked(slot.lsn, slot.term)) return false;
+            if (!first) first.emplace(slot.lsn, slot.term);
+            return true;
+        });
+    }
+    if (erased > 0)
+        LOGW("{}: skipped {} fetched slot(s) a login dropped (first lsn={} at term {})", who, erased, first->first,
+             first->second);
 }
 
 void CraftReplDev::populate_overlay(int64_t dlsn, lba_t start_lba, uint32_t nlbas, bool all_zeros,
@@ -1789,6 +1897,12 @@ async_result< craft::read_result > CraftReplDev::read(craft::client_hdr hdr, int
             LOGW("read rejected: stale term want={} got={}", state_.term, hdr.term);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
+        // A committed login has replaced this session: its truncation may have dropped an LBA's newest version, and
+        // the older one isn't readable again until the login applies. Checked again once the read is done.
+        if (hdr.term < login_fence_term_) {
+            LOGW("read rejected: term={} fenced by a committed login (term {})", hdr.term, login_fence_term_);
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+        }
         raise_all_committed_locked(hdr.all_committed_lsn); // as write() does
         // The session's resolved prefix caps background SyncRSCommitLSN rounds (-1 = not sent).
         if (hdr.commit_lsn >= 0) client_commit_lsn_ = std::max(client_commit_lsn_, hdr.commit_lsn);
@@ -1805,13 +1919,32 @@ async_result< craft::read_result > CraftReplDev::read(craft::client_hdr hdr, int
     read_index_fn_t read_fn = [this](lba_t s, lba_t e, index_kv_list_t& kvs) {
         return indx_tbl_->read_from_index(s, e, kvs);
     };
+    auto r = co_await read_in_session(hdr.term, read_lsn, addr, len, std::move(dest), read_fn);
+    co_return r;
+}
+
+// A login that committed while the read ran may have dropped the version it served, or once applied, freed the blocks
+// it read, so the read fails whatever it found. The fence goes up at the login's commit, ahead of both.
+async_result< craft::read_result > CraftReplDev::read_in_session(uint64_t term, int64_t read_lsn, uint64_t addr,
+                                                                 uint64_t len, sisl::sg_list dest,
+                                                                 read_index_fn_t const& read_fn) {
     auto r = co_await read_impl(read_lsn, addr, len, std::move(dest), read_fn);
+    std::lock_guard lk{state_mu_};
+    if (term < login_fence_term_) {
+        LOGW("read rejected: a login at term {} committed while this read from term {} ran", login_fence_term_, term);
+        co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+    }
     co_return r;
 }
 
 #ifdef _PRERELEASE
 async_result< craft::read_result > CraftReplDev::read_with(int64_t read_lsn, uint64_t addr, uint64_t len,
-                                                           sisl::sg_list dest, read_index_fn_t read_fn) {
+                                                           sisl::sg_list dest, read_index_fn_t read_fn,
+                                                           std::optional< uint64_t > term) {
+    if (term) {
+        auto r = co_await read_in_session(*term, read_lsn, addr, len, std::move(dest), read_fn);
+        co_return r;
+    }
     auto r = co_await read_impl(read_lsn, addr, len, std::move(dest), read_fn);
     co_return r;
 }
@@ -2330,8 +2463,6 @@ async_result< craft::resolution_result > CraftReplDev::append(int64_t sync_to, u
     }
 
     // Every Empty verdict <= target, earlier rounds' included, so a client that lost a reply still learns them.
-    // TODO: make empty_lsns_ a std::set (like missing_lsns_) so this is begin()..upper_bound(target), already
-    // sorted and unique, instead of a full scan plus sort/unique.
     craft::resolution_result result{.resolved_upto = target, .empty_slots = {}};
     {
         std::lock_guard lk{state_mu_};
@@ -2341,8 +2472,7 @@ async_result< craft::resolution_result > CraftReplDev::append(int64_t sync_to, u
             LOGW("append: term moved past the caller's ({} -> {}) after resolving to {}", term, state_.term, target);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
-        for (int64_t lsn : empty_lsns_)
-            if (lsn <= target) result.empty_slots.push_back(lsn);
+        result.empty_slots.assign(empty_lsns_.begin(), empty_lsns_.upper_bound(target));
     }
     result.empty_slots.insert(result.empty_slots.end(), verdicts.begin(), verdicts.end());
     std::sort(result.empty_slots.begin(), result.empty_slots.end());
@@ -2369,7 +2499,7 @@ async_status CraftReplDev::propose_sync(AsyncMutex::Lock const& lock, int64_t rs
 
 async_status CraftReplDev::propose_entry([[maybe_unused]] AsyncMutex::Lock const& lock, CraftEntryType type,
                                          std::vector< uint8_t >& key, uint64_t term) {
-    DEBUG_ASSERT(static_cast< bool >(lock), "proposing without holding watermark_mu_");
+    DEBUG_ASSERT(watermark_mu_.holds(lock), "proposing without holding watermark_mu_");
     // The caller awaited (pre-resolution at least): re-check right before proposing.
     if (!raft_proposer_->is_leader())
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
@@ -2398,9 +2528,11 @@ async_status CraftReplDev::propose_entry([[maybe_unused]] AsyncMutex::Lock const
 // (Empty beats data, the reconciliation invariant from S5).
 //
 // The state_mu_ lock is held only for the up-front classification pass below, dropped before any
-// co_await read_slot() call to avoid holding a mutex across a suspension point. Callers are
-// serialised by the login sequence (no concurrent writes while fetch_data runs), so the snapshot
-// taken under the lock is stable for the whole batch.
+// co_await read_slot() call to avoid holding a mutex across a suspension point. The snapshot can go
+// stale before the reads: a login committing meanwhile may drop a slot classified present, and free
+// its blocks once it applies. The requester then gets an old-session slot that login dropped, as it
+// does from a member that hasn't committed the login yet. Each slot carries its journal term, so the
+// requester rejects one a login it committed dropped (dropped_by_login_locked()).
 //
 // A read_slot() I/O error aborts the batch immediately (fail-fast); the partial result is discarded. So does a slot
 // the journal reclaim has dropped (see the classification below).
@@ -2605,17 +2737,35 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
             } else if (entry.type == CraftEntryType::InternalLogin) {
                 std::lock_guard sl{state_mu_};
                 // A login that isn't newer than one committed ahead of it is ignored when it applies (STALE_TERM), so
-                // only a newer one is checked here.
-                if (entry.term > login_fence_term_ && entry.rs_commit_lsn < applied_sync_lsn_) {
-                    // A Sync committed ahead of it moved the watermark past this login's, which only another leader
-                    // can do (a leadership change mid-login): the session would start below committed slots. It
-                    // doesn't fence the old session it no longer replaces.
-                    LOGW("InternalLogin(term={}) lsn={}: its watermark {} is below a committed Sync's {} -- rejected",
-                         entry.term, entry.lsn, entry.rs_commit_lsn, applied_sync_lsn_);
+                // only a newer one is checked, or acts, here.
+                int64_t const floor =
+                    std::max(applied_sync_lsn_, login_rs_.empty() ? int64_t{-1} : login_rs_.rbegin()->second);
+                if (entry.term > login_fence_term_ && entry.rs_commit_lsn < floor) {
+                    // A Sync or a login committed ahead of it moved the watermark past this login's, which only another
+                    // leader can do (a leadership change mid-login): the session would start below committed slots,
+                    // and logins' watermarks must never decrease (dropped_by_login_locked() relies on it). It doesn't
+                    // fence the old session it no longer replaces.
+                    LOGW("InternalLogin(term={}) lsn={}: its watermark {} is below a committed one ({}) -- rejected",
+                         entry.term, entry.lsn, entry.rs_commit_lsn, floor);
                     rejected = craft::make_error_condition(craft::craft_error::NO_QUORUM);
-                } else {
-                    // The old session can't write while the login waits for its turn; the login applies in order.
-                    login_fence_term_ = std::max(login_fence_term_, entry.term);
+                } else if (entry.term > login_fence_term_) {
+                    // Dropped at commit, not apply, so a later Sync's install (made at its commit) lands on the
+                    // truncated tail instead of being undone by it. The blocks are freed at apply.
+                    if (auto dropped = truncate_tail_locked(entry.rs_commit_lsn); dropped) {
+                        entry.to_free = std::move(dropped->slots);
+                        entry.republish = dropped->overlay_dropped;
+                        // The old session can't write while the login waits for its turn; the login applies in order.
+                        login_fence_term_ = entry.term;
+                        // A peer that missed this login can still hand over a slot it dropped.
+                        login_rs_.emplace(entry.term, entry.rs_commit_lsn);
+                    } else {
+                        // This member has indexed past the watermark: the session would start below data it serves.
+                        LOGE("InternalLogin(term={}) lsn={}: can't truncate to {} -- faulting the partition",
+                             entry.term, entry.lsn, entry.rs_commit_lsn);
+                        faulted_.store(true, std::memory_order_release);
+                        fault_pending = true; // the record is marked once the locks are released
+                        rejected = make_error_condition(volume_error::INTERNAL_ERROR);
+                    }
                 }
             }
             if (!rejected) {
@@ -2718,8 +2868,9 @@ async_status CraftReplDev::apply_one(PendingApply const& entry) {
     case CraftEntryType::SyncRSCommitLSN: // its state change was made at commit
         co_return co_await finish_sync_rs_commit_lsn(entry.rs_commit_lsn, entry.client_token, entry.to_free);
     case CraftEntryType::InternalLogin:
-        // An ignored login fails STALE_TERM, which tells its proposer that it lost the term.
-        co_return co_await apply_internal_login(entry.client_token, entry.term);
+        // Its fence and truncation were made at commit. An ignored login fails STALE_TERM, which tells its proposer
+        // that it lost the term.
+        co_return co_await apply_internal_login(entry.client_token, entry.term, entry.to_free, entry.republish);
     default: // on_commit() queues only the types above
         co_return std::unexpected(make_error_condition(volume_error::INVALID_ENTRY));
     }
@@ -2809,13 +2960,38 @@ std::vector< std::string > CraftReplDev::invariant_violations() {
                                     state_.commit_lsn));
     for (int64_t lsn : durable_.empty_lsns)
         if (!empty_lsns_.contains(lsn)) found.push_back(fmt::format("durable verdict {} is not in effect", lsn));
+    // dropped_by_login_locked() consults only the first login after a slot's term, which is enough only while
+    // committed logins' watermarks never decrease.
+    for (auto it = login_rs_.begin(); it != login_rs_.end() && std::next(it) != login_rs_.end(); ++it)
+        if (std::next(it)->second < it->second)
+            found.push_back(fmt::format("login at term {} has watermark {}, below term {}'s {}", std::next(it)->first,
+                                        std::next(it)->second, it->first, it->second));
     for (int64_t lsn : empty_lsns_)
         if (missing_lsns_.contains(lsn)) found.push_back(fmt::format("lsn {} is both missing and Empty", lsn));
+    for (int64_t lsn : truncated_in_flight_)
+        if (!in_flight_write_dlsns_.contains(lsn))
+            found.push_back(fmt::format("lsn {} marked dropped in flight, but no write is in flight", lsn));
+    if (!drain_waiters_.empty() && in_flight_write_dlsns_.empty())
+        found.push_back(fmt::format("{} drain waiter(s) with no write in flight", drain_waiters_.size()));
+    if (resuming_drains_) found.push_back("a release still marked as resuming drains");
+    if (!missing_lsns_.empty() && *missing_lsns_.rbegin() > state_.last_append_lsn)
+        found.push_back(
+            fmt::format("missing lsn {} above last_append {}", *missing_lsns_.rbegin(), state_.last_append_lsn));
+    // commit_lsn means indexed up to there, which takes every slot up to it appended and present.
+    if (!missing_lsns_.empty() && *missing_lsns_.begin() <= state_.commit_lsn)
+        found.push_back(
+            fmt::format("missing lsn {} at or below commit_lsn {}", *missing_lsns_.begin(), state_.commit_lsn));
+    if (state_.commit_lsn > state_.last_append_lsn)
+        found.push_back(fmt::format("commit_lsn {} above last_append {}", state_.commit_lsn, state_.last_append_lsn));
 
     std::lock_guard ol{overlay_mu_};
     std::unordered_map< int64_t, uint32_t > owned; // overlay entries per lsn
     for (auto const& [lba, entry] : overlay_) {
         ++owned[entry.lsn];
+        // A truncation prunes every entry above the new frontier.
+        if (entry.lsn > state_.last_append_lsn)
+            found.push_back(
+                fmt::format("overlay lba {} (lsn {}) is above last_append {}", lba, entry.lsn, state_.last_append_lsn));
         // Every slot at or below commit_lsn is in the index, so the read path no longer serves it from here.
         if (entry.lsn <= state_.commit_lsn && !empty_lsns_.contains(entry.lsn))
             found.push_back(fmt::format("overlay lba {} (lsn {}) is at or below commit_lsn {}, so never indexed", lba,
@@ -3315,7 +3491,7 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         indexing_lsn_ = d.durable_commit_lsn;
         state_.last_append_lsn = std::max({*tail, d.sync_watermark, d.durable_commit_lsn});
         applied_sync_lsn_ = std::max(applied_sync_lsn_, d.sync_watermark);
-        empty_lsns_ = std::unordered_set< int64_t >(d.empty_lsns.begin(), d.empty_lsns.end());
+        empty_lsns_ = d.empty_lsns;
         missing_lsns_.clear(); // rebuild_overlay() marks every slot above commit_lsn that the journal doesn't hold
         replay_upto_ = std::max(*tail, d.durable_commit_lsn);
         last_checkpoint_lsn_ = d.durable_commit_lsn;
@@ -3512,6 +3688,8 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
         }
         if (tally.add(reply.member) == VoterTally::Reply::drop) continue;
         ++valid_member_count;
+        // A slot a login dropped, from a member that missed it: the member doesn't hold a live one, so it lacks it.
+        erase_login_dropped(reply.slots, "pre_resolve_slots");
         for (auto& slot : reply.slots) {
             if (slot.is_empty) {
                 empty_by_quorum.insert(slot.lsn);
@@ -3616,7 +3794,8 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
             LOGW("pre_resolve_slots: term changed mid-resolution -- abandoning at lsn={}", slot->lsn);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
-        auto res = co_await journal_->write_slot(slot->lsn, term, slot->lba_off_bytes, slot->len_bytes, blkid,
+        // At the term it was written at, not this session's: a requester can still tell a slot a login dropped.
+        auto res = co_await journal_->write_slot(slot->lsn, slot->term, slot->lba_off_bytes, slot->len_bytes, blkid,
                                                  slot->all_zeros, slot->csums);
         if (!res) {
             LOGE("pre_resolve_slots: write_slot failed lsn={}: {} -- leaving as unresolved", slot->lsn,
@@ -3639,19 +3818,18 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
                 co_return std::unexpected(r.error());
             }
         }
+        bool dropped = false;
         bool voided = false;
+        bool fenced = false;
         {
-            // Term checked in the same critical section as the erase. If it changed during write_slot, the
-            // entry stays journalled (blkid not freed -- the journal references it, same as write()'s
-            // post-flight) under its stale term for the next login to truncate; missing_lsns_ is untouched.
+            // As in write()'s post-flight: a fill a committed login dropped frees its own blocks, a voided one too, and
+            // any other is published, even if a login fenced the round meanwhile. The round stops either way.
             std::lock_guard lk{state_mu_};
-            if (!session_current_locked(term)) {
-                LOGW("pre_resolve_slots: term changed during write_slot -- abandoning at lsn={}", slot->lsn);
-                co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
-            }
-            // An Empty verdict applied during write_slot found the slot still missing, so it freed nothing and had
-            // no entry to retire: the fill is void, as in write()'s post-flight.
-            if (empty_lsns_.contains(slot->lsn)) {
+            if (truncated_in_flight_.contains(slot->lsn)) {
+                dropped = true;
+            } else if (empty_lsns_.contains(slot->lsn)) {
+                // An Empty verdict applied during write_slot found the slot still missing, so it freed nothing and had
+                // no entry to retire.
                 voided = true;
             } else {
                 missing_lsns_.erase(slot->lsn);
@@ -3663,9 +3841,19 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
                 // present and retires this entry.
                 populate_overlay_from_slot(slot->lsn, *slot, blkid);
             }
+            fenced = !session_current_locked(term);
         }
         // Freed while the claim is still held, so no other writer can journal the slot in between.
+        if (dropped && blkid_allocated) {
+            if (auto fr = co_await journal_->free_data(blkid); !fr)
+                LOGE("pre_resolve_slots: free_data failed for dropped fill lsn={}: {}", slot->lsn,
+                     fr.error().message());
+        }
         if (voided && blkid_allocated) co_await free_voided(slot->lsn, blkid);
+        if (dropped || fenced) {
+            LOGW("pre_resolve_slots: term changed during write_slot -- abandoning at lsn={}", slot->lsn);
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+        }
     }
     if (capped > 0)
         LOGW("pre_resolve_slots: missing_lsns_ at capacity -- left {} slot(s) above the frontier unresolved", capped);
@@ -3683,10 +3871,10 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
 // range check, every step is best-effort
 // forward progress: empty_slots are reconciled and the newly-spanned range is marked missing, catch-up
 // attempts to fill in what it can from a peer, and last_append_lsn advances regardless of whether catch-up
-// fully succeeded -- mirroring truncate()'s invariant that apply never reverts the watermark, only advances
-// it. commit_lsn is different: it's the local contiguous prefix (CRAFT-Design), so it only advances up to
-// the first still-unresolved Missing slot, skipping over Empty ones, even though rs_commit_lsn itself is a
-// watermark the whole replica set already agreed on. A peer's fetch_data response gets its own
+// fully succeeded: a Sync only ever raises it (only a login's truncation lowers it). commit_lsn is different:
+// it's the local contiguous prefix (CRAFT-Design), so it only advances up to the first still-unresolved Missing slot,
+// skipping over Empty ones, even though rs_commit_lsn itself is a watermark the whole replica set already agreed on.
+// A peer's fetch_data response gets its own
 // all-or-nothing check (validate_fetch_response): unlike the range check above, this one can't gate the
 // whole apply (gap marking and last_append_lsn already advanced by the time the response arrives), so a
 // malformed response is instead treated exactly like a failed fetch
@@ -3773,12 +3961,7 @@ async_status CraftReplDev::finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint
                  "freeing them twice",
                  r.error().message(), to_free.size());
         } else {
-            for (int64_t lsn : to_free) {
-                if (auto fr = co_await journal_->free_slot(lsn); !fr) {
-                    LOGE("apply_sync_rs_commit_lsn: free_slot failed lsn={}: {} -- blocks may leak", lsn,
-                         fr.error().message());
-                }
-            }
+            co_await free_slots(to_free, "apply_sync_rs_commit_lsn");
         }
         {
             // Released whether their free worked or not: a slot whose free failed is leaked on purpose. Most failures
@@ -3794,10 +3977,8 @@ async_status CraftReplDev::finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint
     }
 
     std::vector< int64_t > to_fetch;
-    uint64_t term;
     {
         std::lock_guard lk{state_mu_};
-        term = state_.term; // stamps the catch-up writes
         for (int64_t lsn : missing_lsns_) {
             if (lsn > rs_commit_lsn) break; // missing_lsns_ is ordered
             to_fetch.push_back(lsn);
@@ -3820,6 +4001,10 @@ async_status CraftReplDev::finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint
                  "entire batch, leaving {} lsn(s) as missing",
                  *bad_lsn, to_fetch.size());
         } else {
+            // A slot a login dropped, from a peer that missed the login, stays missing for a later catch-up to fill
+            // from another peer (CraftPeerFetcher::fetch_data()). A login committing after this check can't drop
+            // one: each slot is at or below this Sync's watermark, and a login below a committed Sync is rejected.
+            erase_login_dropped(*fetched, "apply_sync_rs_commit_lsn");
             for (auto& slot : *fetched) {
                 if (slot.is_empty) {
                     std::lock_guard lk{state_mu_};
@@ -3853,8 +4038,8 @@ async_status CraftReplDev::finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint
                 // FIXME: write_slot has no all_zeros branch -- it serializes whatever blkid it's given
                 // relying on multi_blk_id's own serialize()/serialized_size() to degrade safely for a
                 // default instance. That's an implicit, undocumented dependency on HomeStore's current
-                // behavior -- see SDSTOR-25613.
-                auto res = co_await journal_->write_slot(slot.lsn, term, slot.lba_off_bytes, slot.len_bytes, blkid,
+                // behavior -- see SDSTOR-25613. At the slot's own term, as pre-resolution's fill journals it.
+                auto res = co_await journal_->write_slot(slot.lsn, slot.term, slot.lba_off_bytes, slot.len_bytes, blkid,
                                                          slot.all_zeros, slot.csums);
                 if (!res) {
                     LOGE("apply_sync_rs_commit_lsn: write_slot failed lsn={}: {} -- leaving as missing", slot.lsn,
@@ -3880,6 +4065,9 @@ async_status CraftReplDev::finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint
                 bool voided;
                 {
                     std::lock_guard lk{state_mu_};
+                    // Unlike a write() or a pre-resolution fill, a login committing meanwhile can't have dropped this
+                    // slot: it's at or below this Sync's watermark, and a login below a committed Sync is rejected.
+                    DEBUG_ASSERT(!truncated_in_flight_.contains(slot.lsn), "catch-up fill dropped by a login");
                     // Same as pre_resolve_slots' fills: an Empty verdict applied during write_slot leaves this fill
                     // void; otherwise it's readable until commit indexes it.
                     voided = empty_lsns_.contains(slot.lsn);
@@ -3915,36 +4103,36 @@ async_status CraftReplDev::apply_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint6
     co_return co_await finish_sync_rs_commit_lsn(rs_commit_lsn, client_token, std::move(*to_free));
 }
 
-// ─── InternalLogin apply (S5 / SDSTOR-22887) ─────────────────────────────────
+// ─── InternalLogin apply (S5 / SDSTOR-22887, S7 / SDSTOR-22909) ──────────────
 //
-// No journal I/O, no peer fetch; the apply queue runs it in log order like any other entry.
 // "Enforce single-writer exclusivity" needs no explicit rejection here: every other RPC's term-fence
 // check (STALE_TERM on mismatch) already does that. Overwriting state_.term is what invalidates any
 // existing session -- a caller still presenting the old term is fenced out on its very next call.
 //
 // An entry whose term isn't newer than the session's is ignored outright, token included: a replay, or a second login
 // that proposed the same term after the first one took it. Entries apply in log order, so every replica ignores the
-// same ones.
+// same ones. A newer one's fence and truncation were made at its commit (enqueue_apply()). Its apply makes the session
+// durable, waits for the old session's writes still in flight, frees the slots it dropped, and only then admits it.
 //
-// A newer session is made durable before it is admitted: once a write of it is acked, a restart must come back with
-// its term, or the old session's writes would be admitted again. If persisting fails the session isn't admitted (the
-// login fence raised at commit keeps the old one out), and the partition faults: deciding later logins against a
-// session the others moved past, it would admit one at this term that every other replica ignores.
+// The session, and with it the login's watermark, is made durable first. Before the dropped slots' blocks are freed: a
+// restart tells their journal records dead by that watermark, and must not count them again. And before the session is
+// admitted: once a write of it is acked, a restart must come back with its term, or the old session's writes would be
+// admitted again. If persisting fails nothing is freed, the session isn't admitted (the login fence raised at commit
+// keeps the old one out), and the partition faults: deciding later logins against a session the others moved past, it
+// would admit one at this term that every other replica ignores.
 
-async_status CraftReplDev::apply_internal_login(uint64_t client_token, uint64_t term) {
-    bool newer;
+async_status CraftReplDev::apply_internal_login(uint64_t client_token, uint64_t term,
+                                                std::vector< int64_t > const& to_free, bool republish) {
     {
         std::lock_guard lk{state_mu_};
-        newer = term > state_.term;
-        if (newer) {
-            durable_.term = std::max(durable_.term, term);
-            durable_.client_token = client_token;
-        } else {
+        if (term <= state_.term) {
             LOGI("apply_internal_login: term {} isn't newer than the session's {} -- ignored (client_token={})", term,
                  state_.term, client_token);
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
+        durable_.term = std::max(durable_.term, term);
+        durable_.client_token = client_token;
     }
-    if (!newer) co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
     if (auto r = co_await persist_state(); !r) {
         LOGE("apply_internal_login: persisting session term={} failed: {} -- new session NOT admitted, partition "
              "faulted",
@@ -3952,6 +4140,10 @@ async_status CraftReplDev::apply_internal_login(uint64_t client_token, uint64_t 
         fault();
         co_return r;
     }
+    // The old session's writes still in flight land first: one above the watermark discards itself, one at or below it
+    // is kept unacked.
+    if (auto r = co_await finish_tail_truncation(to_free, republish, "apply_internal_login"); !r)
+        co_return std::unexpected(r.error());
     std::lock_guard lk{state_mu_};
     // Still newer: the session changes only here, one entry at a time, and at restore before the queue runs.
     state_.client_token = client_token;

@@ -233,7 +233,8 @@ Dispatched by: `CraftConnector` (inter-node channel, non-RAFT)
 
 ```
 Request:  { lsns: [int64] }
-Response: { slots: [{ lsn: int64, is_empty: bool, all_zeros: bool, lba: uint64, len: uint32, data: bytes }] }
+Response: { slots: [{ lsn: int64, term: uint64, is_empty: bool, all_zeros: bool, lba: uint64, len: uint32,
+                      data: bytes }] }
 ```
 
 Called by the leader during pre-resolution (before proposing a `SyncRSCommitLSN`), and by a replica that is
@@ -242,6 +243,16 @@ missing slots while applying one.
 (no data, applied as a range unmap); `is_empty=true` means the peer **positively** marked that slot
 `Empty` (leader-only verdict); a requested `lsn` **omitted** means *not-present-here*. A peer never
 returns `is_empty=true` for a slot it merely lacks.
+
+**A slot a login dropped.** `term` is the session term the slot was written at. A peer that missed a login
+still holds the old session's slots above that login's `rs_commit_lsn` (#10), so the requester checks each
+slot against the logins it has committed: a slot written at term s is dropped if the first login after s has
+`rs_commit_lsn` below it. That first login is enough, because committed logins' watermarks never decrease
+(a login below a committed `SyncRSCommitLSN`'s or an earlier login's is rejected, #10). Pre-resolution counts
+the peer as lacking such a slot, so a slot only stale tails hold resolves `Empty`; catch-up leaves it missing
+for a later fetch from a peer holding the live one. Each replica records a login's `(term, rs_commit_lsn)` when
+its `InternalLogin` commits, unless it's rejected or isn't newer (#10). A fill journals a
+slot at its original term, not the current session's, so a dropped slot can't come back looking current.
 
 HomeBlocks handler: `CraftReplDev::fetch_data()`
 Dispatched by: `CraftConnector` (inter-node channel, non-RAFT)
@@ -268,7 +279,10 @@ any local data there), fetch the remaining missing
 slots from peers, then advance `commit_lsn` to the contiguous prefix bounded by `rs_commit_lsn` --
 skipping `Empty` slots but never past an unresolved `Missing` one, and applying each present slot it
 steps over to the LBA index, as the client's piggybacked commit does (one advance at a time, so
-`commit_lsn` always means "indexed up to here"). `client_token` is carried on the
+`commit_lsn` always means "indexed up to here"). A Sync whose watermark is already indexed doesn't wait
+for an advance that's running. An advance that stops at a slot it can't read back or index stops there,
+since stepping over it would serve wrong data; the replica records the slot and the error, and a login
+failing on it names that slot. `client_token` is carried on the
 entry but not checked against local state at apply time: `SyncRSCommitLSN` applies before the
 `InternalLogin` that would establish it, so an equality-fence here would make login itself unreachable;
 ordering plus the term fence on subsequent IO provide exclusivity instead. Replicas never declare
@@ -289,20 +303,39 @@ every replica rejects the same ones.
 RAFT entry payload: { version: uint8, client_token: uint64, term: uint64, rs_commit_lsn: int64 }
 ```
 
-Proposed immediately after the login's `SyncRSCommitLSN` commits. On apply each replica first fences
-prior-session writes and waits for any already in flight to finish (a replica the login poll missed was
-never quiesced), then truncates its journal to `rs_commit_lsn` if its `last_append_lsn` is above it, then
-stores `client_token` and `term`, rejecting any subsequent IO from a different term. Until a replica has applied the entry, it
-rejects IO and HELO at the new term, so no new-session write can land before its truncation.
+Proposed immediately after the login's `SyncRSCommitLSN` commits. When a newer entry commits, each replica
+fences prior-session writes and reads (a replica the login poll missed was never quiesced) and drops its slots
+above `rs_commit_lsn`: `last_append_lsn` comes down to it, and the missing and `Empty` marks above it go. This
+happens at commit, in log order, so a later `SyncRSCommitLSN` committing before this entry applies (on a
+lagging replica) installs on top of the truncated tail rather than being undone by it. Reads are fenced too
+because the truncation may drop an LBA's newest version, and the older one isn't readable again until the
+apply. A replica that has already indexed past `rs_commit_lsn` can't truncate; it faults, and the proposer
+gets `INTERNAL_ERROR`. An old-session write still in flight then lands without an ack: dropped if its slot is
+above `rs_commit_lsn`, voided (`EMPTY_SLOT`) if its slot was voted `Empty`, kept otherwise. On apply the
+replica waits for those writes to land, frees the dropped slots' blocks, re-publishes any older write the
+truncation uncovered, then stores `client_token` and `term`, rejecting any subsequent IO from a different
+term. Until a replica has applied the entry, it rejects IO and HELO at the new term, so no new-session write
+can land before its truncation.
+
+The truncation is logical: the journal records above `rs_commit_lsn` stay, unread, until a new-session write
+to the same dLSN replaces one. A kept record and a dropped one can carry the same term, so recovery (S8) needs
+the `(term, rs_commit_lsn)` of every login that took effect: a record written at term s is dead if the first login after s has
+`rs_commit_lsn` below it. A voided record is dead too, whatever the logins: a slot a committed
+`SyncRSCommitLSN` voted `Empty` keeps its record, but its blocks were freed when it was voided (a held slot's
+when the Sync applied, a late write's when it landed), so recovery also needs the committed `Empty`
+verdicts. The InternalLogin and `SyncRSCommitLSN` entries are the only durable copy of that history, so S8
+must persist it outside the RAFT log before compacting the log, and must not re-commit a dead record's blocks
+on replay: they were freed and may have been reused.
 
 Two entries are turned away, each decided in log order so every replica agrees:
 - **Not newer.** An entry whose `term` isn't newer than the session's is ignored when it applies, token
   included: a replay, or a second login that proposed the same term after the first one took it. Its
   proposer gets `STALE_TERM`.
 - **Below a committed watermark.** A newer entry whose `rs_commit_lsn` is below the watermark of a
-  `SyncRSCommitLSN` committed ahead of it is rejected when it commits: only another leader can have moved
-  the watermark (a leadership change mid-login), and the session would start below committed slots. It
-  doesn't fence the old session it no longer replaces, and its proposer gets `NO_QUORUM`.
+  `SyncRSCommitLSN` or an `InternalLogin` committed ahead of it is rejected when it commits: only another
+  leader can have moved the watermark (a leadership change mid-login), the session would start below
+  committed slots, and logins' watermarks must never decrease (#8 relies on it). It doesn't fence the old
+  session it no longer replaces, and its proposer gets `NO_QUORUM`.
 
 ---
 
