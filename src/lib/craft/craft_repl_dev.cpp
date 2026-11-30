@@ -1357,7 +1357,8 @@ void CraftReplDev::fire_checkpoint_trigger(int64_t commit_lsn_snapshot, bool for
     // failure is logged, not propagated, same posture as catch-up/fetch failures elsewhere in this class.
     {
         std::lock_guard lk{state_mu_};
-        if (checkpoints_stopped_) return; // stop(): nothing here touches HomeStore anymore
+        // stop(): nothing here touches HomeStore anymore. A fault: nothing is persisted, so the frontier can't move.
+        if (checkpoints_stopped_ || faulted_.load(std::memory_order_acquire)) return;
         ++checkpoints_running_;
     }
     // Parameters, not captures: a coroutine lambda's captures live in the temporary closure, which is gone by
@@ -1437,7 +1438,8 @@ async_status CraftReplDev::advance_durable_commit(int64_t lsn) {
 // for a frontier that only moves after the restart, and the restart loses them. Holds commit_mu_, so no index write
 // lands after the checkpoint starts: nothing commits during a shutdown anyway.
 sisl::async::task< void > CraftReplDev::advance_frontier_to_commit() {
-    if (!state_store_ || !checkpoint_trigger_) co_return; // without a store the blocks went at once
+    if (!state_store_ || !checkpoint_trigger_) co_return;    // without a store the blocks went at once
+    if (faulted_.load(std::memory_order_acquire)) co_return; // nothing is persisted, so the frontier can't move
     auto const commit_lock = co_await commit_mu_.lock();
     int64_t commit_lsn;
     {
@@ -3640,7 +3642,8 @@ async_status CraftReplDev::run_reclaim() {
         {
             std::lock_guard lk{state_mu_};
             floor = reclaim_floor_locked();
-            if (reclaim_stopped_ || floor <= reclaimed_upto_) {
+            // A faulted partition's journal stays as the fault left it, a runner already going included.
+            if (reclaim_stopped_ || faulted_.load(std::memory_order_acquire) || floor <= reclaimed_upto_) {
                 reclaim_running_ = false;
                 idle = std::exchange(reclaim_idle_, nullptr);
                 break;

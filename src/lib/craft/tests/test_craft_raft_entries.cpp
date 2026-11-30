@@ -3550,6 +3550,37 @@ TEST_F(CraftRaftEntriesTest, StopEndsTheJournalReclaim) {
     EXPECT_EQ(journal_->reclaim_calls, 1) << "a reclaim ran after the stop";
 }
 
+// A partition faults with its reclaim floor raised and a checkpoint to retry: HomeBlocks' sweep neither reclaims its
+// journal nor retries the checkpoint, and its shutdown forces none. The journal stays as the fault left it.
+TEST_F(CraftRaftEntriesTest, AFaultedPartitionNeitherReclaimsNorCheckpoints) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5}, /*zeros=*/true);
+    dev_->seed_lsns(5, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0).has_value());
+    ASSERT_EQ(dev_->durable_state().durable_commit_lsn, 3);
+    trigger_.flushed = false; // coalesced: the sweep would force it again
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0).has_value());
+    ASSERT_EQ(dev_->durable_state().durable_commit_lsn, 3);
+
+    // The write raises the floor (to the persisted frontier, 3), then its journal write times out.
+    journal_->fail_on_write = 6;
+    journal_->write_error = std::errc::timed_out;
+    auto const w = homeblocks::detail::sync_get(
+        dev_->write(craft::client_hdr{.term = 0, .commit_lsn = -1, .all_committed_lsn = 5}, /*dlsn=*/6, /*addr=*/0,
+                    /*len=*/k_page_size, sisl::sg_list{}));
+    ASSERT_FALSE(w.has_value());
+    ASSERT_TRUE(dev_->is_faulted());
+
+    int const triggers = trigger_.call_count;
+    dev_->expire_overdue();
+    EXPECT_EQ(journal_->reclaim_calls, 0) << "the sweep reclaimed the journal";
+    EXPECT_EQ(trigger_.call_count, triggers) << "the sweep retried the checkpoint";
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->stop(true /* keep_queued */)).has_value());
+    EXPECT_EQ(trigger_.call_count, triggers) << "the shutdown forced a checkpoint";
+}
+
 // A backend that can't reclaim is asked once; a failed reclaim is tried again on the next trigger.
 TEST_F(CraftRaftEntriesTest, ReclaimStopsWhenUnsupportedAndRetriesAfterAFailure) {
     with_store();

@@ -1173,7 +1173,7 @@ private:
     //     apply frees their blocks, which it reads from the slots' journal records (awaiting_free_).
     // Recomputed when a durable frontier is persisted, on each keep_alive, after a Sync's frees, and every second from
     // expire_overdue(), which catches a floor writes and reads raised; one runner at a time. Never without a state
-    // store: the journal is then the only copy.
+    // store (the journal is then the only copy), nor once the partition faulted.
     int64_t reclaim_floor_locked() const;
     void request_reclaim();
     // Raises all_committed_lsn, the reclaim floor's input, to a client's value: never lowers it, so a stale or
@@ -1417,7 +1417,8 @@ private:
     // write()/read()/keep_alive()/request_resolution() check this FIRST, ahead of recovering_, and reject
     // with volume_error::INTERNAL_ERROR permanently -- an honest, fail-closed fault rather than fail-open
     // data corruption. fetch_data()/get_rs_commit_lsn() reject too, so peers treat it as down, and append()
-    // and the watchdog stop proposing. There is deliberately no self-recovery path: an operator (or a future
+    // and the watchdog stop proposing. Its journal is reclaimed no further, a reclaim already running included, and it
+    // triggers no checkpoint. There is deliberately no self-recovery path: an operator (or a future
     // re-sync-from-peer mechanism) must intervene. Set through fault(), which also marks the state record, so a
     // restart doesn't bring the partition back from an image that lacks what it applied since; and from then on
     // nothing is persisted. install_sync_rs_commit_lsn() sets it under its locks and tells its caller, which calls
