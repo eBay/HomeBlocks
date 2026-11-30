@@ -154,16 +154,21 @@ public:
                           sisl::blob{key.data(), static_cast< uint32_t >(key.size())}));
     }
 
-    // A SyncRSCommitLSN through the volume's group, proposed in session `term`, voiding the slots `voided`.
-    static status propose_sync(volume_id_t const& id, int64_t rs_commit_lsn, uint64_t client_token, uint64_t term,
-                               std::vector< int64_t > const& voided) {
+    // A SyncRSCommitLSN through group `rd`, proposed in session `term`, voiding the slots `voided`.
+    static status propose_sync(shared< homestore::repl_dev > rd, int64_t rs_commit_lsn, uint64_t client_token,
+                               uint64_t term, std::vector< int64_t > const& voided) {
         CraftEntryHeader header{CraftEntryType::SyncRSCommitLSN};
         std::vector< uint8_t > key(sync_rs_commit_lsn_key_size(voided.size()));
         serialize_sync_rs_commit_lsn(key.data(), rs_commit_lsn, client_token, term, voided);
         return homeblocks::detail::sync_get(
-            make_homestore_raft_proposer(group(id), peer_id_t{})
+            make_homestore_raft_proposer(std::move(rd), peer_id_t{})
                 ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&header), sizeof(header)},
                           sisl::blob{key.data(), static_cast< uint32_t >(key.size())}));
+    }
+    // The same through the volume's group.
+    static status propose_sync(volume_id_t const& id, int64_t rs_commit_lsn, uint64_t client_token, uint64_t term,
+                               std::vector< int64_t > const& voided) {
+        return propose_sync(group(id), rs_commit_lsn, client_token, term, voided);
     }
 
     // A SyncRSCommitLSN the volume's group committed at raft_lsn in session `term`, without Empty verdicts, handed to
@@ -720,7 +725,8 @@ TEST_F(CraftVolumeTest, GroupDestroyRemovesReplica) {
     craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
     auto alive = homeblocks::detail::sync_get(homeblocks::keep_alive(*vol, hdr));
     ASSERT_TRUE(alive) << alive.error().message();
-    auto const proposer = make_homestore_raft_proposer(group(id), g_helper->svc_id());
+    auto const rd = group(id); // held: the reaper may remove the group from HomeStore before the proposal below
+    auto const proposer = make_homestore_raft_proposer(rd, g_helper->svc_id());
     ASSERT_TRUE(wait_until([&proposer] { return proposer->is_leader(); }));
 
     ASSERT_TRUE(homeblocks::detail::sync_get(homestore::hs()->repl_service().remove_repl_dev(id)));
@@ -736,7 +742,7 @@ TEST_F(CraftVolumeTest, GroupDestroyRemovesReplica) {
     // active without telling its proposer, which would wait out its deadline (on a thread, so the test can time it).
     auto refusal = std::make_shared< std::promise< status > >();
     auto refused = refusal->get_future();
-    std::thread([id, refusal] { refusal->set_value(propose_sync(id, 1, 7, 7, {})); }).detach();
+    std::thread([rd, refusal] { refusal->set_value(propose_sync(rd, 1, 7, 7, {})); }).detach();
     ASSERT_EQ(refused.wait_for(std::chrono::seconds{5}), std::future_status::ready) << "the proposal waits";
     auto const proposed = refused.get();
     ASSERT_FALSE(proposed);
