@@ -28,11 +28,12 @@ namespace homeblocks {
 static constexpr auto craft_journal_flush_mode = static_cast< homestore::flush_mode_t >(
     static_cast< uint32_t >(homestore::flush_mode_t::TIMER) | static_cast< uint32_t >(homestore::flush_mode_t::INLINE));
 
-uint64_t volume::get_index_size() {
+uint64_t volume::get_index_size() { return index_size_for(vol_info_->size_bytes, vol_info_->page_size); }
+
+uint64_t volume::index_size_for(uint64_t size_bytes, uint32_t page_size) {
     // Get approximate index size based on volume size. additional space for interior nodes.
     const int32_t index_kv_size = 32;
-    uint64_t index_size = (vol_info_->size_bytes / vol_info_->page_size) * index_kv_size * 3;
-    return index_size;
+    return (size_bytes / page_size) * index_kv_size * 3;
 }
 
 // this API will be called by volume manager after volume sb is recovered and volume is created;

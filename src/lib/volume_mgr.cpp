@@ -454,6 +454,23 @@ void HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
     }
 }
 
+// OM places a volume by its own books, which miss what only this node knows, such as space a destroyed volume hasn't
+// given back yet. Checked as allocate_init_chunks() will: the volume's chunks on one device, for the data and for the
+// index. A warning only: the create commits anyway, and a member whose local create then fails stays without a replica
+// (craft_groups_without_replica), which a partition move replaces.
+void HomeBlocksImpl::warn_if_create_wont_fit(int64_t lsn, sisl::blob const& key) {
+    if (!volume_chunk_selector_ || !index_chunk_selector_) return;
+    auto const info = parse_create_volume(key);
+    if (!info || get_volume(info->id)) return; // malformed (its commit fails it), or already here
+    auto const data = volume_chunk_selector_->room_for(info->size_bytes);
+    auto const index = index_chunk_selector_->room_for(volume::index_size_for(info->size_bytes, info->page_size));
+    if (data.needed <= data.most_free && index.needed <= index.most_free) return;
+    LOGW(
+        "vol={} lsn={}: may not fit here: needs {} data chunk(s) on one device (at most {} free) and {} index chunk(s) "
+        "(at most {} free) -- its local create may fail",
+        craft_vol_str(*info), lsn, data.needed, data.most_free, index.needed, index.most_free);
+}
+
 void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
                                              cintrusive< homestore::repl_req_ctx > const& ctx, bool replaying) {
     auto entry = parse_create_volume(key);

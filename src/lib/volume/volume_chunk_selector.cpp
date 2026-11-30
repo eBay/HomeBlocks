@@ -545,6 +545,16 @@ std::vector< shared< VolumeChunkSelector::HBChunk > > VolumeChunkSelector::get_c
     return chunks;
 }
 
+VolumeChunkSelector::Room VolumeChunkSelector::room_for(uint64_t size_bytes) const {
+    std::shared_lock lock(m_chunk_sel_mutex);
+    if (m_all_chunks.empty()) return {};
+    uint64_t const chunk_size = m_all_chunks.begin()->second->size();
+    Room r{.needed = std::max(1UL, (size_bytes + chunk_size - 1) / chunk_size)};
+    for (auto const& [pdev, chunks] : m_per_dev_chunks)
+        r.most_free = std::max< uint64_t >(r.most_free, chunks.size());
+    return r;
+}
+
 uint64_t VolumeChunkSelector::num_free_chunks() const {
     std::shared_lock lock(m_chunk_sel_mutex);
     uint64_t count = 0;

@@ -57,6 +57,14 @@ static bool is_create_volume(sisl::blob const& header) {
         reinterpret_cast< const CraftEntryHeader* >(header.cbytes())->type == CraftEntryType::CreateVolume;
 }
 
+// HomeStore calls it on every member as the entry is appended, ahead of its commit, and again for each entry its log
+// replay replays: those are skipped, the volume's create having run then.
+bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
+                                       cintrusive< homestore::repl_req_ctx >&) {
+    if (is_create_volume(header) && !replaying_.load()) hb_->warn_if_create_wont_fit(lsn, key);
+    return true;
+}
+
 // Only a published device has anything to roll back or fail: committed entries are all it is ever handed.
 shared< CraftReplDev > CraftGroupListener::craft_device() const {
     if (auto vol = hb_->get_volume(group_id_)) { return (*vol)->craft_dev_ref(); }

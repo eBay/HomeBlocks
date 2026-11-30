@@ -92,6 +92,10 @@ public:
     void on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                    std::vector< homestore::multi_blk_id > const& blkids,
                    cintrusive< homestore::repl_req_ctx >& ctx) override;
+    // A CreateVolume about to commit: warns if this node may lack the space for its replica. Nothing more: HomeStore
+    // ignores what it returns.
+    bool on_pre_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
+                       cintrusive< homestore::repl_req_ctx >& ctx) override;
     void on_rollback(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                      cintrusive< homestore::repl_req_ctx >& ctx) override;
     void on_error(homestore::ReplServiceError error, sisl::blob const& header, sisl::blob const& key,

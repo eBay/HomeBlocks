@@ -217,6 +217,9 @@ public:
     // the RAFT commit thread. `replaying`: the commit is a log replay at restart.
     void on_create_volume_commit(int64_t lsn, sisl::blob const& key, cintrusive< homestore::repl_req_ctx > const& ctx,
                                  bool replaying);
+    // CRAFT: a CreateVolume entry about to commit here. Warns if this node may lack the space for the replica's data
+    // and index; it changes nothing (see the .cpp).
+    void warn_if_create_wont_fit(int64_t lsn, sisl::blob const& key);
     // CRAFT: a volume's RAFT group was destroyed (rollback of its create, or the partition's removal): removes this
     // node's replica, if it has one. Called from HomeStore's reaper reactor: the teardown runs on a worker.
     void on_craft_group_destroyed(volume_id_t const& id);

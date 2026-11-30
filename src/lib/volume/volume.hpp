@@ -278,6 +278,8 @@ public:
     //
     VolIdxTablePtr init_index_table(bool is_recovery, VolIdxTablePtr tbl = nullptr);
     uint64_t get_index_size();
+    // The index table's size for a volume of size_bytes in pages of page_size, before the volume exists.
+    static uint64_t index_size_for(uint64_t size_bytes, uint32_t page_size);
 
     bool is_online() const { return m_state_.load() == volume_state::ONLINE; }
 
