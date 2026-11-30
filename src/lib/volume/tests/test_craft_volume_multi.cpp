@@ -510,6 +510,58 @@ TEST_F(CraftVolumeMultiTest, ProposalWithoutQuorumTimesOut) {
     ASSERT_TRUE(sync());
 }
 
+#ifdef _PRERELEASE
+// A proposal that times out hasn't failed: the group may still commit its entry, and every member applies it. Here the
+// leader holds its own apply past the deadline, so its proposer is told timed_out while the group commits the entry;
+// once the apply resumes, the entry applies there too.
+TEST_F(CraftVolumeMultiTest, ATimedOutProposalStillAppliesOnEveryMember) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(13);
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(13)));
+        ASSERT_TRUE(vol) << vol.error().message();
+        auto const rd = group(id);
+        ASSERT_TRUE(rd->is_leader());
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(42 /* client_token */, 7 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            make_homestore_raft_proposer(rd, member_id(0))
+                ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+    }
+    // Every member in the session and holding slot 0, as the client's write to each replica leaves it.
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        return vol && (*vol)->craft_dev() != nullptr && (*vol)->craft_dev()->term() == 7;
+    }));
+    auto vol = hb()->get_volume(id);
+    ASSERT_TRUE(vol);
+    auto const page = static_cast< uint32_t >((*vol)->info()->page_size);
+    sisl::io_blob_safe data(page, 512);
+    std::memset(data.bytes(), 'a', page);
+    auto const w = homeblocks::detail::sync_get(homeblocks::async_write(
+        *vol, hdr, 0 /* dlsn */, 0, page, sisl::sg_list{.size = page, .iovs = {iovec{data.bytes(), page}}}));
+    ASSERT_TRUE(w) << w.error().message();
+    ASSERT_TRUE(sync());
+
+    if (me() == 0) {
+        (*vol)->craft_dev()->pause_apply();
+        auto const timeout_ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
+        HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 500; });
+        auto const r = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, 0 /* upto */));
+        HB_SETTINGS_FACTORY().modifiable_settings(
+            [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
+        EXPECT_EQ((*vol)->craft_dev()->commit_lsn(), -1) << "applied while held";
+        (*vol)->craft_dev()->resume_apply();
+        ASSERT_FALSE(r);
+        EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out)) << r.error().message();
+    }
+    EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() == 0; }));
+    ASSERT_TRUE(sync());
+}
+#endif
+
 // A shutdown ends the CRAFT proposals in flight before it waits for the requests in flight: a resolution whose
 // proposal has neither a deadline nor a quorum would otherwise hold it forever.
 TEST_F(CraftVolumeMultiTest, ShutdownEndsAProposalWithoutADeadline) {
