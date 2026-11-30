@@ -21,6 +21,8 @@
 #include <homestore/logstore_service.hpp>
 #include <homestore/replication_service.hpp>
 #include <iomgr/iomgr_flip.hpp>
+#include <iomgr/io_environment.hpp>
+#include <thread>
 
 namespace homeblocks {
 
@@ -357,6 +359,18 @@ sisl::async::task< void > volume::destroy() {
     if (craft_dev_) {
         (void)co_await craft_dev_->stop(false /* keep_queued */);
         craft_dev_->destroy_state();
+#ifdef _PRERELEASE
+        // Holds the destroy between the record's removal and the device's release, for a test to checkpoint meanwhile.
+        // A thread of its own waits it out, as in HomeBlocksImpl::reattach_craft_volume().
+        if (auto const ms = iomgr_flip::instance()->get_test_flip< long >("craft_destroy_delay_ms")) {
+            auto held = std::make_shared< sisl::async::value_awaitable< bool > >();
+            std::thread([held, ms = *ms]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds{ms});
+                iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [held]() { held->complete(true); });
+            }).detach();
+            co_await *held;
+        }
+#endif
     } else if (!craft_state_sb_.is_empty()) {
         craft_state_sb_.destroy(); // never reattached (e.g. a destroy resumed after a crash): the record loaded at boot
     }

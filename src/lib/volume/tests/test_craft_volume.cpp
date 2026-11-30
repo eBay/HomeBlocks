@@ -854,6 +854,32 @@ TEST_F(CraftVolumeTest, GroupDestroyedAcrossRestartRemovesReplica) {
 #endif
 }
 
+#ifdef _PRERELEASE
+// A checkpoint while a replica is being destroyed doesn't save its state: its record is gone, and the store refuses a
+// write after that, which would stop the process. Held here between the record's removal and the device's release.
+TEST_F(CraftVolumeTest, ACheckpointSkipsAReplicaBeingDestroyed) {
+    auto info = craft_vol_info("craft_vol_destroy_checkpoint");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    commit_login(*vol, 42 /* client_token */, 7 /* term */, 1000 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; }));
+    ASSERT_TRUE(state_records().contains(id));
+
+    g_helper->set_retval_flip("craft_destroy_delay_ms", 5000 /* ms */);
+    ASSERT_TRUE(wait_until([&id] {
+        auto const rd = group(id);
+        return rd != nullptr && rd->is_leader();
+    }));
+    ASSERT_TRUE(homeblocks::detail::sync_get(homestore::hs()->repl_service().remove_repl_dev(id)));
+    ASSERT_TRUE(wait_until([&id] { return !state_records().contains(id); })) << "the destroy didn't remove the record";
+    ASSERT_TRUE(homeblocks::detail::sync_get(homestore::cp_mgr().trigger_cp_flush(true /* force */)));
+    EXPECT_FALSE(state_records().contains(id)) << "the checkpoint saved it again";
+    g_helper->remove_flip("craft_destroy_delay_ms");
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+}
+#endif
+
 // The group's last RAFT snapshot outlives a restart: nuraft reads it back as the group rejoins, and as a leader needs
 // it for a member behind the log compaction. Its record goes with the group.
 TEST_F(CraftVolumeTest, TheGroupsSnapshotSurvivesARestart) {
