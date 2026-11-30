@@ -133,6 +133,8 @@ void CraftGroupListener::on_remove_member(homestore::replica_id_t const& member,
          boost::uuids::to_string(member));
 }
 
+// ponytail: refused, a member behind the compaction never gets the Syncs past it, so it can serve a slot one of them
+// voided until it is replaced. SDSTOR-26659 transfers CRAFT snapshots instead.
 int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
                                           std::shared_ptr< homestore::snapshot_obj >) {
     COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_transfers_refused, 1);
