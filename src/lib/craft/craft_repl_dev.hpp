@@ -693,7 +693,9 @@ public:
     // in progress), the journal reclaim (waiting out a running one), the checkpoint triggers (waiting out those in
     // flight), the watchdog and the proposer (CraftRaftProposer::stop()). keep_queued, for a shutdown: the queued
     // entries, and any that commit later, stay queued unapplied, for HomeStore's last checkpoint to save with the
-    // partition's state. Otherwise, for a destroy, they fail as in stop_apply(). Called once.
+    // partition's state; and once the checkpoint triggers in flight are done, a checkpoint takes the durable frontier
+    // to commit_lsn, freeing the blocks the slots up to it superseded, which HomeStore's last checkpoint then persists.
+    // Otherwise, for a destroy, they fail as in stop_apply(). Called once.
     async_status stop(bool keep_queued);
 
     // Restart recovery: restores the durable state (restore_state()), rebuilds the overlay, then queues again the
@@ -1144,12 +1146,18 @@ private:
     // A checkpoint that started after every slot <= lsn was applied to the index has completed: records lsn as the
     // durable commit frontier, then frees the blocks those slots superseded.
     async_status advance_durable_commit(int64_t lsn);
+    // A shutdown's last step on the frontier, once nothing commits any more: one forced checkpoint, then the frontier
+    // at commit_lsn (advance_durable_commit()). Logged if the checkpoint doesn't complete.
+    sisl::async::task< void > advance_frontier_to_commit();
     // Restart recovery, before rebuild_overlay(): loads the image and restores state_ from it and the journal tail.
     // Returns the image's pending entries, for requeue_pending() once the overlay is rebuilt.
     async_result< std::vector< CraftPendingEntry > > restore_state();
     // Frees blocks an index write superseded: at once without a state store, otherwise once the durable commit frontier
     // reaches replacing_lsn (until then a restart re-applies older slots, which may still need them).
     async_status release_superseded(int64_t replacing_lsn, std::vector< homestore::blk_id > blocks);
+    // For slot lsn applied again after a restart: removes from blocks the ones a replay-window slot at or above lsn
+    // owns (replay_blocks_), which the index still needs. Takes state_mu_.
+    void keep_replay_owned(int64_t lsn, std::vector< homestore::blk_id >& blocks);
     async_status free_blocks(int64_t lsn, std::vector< homestore::blk_id > blocks);
     // Frees the blocks of a write or fill an Empty verdict voided or a committed login dropped at lsn, once the image
     // holding the verdict or the login is durable; leaks them if it can't be made durable (see the .cpp).
@@ -1457,9 +1465,14 @@ private:
     bool persist_running_{false}; // a writer (run_persist) is active (guarded by state_mu_)
     // Slots at or below this were journalled before the restart and may already be in the durable index: a checkpoint
     // can run between our triggers, so the index can be ahead of durable_commit_lsn. Applying one again must not free
-    // the block it replaces, which may belong to a NEWER slot the index already holds (the replay applies it next).
-    // Leaking those blocks is bounded by the replay window; freeing them would corrupt. Guarded by state_mu_.
+    // the block it replaces if that block is its own or a NEWER slot's the index already holds (the replay applies it
+    // next): replay_blocks_ says which. Anything else it replaces it supersedes, and frees as usual. Guarded by
+    // state_mu_.
     int64_t replay_upto_{-1};
+    // The blocks of the live slots at or below replay_upto_, by (chunk, first block) -> (block count, slot), recorded
+    // by the overlay rebuild at a restart and dropped once commit_lsn passes replay_upto_. Guarded by state_mu_.
+    std::map< std::pair< homestore::chunk_num_t, homestore::blk_num_t >, std::pair< homestore::blk_count_t, int64_t > >
+        replay_blocks_;
     // Blocks an index write superseded, each with the slot that replaced it, until the durable commit frontier reaches
     // that slot. Lost on a crash: a bounded leak. Guarded by state_mu_.
     std::vector< std::pair< int64_t, homestore::blk_id > > deferred_frees_;

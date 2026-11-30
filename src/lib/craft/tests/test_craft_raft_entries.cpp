@@ -110,8 +110,10 @@ public:
         return mock_read_slot(*this, lsn);
     }
 
-    async_status free_data(homestore::multi_blk_id) override {
+    std::vector< homestore::blk_num_t > freed; // the first block of every free_data() of a valid blkid
+    async_status free_data(homestore::multi_blk_id blkid) override {
         ++free_data_calls;
+        if (blkid.is_valid()) freed.push_back(blkid.to_single_blkid().blk_num());
         if (on_free) on_free();
         co_return ok();
     }
@@ -2303,6 +2305,31 @@ CraftDurableState sample_state() {
                              .empty_lsns = {4}};
 }
 
+// An index that maps each LBA to its block, and reports what each write replaces and each delete unmaps.
+struct MapIndex {
+    std::map< lba_t, homestore::blk_id > mapped;
+    auto writes() {
+        return [this](lba_t, lba_t, std::unordered_map< lba_t, BlockInfo >& info) -> status {
+            for (auto& [lba, b] : info) {
+                if (auto it = mapped.find(lba); it != mapped.end()) b.old_blkid = it->second;
+                mapped[lba] = b.new_blkid;
+            }
+            return ok();
+        };
+    }
+    auto deletes() {
+        return [this](lba_t start, lba_t end, std::vector< homestore::blk_id >& freed) -> status {
+            for (lba_t l = start; l <= end; ++l) {
+                if (auto it = mapped.find(l); it != mapped.end()) {
+                    freed.push_back(it->second);
+                    mapped.erase(it);
+                }
+            }
+            return ok();
+        };
+    }
+};
+
 // An index that applies nothing and replaces block 7 at every LBA it unmaps or remaps.
 status replace_on_write(lba_t, lba_t, std::unordered_map< lba_t, BlockInfo >& info) {
     for (auto& [_, b] : info)
@@ -2886,24 +2913,73 @@ TEST_F(CraftRaftEntriesTest, RestartFaultsOnAJournalReadThatThrows) {
     EXPECT_TRUE(s->faulted) << "the state record carries the fault";
 }
 
-// Applying a slot journalled before the restart again must not free the block it replaces in the index: the index may
-// already hold a NEWER slot's block there (a checkpoint ran past the recorded frontier). A slot above the replay window
-// frees as usual (here deferred: there is a store).
-TEST_F(CraftRaftEntriesTest, RestartReplayDoesNotFreeReplacedBlocks) {
-    auto image = sample_state();
+// The slots journalled before a restart write LBA 0 here, with blocks 100 + lsn.
+std::map< int64_t, JournalSlot > lba0_slots(std::initializer_list< int64_t > lsns) {
+    auto slots = page_slots(lsns);
+    for (auto& [lsn, slot] : slots) {
+        slot.lba_off_bytes = 0;
+        slot.blkid = homestore::multi_blk_id{static_cast< homestore::blk_num_t >(100 + lsn), 1, 0};
+    }
+    return slots;
+}
+
+// A slot journalled before the restart and applied again may find the index already holding a NEWER window slot's
+// block (a checkpoint ran past the recorded frontier): that block stays. The newer slot, applied next, supersedes the
+// older one's block, which goes once the frontier covers it. Here slot 3's write was flushed before the restart, slot
+// 2's wasn't.
+TEST_F(CraftRaftEntriesTest, RestartReplayKeepsANewerSlotsBlock) {
+    auto image = sample_state(); // frontier 1
     image.empty_lsns.clear();
     image.sync_watermark = -1;
-    restart(image, page_slots({0, 1, 2, 3}, /*zeros=*/true));
+    restart(image, lba0_slots({0, 1, 2, 3}));
     ASSERT_EQ(dev_->last_append_lsn(), 3);
-    journal_->slots[4] = page_slot(4, /*zeros=*/true);
-    dev_->seed_lsns(4, {});
+    MapIndex index;
+    index.mapped[0] = homestore::blk_id{103, 1, 0};
     dev_->set_checkpoint_trigger(std::ref(trigger_));
     dev_->set_checkpoint_lsn_interval(1);
 
-    auto const c = homeblocks::detail::sync_get(dev_->commit_with(4, replace_on_write, replace_on_delete));
+    auto const c = homeblocks::detail::sync_get(dev_->commit_with(3, index.writes(), index.deletes()));
     ASSERT_TRUE(c.has_value());
-    EXPECT_EQ(*c, 4);
-    EXPECT_EQ(journal_->free_data_calls, 1) << "only slot 4's superseded block, once the frontier covered it";
+    EXPECT_EQ(*c, 3);
+    EXPECT_TRUE(index.mapped[0] == (homestore::blk_id{103, 1, 0}));
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{102})) << "slot 2's block, superseded by slot 3";
+}
+
+// A slot applied again after a restart supersedes what it replaces unless a window slot at or above it owns it: here
+// an older slot's block, still allocated. It goes once the frontier covers the slot; a restart used to leak it.
+TEST_F(CraftRaftEntriesTest, RestartReplayFreesTheBlockItSupersedes) {
+    auto image = sample_state(); // frontier 1
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    restart(image, lba0_slots({0, 1, 2}));
+    MapIndex index;
+    index.mapped[0] = homestore::blk_id{50, 1, 0}; // a slot's at or below the frontier
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+
+    auto const c = homeblocks::detail::sync_get(dev_->commit_with(2, index.writes(), index.deletes()));
+    ASSERT_TRUE(c.has_value());
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{50}));
+}
+
+// A shutdown takes the durable frontier to commit_lsn with one forced checkpoint, freeing the blocks the slots up to it
+// superseded, for HomeStore's last checkpoint to persist: left waiting in memory, the restart would lose them.
+TEST_F(CraftRaftEntriesTest, ShutdownFreesTheBlocksWaitingOnTheFrontier) {
+    auto* store = with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1000); // no checkpoint on the way
+    journal_->slots = lba0_slots({0, 1});
+    dev_->seed_lsns(1, {});
+    MapIndex index;
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, index.writes(), index.deletes())).has_value());
+    ASSERT_TRUE(journal_->freed.empty()) << "slot 1 superseded slot 0's block: it waits for the frontier";
+
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->stop(/*keep_queued=*/true)).has_value());
+    EXPECT_EQ(trigger_.call_count, 1);
+    EXPECT_TRUE(trigger_.last_force);
+    ASSERT_TRUE(store->saved.has_value());
+    EXPECT_EQ(store->saved->durable_commit_lsn, 1);
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{100}));
 }
 
 // End to end: what one device persisted restores the next. The last Sync frees nothing, so a checkpoint's save is what

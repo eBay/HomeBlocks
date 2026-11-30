@@ -1437,6 +1437,27 @@ async_status CraftReplDev::advance_durable_commit(int64_t lsn) {
     co_return co_await free_blocks(lsn, std::move(releasable));
 }
 
+// Without it a shutdown leaves the blocks the slots above the frontier superseded waiting in memory (deferred_frees_)
+// for a frontier that only moves after the restart, and the restart loses them. Holds commit_mu_, so no index write
+// lands after the checkpoint starts: nothing commits during a shutdown anyway.
+sisl::async::task< void > CraftReplDev::advance_frontier_to_commit() {
+    if (!state_store_ || !checkpoint_trigger_) co_return; // without a store the blocks went at once
+    auto const commit_lock = co_await commit_mu_.lock();
+    int64_t commit_lsn;
+    {
+        std::lock_guard lk{state_mu_};
+        if (state_.commit_lsn <= durable_.durable_commit_lsn) co_return;
+        commit_lsn = state_.commit_lsn;
+    }
+    auto const cp = co_await checkpoint_trigger_(true /* force */);
+    if (!cp || !*cp) {
+        LOGW("shutdown: no checkpoint completed at commit_lsn={} ({}): the blocks waiting on it leak", commit_lsn,
+             cp ? std::string{"skipped"} : cp.error().message());
+        co_return;
+    }
+    (void)co_await advance_durable_commit(commit_lsn);
+}
+
 // A block an index write replaces belongs to an OLDER slot. With a state store, freeing it at once is unsafe: until a
 // checkpoint covering the replacing slot completes, a restart applies the older slot again from the journal and points
 // the index at a block that may belong to someone else by then. So the free waits for the durable commit frontier
@@ -1451,6 +1472,22 @@ async_status CraftReplDev::release_superseded(int64_t replacing_lsn, std::vector
         co_return ok();
     }
     co_return co_await free_blocks(replacing_lsn, std::move(blocks));
+}
+
+// The index a restart finds may already hold a slot of the replay window, flushed by a checkpoint after the durable
+// frontier was recorded: a slot applied again finds there its own block, or a newer window slot's (applied again next),
+// and neither may go. Any other block it replaces belongs to an older slot, live or covered by the frontier, and is
+// still allocated: a block leaves the durable index before it's freed, as its free waits for a checkpoint covering the
+// slot that replaced it.
+void CraftReplDev::keep_replay_owned(int64_t lsn, std::vector< homestore::blk_id >& blocks) {
+    std::lock_guard lk{state_mu_};
+    std::erase_if(blocks, [&](homestore::blk_id const& b) {
+        auto it = replay_blocks_.upper_bound({b.chunk_num(), b.blk_num()});
+        if (it == replay_blocks_.begin()) return false;
+        --it;
+        auto const& [first, owner] = *it;
+        return first.first == b.chunk_num() && b.blk_num() < first.second + owner.first && owner.second >= lsn;
+    });
 }
 
 async_status CraftReplDev::free_blocks(int64_t lsn, std::vector< homestore::blk_id > blocks) {
@@ -1585,6 +1622,7 @@ async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::L
                 std::lock_guard lk{self->state_mu_};
                 self->state_.commit_lsn = *final_commit_lsn_ptr; // only the commit_mu_ holder writes it
                 self->indexing_lsn_ = *final_commit_lsn_ptr;     // drop a slot that failed before reaching the index
+                if (*final_commit_lsn_ptr >= self->replay_upto_) self->replay_blocks_.clear(); // the window is passed
                 should_checkpoint = self->checkpoint_interval_crossed_locked(*final_commit_lsn_ptr);
             }
             if (should_checkpoint) self->fire_checkpoint_trigger(*final_commit_lsn_ptr);
@@ -1610,8 +1648,8 @@ async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::L
             final_commit_lsn = lsn;
             continue;
         }
-        // A slot journalled before the restart may be applied again over an index that already holds a newer slot's
-        // block for the same LBA: never free what applying it replaces (see replay_upto_).
+        // A slot journalled before the restart may be applied again over an index that already holds its own block or a
+        // newer slot's for the same LBA: those stay (see replay_upto_).
         bool const replaying = lsn <= replay_upto;
 
         if (!is_empty) {
@@ -1636,7 +1674,7 @@ async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::L
                 std::vector< homestore::blk_id > freed;
                 if (auto r = index->del(start_lba, end_lba, freed); !r) co_return std::unexpected(r.error());
                 // Reclaim what the delete unmapped (release_superseded() says when); a failed free merely leaks.
-                if (replaying) freed.clear();
+                if (replaying) keep_replay_owned(lsn, freed);
                 co_await release_superseded(lsn, std::move(freed));
             } else {
                 // Decompose the slot's blkid into per-LBA single-block BlockInfo entries -- same shape
@@ -1669,9 +1707,10 @@ async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::L
                 // this exact blkid, so freeing it here would free a block the index still references.
                 std::vector< homestore::blk_id > superseded;
                 for (auto const& [_, info] : blocks_info) {
-                    if (replaying || !info.old_blkid.is_valid() || info.old_blkid == info.new_blkid) continue;
+                    if (!info.old_blkid.is_valid() || info.old_blkid == info.new_blkid) continue;
                     superseded.push_back(info.old_blkid);
                 }
+                if (replaying) keep_replay_owned(lsn, superseded);
                 co_await release_superseded(lsn, std::move(superseded));
             }
 
@@ -2604,12 +2643,13 @@ async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector<
 // out-of-order-appended entries that must not be skipped too.
 
 async_result< int64_t > CraftReplDev::rebuild_overlay() {
-    int64_t commit_lsn, last_append_lsn;
+    int64_t commit_lsn, last_append_lsn, replay_upto;
     int64_t live = -1;
     {
         std::lock_guard lk{state_mu_};
         commit_lsn = state_.commit_lsn;
         last_append_lsn = state_.last_append_lsn;
+        replay_upto = replay_upto_;
     }
 
     for (int64_t lsn = commit_lsn + 1; lsn <= last_append_lsn; ++lsn) {
@@ -2640,6 +2680,13 @@ async_result< int64_t > CraftReplDev::rebuild_overlay() {
         }
         if (dropped) continue;
         live = lsn;
+        if (lsn <= replay_upto && !slot_r->all_zeros) {
+            // Applied again later, it must tell its own block, or a newer one's, from one it supersedes.
+            std::lock_guard lk{state_mu_};
+            auto pieces = slot_r->blkid.iterate();
+            while (auto piece = pieces.next())
+                replay_blocks_[{piece->chunk_num(), piece->blk_num()}] = {piece->blk_count(), lsn};
+        }
         // A live slot's blocks: the allocator's record of them may not have been persisted before the restart, and
         // nothing holds them in memory after it. Committed again before anything here can allocate.
         if (!slot_r->all_zeros) {
@@ -2919,13 +2966,6 @@ async_status CraftReplDev::stop(bool keep_queued) {
     } else {
         (void)co_await stop_apply();
     }
-    shared< sisl::async::value_awaitable< bool > > reclaimed;
-    {
-        std::lock_guard lk{state_mu_};
-        reclaim_stopped_ = true;
-        if (reclaim_running_) reclaimed = reclaim_idle_ = std::make_shared< sisl::async::value_awaitable< bool > >();
-    }
-    if (reclaimed) co_await *reclaimed;
     shared< sisl::async::value_awaitable< bool > > checkpointed;
     {
         std::lock_guard lk{state_mu_};
@@ -2934,6 +2974,15 @@ async_status CraftReplDev::stop(bool keep_queued) {
             checkpointed = checkpoints_idle_ = std::make_shared< sisl::async::value_awaitable< bool > >();
     }
     if (checkpointed) co_await *checkpointed;
+    // After the triggers in flight: each may have taken the frontier to commit_lsn already.
+    if (keep_queued) co_await advance_frontier_to_commit();
+    shared< sisl::async::value_awaitable< bool > > reclaimed;
+    {
+        std::lock_guard lk{state_mu_};
+        reclaim_stopped_ = true;
+        if (reclaim_running_) reclaimed = reclaim_idle_ = std::make_shared< sisl::async::value_awaitable< bool > >();
+    }
+    if (reclaimed) co_await *reclaimed;
     watchdog_token_.cancel(/* wait = */ true);
     if (raft_proposer_) raft_proposer_->stop(); // the pending proposals of its rounds end
     co_return ok();
