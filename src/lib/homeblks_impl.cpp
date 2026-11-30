@@ -24,6 +24,7 @@
 #include <homestore/checkpoint/cp_mgr.hpp>
 #include <homestore/replication_service.hpp>
 #include <homestore/index_service.hpp>
+#include <sisl/async/when_all.hpp>
 #include <sisl/options/options.h>
 #include "homeblks_impl.hpp"
 #include "listener.hpp"
@@ -715,11 +716,25 @@ void HomeBlocksImpl::stop_craft_proposals() {
 }
 
 // Before HomeStore shuts down: nothing a CRAFT device runs on its own may touch HomeStore after it. The entries still
-// queued stay queued, for HomeStore's last checkpoint to save with each partition's state.
+// queued stay queued, for HomeStore's last checkpoint to save with each partition's state. The devices stop together:
+// each takes its frontier to its commit_lsn with a forced checkpoint, and HomeStore folds the forced triggers that find
+// a flush running into one checkpoint after it. Stopped one by one, they would take a checkpoint each, every one saving
+// every partition's state.
 void HomeBlocksImpl::stop_craft_devices() {
+    std::vector< shared< CraftReplDev > > devs; // alive until their stops end
     for (auto const& vol : craft_volumes()) {
-        if (auto const dev = vol->craft_dev_ref()) { (void)detail::sync_get(dev->stop(true /* keep_queued */)); }
+        if (auto dev = vol->craft_dev_ref()) devs.push_back(std::move(dev));
     }
+    // The watchdogs first, one at a time on this thread: stops resumed on two workers could otherwise cancel two at
+    // once, and hang (see stop_watchdog()). Their stops then find them canceled.
+    for (auto const& dev : devs) {
+        dev->stop_watchdog();
+    }
+    std::vector< async_status > stops;
+    for (auto const& dev : devs) {
+        stops.push_back(dev->stop(true /* keep_queued */));
+    }
+    (void)detail::sync_get(sisl::async::when_all(std::move(stops)));
 }
 
 // HomeStore has started: every journal reopened at load that replays has replayed by now. One that hasn't won't (its

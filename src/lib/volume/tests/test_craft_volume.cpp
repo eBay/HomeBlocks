@@ -547,6 +547,39 @@ TEST_F(CraftVolumeTest, CommittedSlotsSurviveARestart) {
     remove(id);
 }
 
+// A shutdown stops the CRAFT devices together. Each takes its frontier to its commit_lsn with a forced checkpoint, and
+// HomeStore folds the triggers that find a flush running into one checkpoint after it: a few, not one per partition.
+TEST_F(CraftVolumeTest, AShutdownCheckpointsThePartitionsTogether) {
+    constexpr int64_t k_partitions = 4;
+    std::vector< volume_id_t > ids;
+    for (int64_t i = 0; i < k_partitions; ++i) {
+        auto info = craft_vol_info("craft_vol_shutdown_checkpoint");
+        info.size_bytes = 128 * 1024 * 1024; // a data chunk each
+        ids.push_back(info.id);
+        auto vol = create(std::move(info));
+        ASSERT_TRUE(vol);
+        commit_login(*vol, 42 /* client_token */, 7 /* term */, 1000 /* raft_lsn */);
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; }));
+        craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+        auto const w = write_slot(*vol, hdr, 0 /* dlsn */);
+        ASSERT_TRUE(w) << w.error().message();
+        // Below the checkpoint interval: the frontier stays behind until the shutdown takes it there.
+        commit_sync(*vol, 0 /* rs_commit_lsn */, 42 /* client_token */, 7 /* term */, 1001 /* raft_lsn */);
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() == 0; }));
+    }
+
+    auto const before = homestore::cp_mgr().cp_guard()->id();
+    std::dynamic_pointer_cast< HomeBlocksImpl >(g_helper->inst())->stop_craft_devices();
+    auto const checkpoints = homestore::cp_mgr().cp_guard()->id() - before;
+    EXPECT_GE(checkpoints, 1);
+    EXPECT_LT(checkpoints, k_partitions) << "a checkpoint per partition";
+
+    g_helper->restart();
+    for (auto const& id : ids) {
+        remove(id);
+    }
+}
+
 // The device proposes through its own RAFT group, and again after a restart: a resolution the client asks for commits a
 // SyncRSCommitLSN, which the partition has applied, its slots committed to the index, when the resolution returns.
 TEST_F(CraftVolumeTest, RequestResolutionCommitsThroughTheGroup) {

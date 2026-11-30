@@ -693,8 +693,13 @@ public:
     // entries, and any that commit later, stay queued unapplied, for HomeStore's last checkpoint to save with the
     // partition's state; and once the checkpoint triggers in flight are done, a checkpoint takes the durable frontier
     // to commit_lsn, freeing the blocks the slots up to it superseded, which HomeStore's last checkpoint then persists.
-    // Otherwise, for a destroy, they fail as in stop_apply(). Called once.
+    // Otherwise, for a destroy, they fail as in stop_apply(). A second call finds nothing more to stop.
     async_status stop(bool keep_queued);
+    // Cancels the watchdog and waits for any in-progress tick to finish (the same cancel stop() and the destructor
+    // do): a blocking round on every worker, which hangs if two workers run one at once. A shutdown cancels every
+    // device's first, one at a time, before it stops them together. A tick holds its own reference to the device, so
+    // tests call this before dropping theirs.
+    void stop_watchdog() { watchdog_token_.cancel(/* wait = */ true); }
 
     // Restart recovery: restores the durable state (restore_state()), rebuilds the overlay, then queues again the
     // entries the image holds as committed but not applied. Client I/O is rejected (OFFLINE) until it completes; a
@@ -754,10 +759,6 @@ public:
     // Test-only observability for the watchdog: counts ticks that found the session stale, on any member
     // (counted before the leader check, so it's independent of whether a CraftRaftProposer is wired).
     int watchdog_fire_count() const { return watchdog_fire_count_; }
-
-    // Cancels the watchdog and waits for any in-progress tick to finish (the same cancel the destructor
-    // does). A tick holds its own reference to the device, so tests call this before dropping theirs.
-    void stop_watchdog() { watchdog_token_.cancel(/* wait = */ true); }
 
     // Overrides the periodic SyncRSCommitLSN cadence read from sync_rs_commit_lsn_interval at construction.
     void set_sync_lsn_interval(int64_t n) { sync_lsn_interval_ = n; }

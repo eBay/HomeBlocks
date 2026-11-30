@@ -371,8 +371,8 @@ good: its ops return `volume_error::INTERNAL_ERROR`, and its record is marked, s
 read below the slots the index may already hold from before the restart (a checkpoint can run ahead of the frontier)
 fails `HORIZON_STALE`.
 
-A graceful shutdown first takes each partition's frontier to its `commit_lsn` with one checkpoint, so the blocks its
-index writes superseded are freed before it stops.
+A graceful shutdown first takes each partition's frontier to its `commit_lsn`, with checkpoints the partitions share
+rather than one each, so the blocks its index writes superseded are freed before it stops.
 
 ### Journal reclaim
 
