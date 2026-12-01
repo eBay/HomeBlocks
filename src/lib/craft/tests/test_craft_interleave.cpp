@@ -323,12 +323,12 @@ public:
                 return index_.delete_lba_range(s, e, freed);
             });
         proposer_.on_commit = [this](sisl::blob const& h, sisl::blob const& k) {
-            // This member's own Syncs (rounds, Resolves, periodic triggers) commit here too: the world records their
-            // watermark from the entry, not from the device.
+            // This member's own Syncs (rounds, Resolves, periodic triggers) commit here too. The world records their
+            // watermark and Empty verdicts from the entry itself -- never from the device -- and checks each verdict
+            // is fresh: above the committed watermark, and for a slot no quorum held.
             if (h.size() >= sizeof(CraftEntryHeader) &&
                 reinterpret_cast< CraftEntryHeader const* >(h.cbytes())->type == CraftEntryType::SyncRSCommitLSN)
-                if (auto e = parse_sync_rs_commit_lsn(k); e && e->term == term_)
-                    sync_wm_ = std::max(sync_wm_, e->rs_commit_lsn);
+                if (auto e = parse_sync_rs_commit_lsn(k); e && e->term == term_) own_sync_committed(*e);
             loop_back(proposer_, *dev_, h, k);
         };
         journal_->on_journal = [this](JournalSlot const& s) { check_journaled(s); };
@@ -449,6 +449,10 @@ private:
     void void_slot(int64_t l) {
         ++counts_.empties;
         empty_.insert(l);
+        // Published by then (journaled, not still held in write_slot()): its overlay entry hid an older write's, and
+        // the verdict retires it without re-publishing that write (the known gap; see expected()).
+        if (auto j = self_journaled_.find(l); j != self_journaled_.end() && !dropped(l, j->second->term))
+            displacing_voids_.insert(l);
         peers_held_[1].erase(l);
         if (p2_lagging_)
             p2_unseen_empty_.insert(l);
@@ -462,6 +466,19 @@ private:
         dev_->raft_listener().on_commit(1, sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
                                         sisl::blob{key.data(), static_cast< uint32_t >(key.size())}, {}, {});
     }
+    void own_sync_committed(SyncRSCommitLSNEntry const& e) {
+        for (int64_t l : e.empty_slots) {
+            if (empty_.contains(l)) continue;
+            if (l <= sync_wm_)
+                return violation("fresh Empty for lsn " + std::to_string(l) + " at or below the watermark " +
+                                 std::to_string(sync_wm_));
+            if (auto it = pre_holders_.find(l); it != pre_holders_.end() && it->second >= 2)
+                return violation("Empty for lsn " + std::to_string(l) + ", which a quorum held");
+            void_slot(l);
+        }
+        sync_wm_ = std::max(sync_wm_, e.rs_commit_lsn);
+    }
+
     void commit_sync(int64_t rs, uint64_t term, std::vector< int64_t > const& verdicts) {
         sync_wm_ = std::max(sync_wm_, rs); // the world's committed watermark, independent of the device
         std::vector< uint8_t > key(sync_rs_commit_lsn_key_size(verdicts.size()));
@@ -549,7 +566,6 @@ private:
     }
 
     void snapshot() {
-        pre_sync_wm_ = sync_wm_;
         pre_holders_.clear();
         for (int64_t l = 0, end = scan_end(); l < end; ++l)
             pre_holders_[l] = holders(l);
@@ -565,19 +581,16 @@ private:
             return violation("commit_lsn went back from " + std::to_string(last_commit_) + " to " +
                              std::to_string(dev_->commit_lsn()));
         last_commit_ = dev_->commit_lsn();
+        // Every committed verdict is the world's (external Syncs and logins, and this member's own Syncs as they
+        // commit), so the device must agree exactly: one it lost, or one the world never saw committed, is a bug.
         for (int64_t l = 0, end = scan_end(); l < end; ++l) {
             bool const dev_empty = dev_->is_empty_slot(l);
             bool const world_empty = empty_.contains(l);
-            if (dev_empty && !world_empty) { // voted by this member's own round
-                if (l <= pre_sync_wm_)
-                    return violation("fresh Empty for lsn " + std::to_string(l) + " at or below the watermark " +
-                                     std::to_string(pre_sync_wm_));
-                if (pre_holders_[l] >= 2)
-                    return violation("Empty for lsn " + std::to_string(l) + ", which a quorum held");
-                void_slot(l);
-            } else if (world_empty && !dev_empty) {
+            if (dev_empty && !world_empty)
+                return violation("lsn " + std::to_string(l) +
+                                 " is Empty on this member, but no committed verdict says so");
+            if (world_empty && !dev_empty)
                 return violation("the committed Empty verdict for lsn " + std::to_string(l) + " was lost");
-            }
         }
         check_copies();
         if (dev_->applied_sync_lsn() > sync_wm_)
@@ -796,12 +809,35 @@ private:
         if (!**out) violation("a keep_alive at the device's session term failed: " + describe((**out).error()));
     }
 
+    // The leader (p1) must hold every live slot up to `floor` before it proposes a Sync or installs a login: a real
+    // leader resolves everything missing through rs first. Above `floor`, resolve_elsewhere() fills it; at or below, it
+    // fetches from a member that holds the copy. If none does, the round can't finish: false (nothing changed).
+    bool p1_catches_up(int64_t floor, std::string const& what) {
+        std::vector< std::pair< int64_t, Write const* > > fills;
+        for (int64_t l = 0; l <= floor; ++l) {
+            auto it = live_.find(l);
+            if (it == live_.end() || empty_.contains(l)) continue;
+            auto const p1 = peers_held_[1].find(l);
+            if (p1 != peers_held_[1].end() && p1->second == it->second) continue;
+            auto const p2 = peers_held_[2].find(l);
+            if (!self_holds(it->second) && (p2_lagging_ || p2 == peers_held_[2].end() || p2->second != it->second)) {
+                trace(what + " elsewhere abandoned: p1 can't catch up lsn " + std::to_string(l));
+                return false;
+            }
+            fills.emplace_back(l, it->second);
+        }
+        for (auto const& [l, w] : fills)
+            peers_held_[1][l] = w;
+        return true;
+    }
+
     // Another leader's periodic Sync in the newest session, committed here: it may land behind a queued login.
     void sync_elsewhere() {
         int64_t const floor = std::max({sync_wm_, client_commit_, dev_->commit_lsn(), dev_->last_proposed_sync_lsn()});
         int64_t const hi = std::max(floor, next_dlsn_ - 1);
         int64_t const rs = pick(floor, hi);
         if (rs < 0) return;
+        if (!p1_catches_up(floor, "sync")) return;
         auto const verdicts = resolve_elsewhere(floor, rs, /*self_responds=*/chance(0.5), /*p2_responds=*/true);
         ++counts_.syncs;
         if (p2_lagging_ && chance(0.15)) p2_catches_up();
@@ -823,25 +859,7 @@ private:
             check_pending();
         }
         int64_t const floor = std::max({sync_wm_, client_commit_, dev_->commit_lsn(), dev_->last_proposed_sync_lsn()});
-        // The login's leader (p1) must hold every live slot up to the settled prefix before it can install the login: a
-        // real login_sync() catches up and indexes through rs first. Above `floor` resolve_elsewhere() fills it; at or
-        // below, it fetches from a member that holds the copy -- and if none does, the login can't finish.
-        for (int64_t l = 0; l <= floor; ++l) {
-            auto it = live_.find(l);
-            if (it == live_.end() || empty_.contains(l)) continue;
-            auto const p1 = peers_held_[1].find(l);
-            if (p1 != peers_held_[1].end() && p1->second == it->second) continue;
-            auto const p2 = peers_held_[2].find(l);
-            if (self_holds(it->second) || (!p2_lagging_ && p2 != peers_held_[2].end() && p2->second == it->second)) {
-                peers_held_[1][l] = it->second;
-            } else {
-                trace(std::string{nested ? "  (inside the read) " : ""} +
-                      "login elsewhere abandoned: p1 can't catch "
-                      "up lsn " +
-                      std::to_string(l));
-                return;
-            }
-        }
+        if (!p1_catches_up(floor, nested ? "  (inside the read) login" : "login")) return;
         bool const self_polled = chance(0.65);
         bool const p2_responds = !self_polled || chance(0.35);
         int64_t rs = -1;
@@ -873,6 +891,7 @@ private:
         for (auto it = live_.upper_bound(rs); it != live_.end();)
             it = live_.erase(it);
         empty_.erase(empty_.upper_bound(rs), empty_.end());
+        displacing_voids_.erase(displacing_voids_.upper_bound(rs), displacing_voids_.end());
         p2_unseen_empty_.erase(p2_unseen_empty_.upper_bound(rs), p2_unseen_empty_.end());
         peers_held_[1].erase(peers_held_[1].upper_bound(rs), peers_held_[1].end());
         if (p2_missed)
@@ -916,7 +935,10 @@ private:
 
     // This member's own Sync round, or a client's Resolve, at this member's session term.
     void own_round(bool resolve) {
-        int64_t const hi = std::max< int64_t >(next_dlsn_ - 1, 0);
+        // A client asks for resolution only of a write it issued, and the next write starts after the resolved prefix:
+        // with nothing issued in this session there is nothing to resolve.
+        if (next_dlsn_ == 0) return;
+        int64_t const hi = next_dlsn_ - 1;
         int64_t const upto = pick(std::min< int64_t >(std::max< int64_t >(dev_->commit_lsn(), 0), hi), hi);
         uint64_t const t = dev_->term();
         trace(std::string{resolve ? "resolve" : "round"} + " upto " + std::to_string(upto) + " term " +
@@ -954,9 +976,9 @@ private:
             for (auto const& [l, w] : self_journaled_) {
                 if (l > read_lsn || target < w->lba || target >= w->lba + w->nlbas) continue;
                 if (dropped(l, w->term)) continue; // a login's truncation: never readable, not a gap
-                if (empty_.contains(l))
-                    newest_voided = l;
-                else
+                if (empty_.contains(l)) {
+                    if (displacing_voids_.contains(l)) newest_voided = l; // one still held when voided hid nothing
+                } else
                     best = w; // ascending: the last match is the newest
             }
             if (newest_voided >= 0 && best && newest_voided > best->dlsn && best->dlsn > dev_->commit_lsn())
@@ -978,7 +1000,9 @@ private:
         std::vector< bool > checked;
         auto const want = expected(lba, nlbas, read_lsn, checked);
         uint64_t const term_before = term_;
-        int64_t const nest = pick(0, 19);
+        // A login nested in the read only for one valid at entry: the public read() refuses a stale one before any
+        // I/O, so its mid-read coverage must not count.
+        int64_t const nest = t == term_before ? pick(0, 19) : -1;
         auto lookup_hook = std::make_shared< bool >(nest == 0);
         auto data_hook = std::make_shared< bool >(nest == 1);
         trace("read lba " + std::to_string(lba) + "+" + std::to_string(nlbas) + " term " + std::to_string(t) + " at " +
@@ -1090,10 +1114,11 @@ private:
     int64_t next_dlsn_{0};
     int64_t client_commit_{-1};
     int64_t last_commit_{-1};
-    int64_t sync_wm_{-1};     // the highest committed Sync watermark, as the world saw it committed
-    int64_t pre_sync_wm_{-1}; // sync_wm_ before the step
+    int64_t sync_wm_{-1}; // the highest committed Sync watermark, as the world saw it committed
     std::map< int64_t, Write const* > self_journaled_; // this member's journaled copy of each slot (world view)
-    std::set< int64_t > p2_unseen_empty_;              // committed verdicts a lagging p2 hasn't applied yet
+    std::set< int64_t > p2_unseen_empty_;
+    std::set< int64_t > displacing_voids_; // verdicts that voided a copy this member had already published // committed
+                                           // verdicts a lagging p2 hasn't applied yet
     std::map< int64_t, int > pre_holders_;
     mutable Counts counts_; // peer_slots() counts stale copies it offers
 };
