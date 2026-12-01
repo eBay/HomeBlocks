@@ -100,7 +100,11 @@ public:
         std::unique_ptr< ClusterFetcher > fetcher;
         std::shared_ptr< CraftReplDev > dev;
         bool up{true};
-        std::vector< std::pair< std::vector< uint8_t >, std::vector< uint8_t > > > missed; // entries RAFT owes it
+        struct Entry {
+            int64_t raft_idx;
+            std::vector< uint8_t > header, key;
+        };
+        std::vector< Entry > missed; // entries RAFT owes it
     };
 
     MockCluster() {
@@ -116,18 +120,22 @@ public:
             m.fetcher = std::make_unique< ClusterFetcher >(*this, i);
             m.dev->set_raft_proposer(&m.proposer);
             m.dev->set_peer_fetcher(m.fetcher.get());
-            // RAFT: the proposer's own member gets the proposal's ctx and hands back its apply's outcome; every other
-            // member commits the entry too, or is owed it while down.
+            // RAFT: each entry takes the next log index, the same on every member. The proposer's own member gets the
+            // proposal's ctx and hands back its apply's outcome; every other member commits the entry too, or is owed
+            // it while down.
             m.proposer.on_commit = [this, i](sisl::blob const& h, sisl::blob const& k) {
-                loop_back(members_[i].proposer, *members_[i].dev, h, k);
+                auto const idx = ++raft_idx_;
+                auto const ctx = make_test_proposal_ctx();
+                members_[i].dev->raft_listener().on_commit(idx, h, k, {}, ctx);
+                members_[i].proposer.commit_outcome = take_test_proposal_outcome(ctx);
                 std::vector< uint8_t > header(h.cbytes(), h.cbytes() + h.size());
                 std::vector< uint8_t > key(k.cbytes(), k.cbytes() + k.size());
                 for (uint32_t j = 0; j < k_members; ++j) {
                     if (j == i) continue;
                     if (members_[j].up)
-                        commit_on(j, header, key);
+                        commit_on(j, idx, header, key);
                     else
-                        members_[j].missed.emplace_back(header, key);
+                        members_[j].missed.push_back({idx, header, key});
                 }
             };
         }
@@ -141,8 +149,8 @@ public:
     void up(uint32_t i) {
         auto& m = members_[i];
         m.up = true;
-        for (auto const& [header, key] : std::exchange(m.missed, {}))
-            commit_on(i, header, key);
+        for (auto const& e : std::exchange(m.missed, {}))
+            commit_on(i, e.raft_idx, e.header, e.key);
     }
 
     // A one-block all-zeros client write at dlsn, to LBA `lba`, in the session at `term`.
@@ -185,30 +193,26 @@ public:
     auto login(uint32_t i, uint64_t client_token) { return homeblocks::detail::sync_get(dev(i).login(client_token)); }
 
 private:
-    void commit_on(uint32_t j, std::vector< uint8_t > const& header, std::vector< uint8_t > const& key) {
+    void commit_on(uint32_t j, int64_t raft_idx, std::vector< uint8_t > const& header,
+                   std::vector< uint8_t > const& key) {
         cintrusive< homestore::repl_req_ctx > ctx{};
         members_[j].dev->raft_listener().on_commit(
-            1, sisl::blob{const_cast< uint8_t* >(header.data()), static_cast< uint32_t >(header.size())},
+            raft_idx, sisl::blob{const_cast< uint8_t* >(header.data()), static_cast< uint32_t >(header.size())},
             sisl::blob{const_cast< uint8_t* >(key.data()), static_cast< uint32_t >(key.size())}, {}, ctx);
     }
 
     std::array< Member, k_members > members_;
+    int64_t raft_idx_{0}; // the group's log: the last index committed
 };
 
 async_result< std::vector< JournalSlot > > ClusterFetcher::fetch_data(const std::vector< int64_t >& lsns, uint32_t) {
-    // One peer's answer, as the real single-peer fetch gives: the first live member holding each slot.
-    std::map< int64_t, JournalSlot > merged;
+    // One peer's answer, as the real single-peer fetch gives: the first live member's, which may lack a slot another
+    // member holds.
     for (uint32_t j = 0; j < k_members; ++j) {
         if (j == self_ || !cluster_[j].up) continue;
-        auto r = co_await cluster_.dev(j).fetch_data(lsns);
-        if (!r) continue;
-        for (auto& s : *r)
-            merged.try_emplace(s.lsn, std::move(s));
+        co_return co_await cluster_.dev(j).fetch_data(lsns);
     }
-    std::vector< JournalSlot > out;
-    for (auto& [lsn, s] : merged)
-        out.push_back(std::move(s));
-    co_return out;
+    co_return std::unexpected(std::make_error_condition(std::errc::host_unreachable));
 }
 
 async_result< std::vector< QuorumSlotResponse > > ClusterFetcher::fetch_from_quorum(std::vector< int64_t > lsns,
