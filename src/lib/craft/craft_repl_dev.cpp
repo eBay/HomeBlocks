@@ -1204,6 +1204,13 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         co_return std::unexpected(r.error());
     if (auto r = co_await login_install(lock, poll->rs_commit_lsn, client_token, term); !r)
         co_return std::unexpected(r.error());
+    // The member list is the leader's view: a member that stepped down while the InternalLogin applied may see none, or
+    // count learners as voters. The session is installed either way; the client logs in again at the new leader.
+    if (!raft_proposer_->is_leader()) {
+        LOGW("login: lost leadership while session {} installed -- NOT_LEADER, the client retries at the new leader",
+             term + 1);
+        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    }
 
     // dLSN is the last durable dLSN, the watermark every member now holds or will catch up to: the client's next write
     // takes dLSN + 1. Members are ids: HomeBlocks doesn't know their CRAFT client endpoints, the caller fills them in.

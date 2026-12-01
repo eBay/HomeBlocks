@@ -1676,6 +1676,25 @@ TEST_F(CraftLoginTest, AWaiterForALaterLoginKeepsWaitingAcrossAnEarlierOne) {
     EXPECT_EQ(login_apply_waiters(), 0u);
 }
 
+// This member steps down while the InternalLogin applies: the session is installed, but the member list is a
+// follower's view, so login answers NOT_LEADER and the client logs in again at the new leader.
+TEST_F(CraftLoginTest, LoginThatLosesLeadershipDuringTheInstallIsNotLeader) {
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1), holding(2)};
+    proposer_.on_commit = [this](sisl::blob const& h, sisl::blob const& k) {
+        loop_back(proposer_, *dev_, h, k);
+        if (reinterpret_cast< CraftEntryHeader const* >(h.cbytes())->type == CraftEntryType::InternalLogin)
+            proposer_.leader = false;
+    };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
 // Each step's failure ends the login with nothing installed, and the client retries.
 TEST_F(CraftLoginTest, LoginFailsWhenThePollFallsShortOfAQuorum) {
     loop_back_proposals();
