@@ -348,12 +348,15 @@ static std::vector< uint8_t > create_volume_key(volume_info const& info) {
     return key;
 }
 
-// Fails the create waiting under `request_id` with the proposal's error. Success needs nothing more: the entry's commit
-// here completes the create.
+// Fails the create waiting under `request_id` with the proposal's final error (final_proposal_error()). Success needs
+// nothing more: the entry's commit here completes the create.
 static sisl::async::task< void > fail_create_on_propose_error(homestore::async_status proposed, volume_id_t id,
                                                               uint64_t request_id) {
     auto const r = co_await std::move(proposed);
-    if (!r) { create_volume_ctx::complete(proposal_waiters().take(id, request_id), std::unexpected(r.error())); }
+    if (r) co_return;
+    if (auto const err = final_proposal_error(r.error())) {
+        create_volume_ctx::complete(proposal_waiters().take(id, request_id), std::unexpected(*err));
+    }
 }
 
 result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {

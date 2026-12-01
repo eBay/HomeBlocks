@@ -583,6 +583,23 @@ std::error_condition proposal_error(homestore::ReplServiceError err) {
     }
 }
 
+std::optional< std::error_condition > final_proposal_error(std::error_condition const& ec) {
+    if (ec.category() != homestore::repl_error_category_inst()) { return ec; }
+    switch (auto const err = static_cast< homestore::ReplServiceError >(ec.value())) {
+    case homestore::ReplServiceError::NOT_LEADER:
+    case homestore::ReplServiceError::SERVER_IS_JOINING:
+    case homestore::ReplServiceError::UNREADY_STATE:
+    case homestore::ReplServiceError::SERVER_IS_LEAVING:
+    case homestore::ReplServiceError::STOPPING:
+    case homestore::ReplServiceError::QUIESCENCE_STATE:
+    case homestore::ReplServiceError::BAD_REQUEST:
+    case homestore::ReplServiceError::NOT_IMPLEMENTED:
+        return proposal_error(err);
+    default:
+        return std::nullopt;
+    }
+}
+
 void JournalWriteDeadlines::add(shared< Wait > w, clock::time_point deadline) {
     std::lock_guard lk{mu_};
     while (!pending_.empty() && pending_.front().first->completed.load(std::memory_order_acquire))
@@ -657,13 +674,11 @@ sisl::async::task< void > fail_on_propose_error(homestore::async_status proposed
                                                 uint64_t request_id) {
     auto const r = co_await std::move(proposed);
     if (r) co_return;
+    auto const err = final_proposal_error(r.error());
+    if (!err) co_return;
     auto const ctx = proposal_waiters().take(group, request_id);
     if (!ctx) co_return; // already committed, or the proposer gave up waiting
-    auto const& ec = r.error();
-    complete_proposal(ctx,
-                      std::unexpected(ec.category() == homestore::repl_error_category_inst()
-                                          ? proposal_error(static_cast< homestore::ReplServiceError >(ec.value()))
-                                          : ec));
+    complete_proposal(ctx, std::unexpected(*err));
 }
 
 class HomeStoreCraftRaftProposer : public CraftRaftProposer {

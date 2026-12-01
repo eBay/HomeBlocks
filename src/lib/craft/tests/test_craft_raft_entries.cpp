@@ -1748,6 +1748,22 @@ TEST(ProposalErrorTest, MapsHomeStoresFailures) {
     EXPECT_EQ(proposal_error(ReplServiceError::TIMEOUT), make_error_condition(volume_error::INTERNAL_ERROR));
 }
 
+// A failure before the append ends the request; one after it may still commit, so the request waits for the entry.
+TEST(ProposalErrorTest, FinalOnlyWhenNothingWasAppended) {
+    using homestore::ReplServiceError;
+    EXPECT_EQ(final_proposal_error(make_error_condition(ReplServiceError::NOT_LEADER)),
+              craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    for (auto const err : {ReplServiceError::SERVER_IS_JOINING, ReplServiceError::UNREADY_STATE,
+                           ReplServiceError::SERVER_IS_LEAVING, ReplServiceError::STOPPING})
+        EXPECT_EQ(final_proposal_error(make_error_condition(err)), make_error_condition(volume_error::OFFLINE))
+            << enum_name(err);
+    for (auto const err : {ReplServiceError::CANCELLED, ReplServiceError::TIMEOUT, ReplServiceError::FAILED,
+                           ReplServiceError::TERM_MISMATCH})
+        EXPECT_FALSE(final_proposal_error(make_error_condition(err)).has_value()) << enum_name(err);
+    EXPECT_EQ(final_proposal_error(std::make_error_condition(std::errc::io_error)),
+              std::make_error_condition(std::errc::io_error));
+}
+
 // ── proposal completion (make_homestore_raft_proposer's ctx) ──────────────────
 
 TEST_F(CraftRaftEntriesTest, OnCommitCompletesOwnProposalOk) {

@@ -336,6 +336,11 @@ ProposalWaiters& proposal_waiters();
 // The error a proposal fails with when HomeStore fails it with `err`.
 std::error_condition proposal_error(homestore::ReplServiceError err);
 
+// The error a request ends with when repl_dev::propose() fails with `ec`; none while its entry may still commit (a
+// leader stepping down cancels entries it already appended, a forward can fail after the leader appended), and then the
+// entry's commit or rollback here, or the request's deadline, ends it.
+std::optional< std::error_condition > final_proposal_error(std::error_condition const& ec);
+
 #ifdef _PRERELEASE
 // Test seam for proposal completion: the same ctx make_homestore_raft_proposer() hands HomeStore, and its
 // outcome once CraftRaftListener has completed it (nullopt while pending). Single-shot: takes the outcome.
