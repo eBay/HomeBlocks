@@ -67,6 +67,10 @@ public:
     std::optional< status > commit_outcome;
 
     bool is_leader() const override { return leader; }
+    bool ready{true}; // is_ready_for_traffic()
+    craft::peer_id_t leader_hint{};
+    bool is_ready_for_traffic() const override { return ready; }
+    craft::peer_id_t leader_id() const override { return leader ? self : leader_hint; }
     craft::peer_id_t my_id() const override { return self; }
     // Voters are test_member_id(0..members-1); members = 0 is an unknown membership. Any other id is a learner.
     std::vector< craft::peer_id_t > voters() const override {

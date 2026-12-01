@@ -622,6 +622,10 @@ public:
             if (!p.can_vote) std::erase(ids, p.id_);
         return ids;
     }
+    bool is_ready_for_traffic() const override { return !is_going_away(*rd_) && rd_->is_ready_for_traffic(); }
+    craft::peer_id_t leader_id() const override {
+        return is_going_away(*rd_) ? craft::peer_id_t{} : rd_->get_leader_id();
+    }
 
     // Once the entry is in the log, only commit or rollback completes it (gc_repl_reqs() skips the proposer), so a
     // leader without quorum would wait out the outage: expire_overdue() completes it with timed_out instead, and the
@@ -1069,9 +1073,118 @@ void CraftReplDev::seed_empty(std::initializer_list< int64_t > empty) {
 
 // ─── stubs (login/logout are separate scope, not part of S3's commit/read path) ──────────────────
 
-async_result< craft::LoginResult > CraftReplDev::login(uint64_t /* client_token */) {
-    LOGW("CraftReplDev::login not yet implemented");
-    co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+async_status CraftReplDev::wait_login_applied(uint64_t term) {
+    auto self = shared_from_this();
+    while (true) {
+        auto applied = std::make_shared< sisl::async::value_awaitable< bool > >();
+        {
+            // Both locks, as the drainer takes the waiters under them after the apply that may raise state_.term: a
+            // login that applies after this check finds the waiter in the list.
+            std::lock_guard al{apply_mu_};
+            std::lock_guard sl{state_mu_};
+            if (faulted_.load(std::memory_order_acquire))
+                co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+            if (state_.term >= term) co_return ok();
+            if (apply_stopped_) co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
+            login_apply_waiters_.push_back(applied);
+        }
+        // A frame destroyed while it waits (its caller gave up) leaves the list, so nothing resumes it.
+        struct AbandonGuard {
+            CraftReplDev* dev;
+            std::shared_ptr< sisl::async::value_awaitable< bool > > const& waiter;
+            ~AbandonGuard() {
+                std::lock_guard lk{dev->apply_mu_};
+                std::erase(dev->login_apply_waiters_, waiter);
+            }
+        } const guard{this, applied};
+        co_await *applied;
+    }
+}
+
+// ─── login (S7 / SDSTOR-22893) ────────────────────────────────────────────────
+//
+// The leader-side sequence of SDSTOR-22744, assembled from its steps: the fenced poll (login_poll), pre-resolution
+// (login_resolve), the login's SyncRSCommitLSN (login_sync) and the InternalLogin that installs the new session
+// (login_install), all under watermark_mu_.
+//
+// Where this differs from docs/craft/resync.md §4.6 (HomeBlocks #198; the design this converges to):
+//   - Phase 0: the new term is the latest committed login's term + 1 (login_fence_term_, replicated state), without
+//     §4.6's aborted_upto: LoginAborted doesn't exist yet (S7 PR 10).
+//   - Phase 1, the pre-sync rounds without a fence, is not implemented: the fenced poll runs first, so the leader's
+//     catch-up happens inside the fenced window. A follow-up.
+//   - Phase 3: §4.6 repeats the final round until it reaches the watermark, then proposes LoginAborted. Here any
+//     unresolved slot or failed step fails the login (NO_QUORUM, STALE_TERM, ...) and the client retries.
+//   - The fence: §4.6's fence_term is persisted and lifts only on a committed outcome (InternalLogin or LoginAborted).
+//     Here the quiesce is in memory (quiesce_term_): it lifts when an InternalLogin applies, and a failed login leaves
+//     it up until the next login or a restart. Accepted until LoginAborted (PR 10).
+//   - No deadline, and one login at a time only through watermark_mu_ on this member: the login deadline and the
+//     busy reply are PR 10's.
+//   - A follower answers with a redirect (term = 0, leader_hint), as home_blocks.hpp specifies; the NOT_LEADER error
+//     carrying the hint is PR 10's.
+async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGE("login rejected: partition permanently faulted");
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    }
+    if (recovering_.load(std::memory_order_acquire)) {
+        LOGW("login rejected: overlay rebuild in progress after restart");
+        co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    }
+    if (raft_proposer_ == nullptr || peer_fetcher_ == nullptr)
+        co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    if (!raft_proposer_->is_leader()) {
+        auto const leader = raft_proposer_->leader_id();
+        LOGI("login on a follower: redirecting to the leader {}", boost::uuids::to_string(leader));
+        craft::LoginResult redirect;
+        redirect.leader_hint = leader; // term 0: a redirect
+        co_return redirect;
+    }
+    // Right after an election the new leader's committed state may be behind its log: the old leader's last logins
+    // and Syncs may not have applied here yet.
+    if (!raft_proposer_->is_ready_for_traffic()) {
+        LOGW("login rejected: the RAFT group isn't ready for traffic yet");
+        co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    }
+    auto self = shared_from_this();
+
+    // The session this login replaces: the latest committed login, from replicated state (resync.md §4.6 phase 0,
+    // without aborted_upto -- see above). Committed may not mean applied here yet; the steps below check the session
+    // is current, so wait for its apply first.
+    uint64_t term;
+    {
+        std::lock_guard lk{state_mu_};
+        term = std::max(state_.term, login_fence_term_);
+    }
+    if (auto r = co_await wait_login_applied(term); !r) {
+        LOGW("login: waiting for the login at term {} to apply failed: {}", term, r.error().message());
+        co_return std::unexpected(r.error());
+    }
+
+    // Held from the poll through the InternalLogin: no background round, Resolve or other login on this member
+    // proposes in between.
+    auto lock = co_await watermark_mu_.lock();
+    auto const poll = co_await login_poll(term);
+    if (!poll) co_return std::unexpected(poll.error());
+    auto empty_slots = co_await login_resolve(poll->rs_commit_lsn, term, poll->quiesced);
+    if (!empty_slots) co_return std::unexpected(empty_slots.error());
+    if (auto r = co_await login_sync(lock, poll->rs_commit_lsn, client_token, std::move(*empty_slots), term); !r)
+        co_return std::unexpected(r.error());
+    if (auto r = co_await login_install(lock, poll->rs_commit_lsn, client_token, term); !r)
+        co_return std::unexpected(r.error());
+
+    // dLSN is the last durable dLSN, the watermark every member now holds or will catch up to: the client's next write
+    // takes dLSN + 1. Members are ids: HomeBlocks doesn't know their CRAFT client endpoints, the caller fills them in.
+    // The geometry comes from homeblocks::login(), which has the volume.
+    craft::LoginResult result;
+    result.dLSN = poll->rs_commit_lsn;
+    result.term = term + 1;
+    for (auto const& id : raft_proposer_->voters()) {
+        craft::replica_endpoint member;
+        member.id = id; // addr empty: the caller fills it in
+        result.members.push_back(std::move(member));
+    }
+    LOGI("login: session {} installed, dLSN={}, {} member(s)", term + 1, result.dLSN, result.members.size());
+    co_return result;
 }
 
 async_status CraftReplDev::logout(craft::client_hdr /* hdr */) {
@@ -2852,6 +2965,7 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
 // Pops the next entry to apply, or marks the queue idle (waking stop_apply()) and returns nullopt.
 std::optional< CraftReplDev::PendingApply > CraftReplDev::next_apply() {
     bool notify;
+    decltype(login_apply_waiters_) woken;
     decltype(apply_queue_) dropped;
     {
         std::lock_guard lk{apply_mu_};
@@ -2867,7 +2981,10 @@ std::optional< CraftReplDev::PendingApply > CraftReplDev::next_apply() {
         applying_.reset();
         apply_running_ = false;
         notify = std::exchange(apply_idle_wanted_, false);
+        woken = take_login_apply_waiters_locked();
     }
+    for (auto const& w : woken)
+        w->complete(true); // outside the lock: login() re-checks
     for (auto const& e : dropped) {
         LOGW("apply lsn={} not applied: the partition is faulted", e.lsn);
         complete_proposal(e.ctx, std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR)));
@@ -2879,6 +2996,7 @@ std::optional< CraftReplDev::PendingApply > CraftReplDev::next_apply() {
 // Applies queued entries one at a time until the queue is empty, completing each entry's proposal with its outcome.
 async_status CraftReplDev::drain_apply() {
     auto self = shared_from_this(); // holds the device across every apply's co_awaits
+    decltype(login_apply_waiters_) applied_login_waiters;
     while (auto entry = next_apply()) {
         // An escaping exception would end the drainer with apply_running_ still set: the queue would never drain
         // again, and stop_apply() would never return.
@@ -2909,7 +3027,11 @@ async_status CraftReplDev::drain_apply() {
             std::lock_guard lk{state_mu_};
             durable_.last_applied_raft_idx = std::max(durable_.last_applied_raft_idx, entry->lsn);
             applying_.reset();
+            if (entry->type == CraftEntryType::InternalLogin) applied_login_waiters = take_login_apply_waiters_locked();
         }
+        for (auto const& w : applied_login_waiters)
+            w->complete(true); // outside the locks: login() re-checks the session term
+        applied_login_waiters.clear();
         // Written now only where applying the entry again would do harm, a Sync that freed blocks, and for a login,
         // which is rare. A Sync that frees nothing, applied again, repeats its catch-up and its commit: its index rides
         // the next persist (a checkpoint's, a login's, a free's).
@@ -2936,6 +3058,7 @@ async_status CraftReplDev::apply_one(PendingApply const& entry) {
 
 async_status CraftReplDev::stop_apply() {
     std::deque< PendingApply > dropped;
+    decltype(login_apply_waiters_) stopped_waiters;
     bool wait;
     {
         std::lock_guard lk{apply_mu_};
@@ -2943,7 +3066,10 @@ async_status CraftReplDev::stop_apply() {
         dropped.swap(apply_queue_);
         wait = apply_running_;
         if (wait) apply_idle_wanted_ = true;
+        stopped_waiters = take_login_apply_waiters_locked();
     }
+    for (auto const& w : stopped_waiters)
+        w->complete(true); // they see the queue stopped
     for (auto& entry : dropped)
         complete_proposal(entry.ctx, std::unexpected(std::make_error_condition(std::errc::operation_canceled)));
     if (!dropped.empty()) LOGI("apply queue stopped: {} committed entr(ies) not applied", dropped.size());

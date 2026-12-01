@@ -233,6 +233,11 @@ public:
     // Voting members, this one included; learners excluded. The denominator of every quorum decision here.
     // Only the leader's view is complete, and quorum decisions are leader-only.
     virtual std::vector< craft::peer_id_t > voters() const = 0;
+    // True once this group can serve: after an election, its leader has committed an entry of its own term, so its
+    // committed state is current (HomeStore's repl_dev::is_ready_for_traffic()). login() waits for it.
+    virtual bool is_ready_for_traffic() const { return true; }
+    // The current RAFT leader's id, nil if none is known: login()'s redirect on a follower.
+    virtual craft::peer_id_t leader_id() const { return {}; }
     // Proposes a key-only RAFT entry (no data payload). Completes once the entry has committed and been
     // dispatched to this member's CraftRaftListener::on_commit, or with an error if replication fails.
     virtual async_status propose(sisl::blob header, sisl::blob key) = 0;
@@ -501,9 +506,14 @@ public:
     // op (craft_error::STALE_TERM on mismatch); commit_lsn is the piggybacked commit that advances the frontier.
     // There is no standalone commit verb on the wire: every IO is its carrier.
 
-    // Full login sequence (leader-only): the RAFT leader assigns the session TERM and returns it here -- a server
-    // forwards LOGIN, it does not mint terms. Serialized: at most one in-flight login per partition. A follower
-    // returns craft::LoginResult{term=0, leader_hint} (a redirect, NOT an error) so the client can retry.
+    // Full login sequence (leader-only, S7 / SDSTOR-22744): the RAFT leader assigns the session term -- the latest
+    // committed login's term + 1 -- and returns it here; a server forwards LOGIN, it does not mint terms. Waits for
+    // that login to apply here, then runs the poll, pre-resolution, the login's SyncRSCommitLSN and its InternalLogin
+    // under watermark_mu_ (one login at a time on this member). Returns {members (ids only), dLSN = the watermark, the
+    // last durable dLSN (the client's next write is dLSN + 1), term}; homeblocks::login() adds the volume's geometry. A
+    // follower returns craft::LoginResult{term=0, leader_hint} (a redirect, NOT an error) so the client can retry;
+    // OFFLINE while the group isn't ready for traffic or the overlay is being rebuilt. Departures from
+    // docs/craft/resync.md §4.6 (no pre-sync phase, no LoginAborted, no deadline yet) are listed at its definition.
     async_result< craft::LoginResult > login(uint64_t client_token);
 
     // Explicit end of session. Term-fenced; the leader propagates InternalLogout so subsequent IO at the old term
@@ -1036,6 +1046,15 @@ private:
     // once stop_apply() has run, nothing changes.
     void enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots = {});
     std::optional< PendingApply > next_apply();
+    // login(): resumes once an InternalLogin at `term` or newer has applied here (state_.term >= term). Fails
+    // INTERNAL_ERROR on a faulted partition and operation_canceled once the queue is stopped. No deadline of its own:
+    // a caller that gives up destroys its frame, and the waiter leaves the list (see drain_writes()).
+    async_status wait_login_applied(uint64_t term);
+    // Takes the waiters under apply_mu_; the caller resumes them after releasing it.
+    std::vector< std::shared_ptr< sisl::async::value_awaitable< bool > > > take_login_apply_waiters_locked() {
+        return std::exchange(login_apply_waiters_, {});
+    }
+    std::vector< std::shared_ptr< sisl::async::value_awaitable< bool > > > login_apply_waiters_; // apply_mu_
     async_status drain_apply();
     async_status apply_one(PendingApply const& entry);
 
@@ -1402,9 +1421,8 @@ private:
     //     call can be in flight when it fires. Held to be an acceptable, explicitly documented limitation
     //     rather than adding suspension-point-granularity re-checks for a window that cannot occur under
     //     that contract; revisit if HomeStore's on_restart() timing guarantee ever changes.
-    //   - login() (still a stub -- see the "stubs" section) is NOT gated by this flag either; whoever implements it
-    //     must gate it here. An InternalLogin can't commit during recovery: no RAFT entry reaches the device before
-    //     recover() completes (the volume's listener holds them, see recover()).
+    //   - login() is gated by this flag (OFFLINE). An InternalLogin can't commit during recovery: no RAFT entry
+    //     reaches the device before recover() completes (the volume's listener holds them, see recover()).
     //
     // A plain atomic bool suffices for the single-writer part: on_restart()/recover() are the only
     // writers, and HomeStore's OWN calling contract (not a runtime property of this class) is what

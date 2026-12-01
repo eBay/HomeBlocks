@@ -28,12 +28,15 @@
 // std::errc::operation_not_supported, and an offline volume with volume_error::OFFLINE. A write or read reaching past
 // the end of the volume is std::errc::invalid_argument.
 
+#include <algorithm>
+#include <cstdint>
 #include <optional>
 
 #include <homeblks/home_blocks.hpp>
 
 #include "craft/craft_repl_dev.hpp" // CraftReplDev: the concrete backend
 #include "homeblks_impl.hpp"        // the system-level guards
+#include "home_blks_config.hpp"     // HB_DYNAMIC_CONFIG: craft_max_io_len_mb, login's max_tx
 #include "volume/volume.hpp"        // volume::craft_dev()
 
 namespace homeblocks {
@@ -90,7 +93,16 @@ async_result< craft::LoginResult > login(volume_handle const& vol, uint64_t clie
     if (!vol) co_return no_craft_backend();
     vol_io_guard const guard{vol};
     if (auto const err = craft_unavailable(vol, "login")) co_return std::unexpected(*err);
-    co_return co_await vol->craft_dev()->login(client_token);
+    auto result = co_await vol->craft_dev()->login(client_token);
+    if (!result || result->term == 0) co_return result; // an error, or a redirect: no geometry on a redirect
+    // The volume's geometry, so the client's device is self-describing over the wire. max_tx is this node's
+    // craft_max_io_len_mb: every member must accept it, so the setting must match across nodes (SDSTOR-22744's open
+    // point: or store it with the volume).
+    result->lba_size = static_cast< uint32_t >(vol->info()->page_size);
+    result->capacity = vol->info()->size_bytes;
+    result->max_tx = static_cast< uint32_t >(
+        std::min< uint64_t >(HB_DYNAMIC_CONFIG(craft_max_io_len_mb) * 1024ULL * 1024ULL, UINT32_MAX));
+    co_return result;
 }
 
 async_status logout(volume_handle const& vol, craft::client_hdr hdr) {
