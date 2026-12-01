@@ -1078,8 +1078,8 @@ async_status CraftReplDev::wait_login_applied(uint64_t term) {
     while (true) {
         auto applied = std::make_shared< sisl::async::value_awaitable< bool > >();
         {
-            // Both locks, as the drainer takes the waiters under them after the apply that may raise state_.term: a
-            // login that applies after this check finds the waiter in the list.
+            // Both locks: the apply that raises state_.term does so under state_mu_, and wakes the list (under
+            // apply_mu_) after it, so a login that applies after this check finds the waiter listed.
             std::lock_guard al{apply_mu_};
             std::lock_guard sl{state_mu_};
             if (faulted_.load(std::memory_order_acquire))
@@ -1098,6 +1098,39 @@ async_status CraftReplDev::wait_login_applied(uint64_t term) {
             }
         } const guard{this, applied};
         co_await *applied;
+    }
+}
+
+void CraftReplDev::wake_login_waiters() {
+    std::size_t pass;
+    {
+        std::lock_guard lk{apply_mu_};
+        if (waking_logins_) {
+            wake_logins_again_ = true; // the running pass does another one
+            return;
+        }
+        waking_logins_ = true;
+        pass = login_apply_waiters_.size();
+    }
+    // A pass resumes the waiters listed when it began. One that resumes and must keep waiting lists itself again, at
+    // the back; the pass doesn't take it again, or it would never end.
+    while (true) {
+        std::shared_ptr< sisl::async::value_awaitable< bool > > next;
+        {
+            std::lock_guard lk{apply_mu_};
+            if (pass == 0 || login_apply_waiters_.empty()) {
+                if (!std::exchange(wake_logins_again_, false)) {
+                    waking_logins_ = false;
+                    return;
+                }
+                pass = login_apply_waiters_.size();
+                continue;
+            }
+            --pass;
+            next = std::move(login_apply_waiters_.front());
+            login_apply_waiters_.erase(login_apply_waiters_.begin());
+        }
+        next->complete(true); // outside the lock: resumes its login here
     }
 }
 
@@ -2965,7 +2998,6 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
 // Pops the next entry to apply, or marks the queue idle (waking stop_apply()) and returns nullopt.
 std::optional< CraftReplDev::PendingApply > CraftReplDev::next_apply() {
     bool notify;
-    decltype(login_apply_waiters_) woken;
     decltype(apply_queue_) dropped;
     {
         std::lock_guard lk{apply_mu_};
@@ -2981,10 +3013,8 @@ std::optional< CraftReplDev::PendingApply > CraftReplDev::next_apply() {
         applying_.reset();
         apply_running_ = false;
         notify = std::exchange(apply_idle_wanted_, false);
-        woken = take_login_apply_waiters_locked();
     }
-    for (auto const& w : woken)
-        w->complete(true); // outside the lock: login() re-checks
+    wake_login_waiters(); // outside the lock: login() re-checks
     for (auto const& e : dropped) {
         LOGW("apply lsn={} not applied: the partition is faulted", e.lsn);
         complete_proposal(e.ctx, std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR)));
@@ -2996,7 +3026,6 @@ std::optional< CraftReplDev::PendingApply > CraftReplDev::next_apply() {
 // Applies queued entries one at a time until the queue is empty, completing each entry's proposal with its outcome.
 async_status CraftReplDev::drain_apply() {
     auto self = shared_from_this(); // holds the device across every apply's co_awaits
-    decltype(login_apply_waiters_) applied_login_waiters;
     while (auto entry = next_apply()) {
         // An escaping exception would end the drainer with apply_running_ still set: the queue would never drain
         // again, and stop_apply() would never return.
@@ -3027,11 +3056,8 @@ async_status CraftReplDev::drain_apply() {
             std::lock_guard lk{state_mu_};
             durable_.last_applied_raft_idx = std::max(durable_.last_applied_raft_idx, entry->lsn);
             applying_.reset();
-            if (entry->type == CraftEntryType::InternalLogin) applied_login_waiters = take_login_apply_waiters_locked();
         }
-        for (auto const& w : applied_login_waiters)
-            w->complete(true); // outside the locks: login() re-checks the session term
-        applied_login_waiters.clear();
+        if (entry->type == CraftEntryType::InternalLogin) wake_login_waiters(); // login() re-checks the session term
         // Written now only where applying the entry again would do harm, a Sync that freed blocks, and for a login,
         // which is rare. A Sync that frees nothing, applied again, repeats its catch-up and its commit: its index rides
         // the next persist (a checkpoint's, a login's, a free's).
@@ -3058,7 +3084,6 @@ async_status CraftReplDev::apply_one(PendingApply const& entry) {
 
 async_status CraftReplDev::stop_apply() {
     std::deque< PendingApply > dropped;
-    decltype(login_apply_waiters_) stopped_waiters;
     bool wait;
     {
         std::lock_guard lk{apply_mu_};
@@ -3066,10 +3091,8 @@ async_status CraftReplDev::stop_apply() {
         dropped.swap(apply_queue_);
         wait = apply_running_;
         if (wait) apply_idle_wanted_ = true;
-        stopped_waiters = take_login_apply_waiters_locked();
     }
-    for (auto const& w : stopped_waiters)
-        w->complete(true); // they see the queue stopped
+    wake_login_waiters(); // they see the queue stopped
     for (auto& entry : dropped)
         complete_proposal(entry.ctx, std::unexpected(std::make_error_condition(std::errc::operation_canceled)));
     if (!dropped.empty()) LOGI("apply queue stopped: {} committed entr(ies) not applied", dropped.size());

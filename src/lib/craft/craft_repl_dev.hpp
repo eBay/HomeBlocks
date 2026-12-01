@@ -1050,11 +1050,14 @@ private:
     // INTERNAL_ERROR on a faulted partition and operation_canceled once the queue is stopped. No deadline of its own:
     // a caller that gives up destroys its frame, and the waiter leaves the list (see drain_writes()).
     async_status wait_login_applied(uint64_t term);
-    // Takes the waiters under apply_mu_; the caller resumes them after releasing it.
-    std::vector< std::shared_ptr< sisl::async::value_awaitable< bool > > > take_login_apply_waiters_locked() {
-        return std::exchange(login_apply_waiters_, {});
-    }
+    // Resumes the login waiters to re-check (after an InternalLogin applies, the queue goes idle, or it stops). Call it
+    // without apply_mu_. Each waiter comes off the list just before it resumes, and one pass runs at a time, as in
+    // release_slot_write(): a login resumed first may destroy another still waiting, whose guard then takes it off the
+    // list, so nothing resumes its destroyed frame.
+    void wake_login_waiters();
     std::vector< std::shared_ptr< sisl::async::value_awaitable< bool > > > login_apply_waiters_; // apply_mu_
+    bool waking_logins_{false};     // apply_mu_: a wake_login_waiters() pass is running
+    bool wake_logins_again_{false}; // apply_mu_: another wake came in meanwhile; the running pass does one more
     async_status drain_apply();
     async_status apply_one(PendingApply const& entry);
 

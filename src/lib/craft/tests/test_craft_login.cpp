@@ -261,6 +261,21 @@ protected:
                 (void)co_await dev->login(token);
             }(dev_, client_token));
     }
+    // Starts wait_login_applied(term) and runs `then` once it returns (capture by value, as for start_drain_then()).
+    void start_wait_then(uint64_t term, std::function< void() > then) {
+        homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, uint64_t term,
+                                      std::function< void() > then) -> sisl::async::task< void > {
+            (void)co_await dev->wait_login_applied(term);
+            then();
+        }(dev_, term, std::move(then)));
+    }
+    // Starts wait_login_applied(term) and holds it, so a test can destroy it while it waits.
+    std::unique_ptr< HeldTask > hold_wait(uint64_t term) {
+        return std::make_unique< HeldTask >(
+            [](std::shared_ptr< CraftReplDev > dev, uint64_t term) -> sisl::async::task< void > {
+                (void)co_await dev->wait_login_applied(term);
+            }(dev_, term));
+    }
     size_t login_apply_waiters() {
         std::lock_guard lk{dev_->apply_mu_};
         return dev_->login_apply_waiters_.size();
@@ -1611,6 +1626,54 @@ TEST_F(CraftLoginTest, AnAbandonedLoginLeavesNoApplyWaiter) {
     dev_->resume_apply();
     EXPECT_EQ(dev_->term(), 1u);
     EXPECT_EQ(poller_.poll_calls, 0);
+}
+
+// The login resumed first destroys another still waiting (its caller gave up): the second stayed listed until its
+// turn, so its own guard takes it off the list and nothing resumes its destroyed frame.
+TEST_F(CraftLoginTest, ALoginResumedFirstCanDestroyAnotherStillWaiting) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    auto const second = std::make_shared< std::unique_ptr< HeldTask > >();
+    start_wait_then(/*term=*/1, [second] { second->reset(); });
+    *second = hold_wait(/*term=*/1);
+    ASSERT_EQ(login_apply_waiters(), 2u);
+
+    dev_->resume_apply();
+
+    EXPECT_FALSE(*second);
+    EXPECT_EQ(login_apply_waiters(), 0u);
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
+// The same when the queue stops: stop_apply() wakes the waiters one at a time too.
+TEST_F(CraftLoginTest, ALoginWokenByAStopCanDestroyAnotherStillWaiting) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    auto const second = std::make_shared< std::unique_ptr< HeldTask > >();
+    start_wait_then(/*term=*/1, [second] { second->reset(); });
+    *second = hold_wait(/*term=*/1);
+    ASSERT_EQ(login_apply_waiters(), 2u);
+
+    (void)homeblocks::detail::sync_get(dev_->stop_apply());
+
+    EXPECT_FALSE(*second);
+    EXPECT_EQ(login_apply_waiters(), 0u);
+}
+
+// A waiter woken before its login applies lists itself again and is woken by the next one; the wake doesn't spin on
+// it.
+TEST_F(CraftLoginTest, AWaiterForALaterLoginKeepsWaitingAcrossAnEarlierOne) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    commit_login(/*term=*/2);
+    auto const done = std::make_shared< bool >(false);
+    start_wait_then(/*term=*/2, [done] { *done = true; });
+
+    dev_->resume_apply();
+
+    EXPECT_TRUE(*done);
+    EXPECT_EQ(dev_->term(), 2u);
+    EXPECT_EQ(login_apply_waiters(), 0u);
 }
 
 // Each step's failure ends the login with nothing installed, and the client retries.
