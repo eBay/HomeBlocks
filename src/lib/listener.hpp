@@ -131,6 +131,10 @@ public:
 private:
     // The published CraftReplDev this group's entries go to, or null; held, it outlives a destroy's reset.
     shared< CraftReplDev > craft_device() const;
+    // The request this node proposed the entry for, if it did. Request ids are per node, so another node's entry can
+    // carry the id of a request pending here.
+    intrusive< homestore::repl_req_ctx > take_request(sisl::blob const& header,
+                                                      cintrusive< homestore::repl_req_ctx >& hs_ctx) const;
     std::shared_ptr< homestore::snapshot_context > last_snapshot_locked();
 
     HomeBlocksImpl* hb_;

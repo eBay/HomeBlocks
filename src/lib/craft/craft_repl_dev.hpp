@@ -893,11 +893,10 @@ private:
                        std::vector< homestore::multi_blk_id > const& blkids,
                        cintrusive< homestore::repl_req_ctx >& ctx) override;
 
-        // Fails this member's own pending proposal (see make_homestore_raft_proposer()).
-        void on_error(homestore::ReplServiceError err, const sisl::blob& header, const sisl::blob& key,
-                      cintrusive< homestore::repl_req_ctx >& ctx) override;
-
         // ── no-ops ────────────────────────────────────────────────────────
+        // repl_dev::propose() reports its failures to its caller, never here.
+        void on_error(homestore::ReplServiceError, const sisl::blob&, const sisl::blob&,
+                      cintrusive< homestore::repl_req_ctx >&) override {}
         bool on_pre_commit(int64_t, const sisl::blob&, const sisl::blob&,
                            cintrusive< homestore::repl_req_ctx >&) override {
             return true;

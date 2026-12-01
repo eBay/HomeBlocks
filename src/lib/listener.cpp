@@ -15,6 +15,8 @@
  *********************************************************************************/
 #include "listener.hpp"
 
+#include <nuraft_mesg/nuraft_mesg.hpp>
+
 namespace homeblocks {
 
 void HBListener::on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
@@ -71,12 +73,18 @@ shared< CraftReplDev > CraftGroupListener::craft_device() const {
     return nullptr;
 }
 
+intrusive< homestore::repl_req_ctx >
+CraftGroupListener::take_request(sisl::blob const& header, cintrusive< homestore::repl_req_ctx >& hs_ctx) const {
+    if (!hs_ctx || hs_ctx->rkey().server_id != nuraft_mesg::to_server_id(hb_->our_uuid())) { return nullptr; }
+    return proposal_waiters().take(group_id_, craft_request_id(header));
+}
+
 // HomeStore's ctx is never the proposer's: the entry's request id names it.
 void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, sisl::blob const& msg_key,
                                    std::vector< homestore::multi_blk_id > const& blkids,
-                                   cintrusive< homestore::repl_req_ctx >&) {
+                                   cintrusive< homestore::repl_req_ctx >& hs_ctx) {
     auto const [header, key] = split_craft_message(msg_header, msg_key);
-    auto const ctx = proposal_waiters().take(group_id_, craft_request_id(header));
+    auto const ctx = take_request(header, hs_ctx);
     if (is_create_volume(header)) {
         hb_->on_create_volume_commit(lsn, key, ctx, replaying_.load());
     } else if (auto vol = hb_->get_volume(group_id_);
@@ -90,14 +98,12 @@ void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, si
 }
 
 void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, sisl::blob const& msg_key,
-                                     cintrusive< homestore::repl_req_ctx >&) {
+                                     cintrusive< homestore::repl_req_ctx >& hs_ctx) {
     auto const [header, key] = split_craft_message(msg_header, msg_key);
     if (is_create_volume(header)) {
-        create_volume_ctx::complete(proposal_waiters().take(group_id_, craft_request_id(header)),
-                                    std::unexpected(std::errc::operation_canceled));
+        create_volume_ctx::complete(take_request(header, hs_ctx), std::unexpected(std::errc::operation_canceled));
     } else if (auto const dev = craft_device()) {
-        dev->raft_listener().on_rollback(lsn, header, key,
-                                         proposal_waiters().take(group_id_, craft_request_id(header)));
+        dev->raft_listener().on_rollback(lsn, header, key, take_request(header, hs_ctx));
     }
 }
 
@@ -187,13 +193,10 @@ bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_con
     return false;
 }
 
-void CraftGroupListener::on_error(homestore::ReplServiceError error, sisl::blob const& header, sisl::blob const& key,
-                                  cintrusive< homestore::repl_req_ctx >& ctx) {
-    if (is_create_volume(header)) {
-        create_volume_ctx::complete(ctx, std::unexpected(error));
-    } else if (auto const dev = craft_device()) {
-        dev->raft_listener().on_error(error, header, key, ctx);
-    }
+// repl_dev::propose() reports its failures to its caller, never here.
+void CraftGroupListener::on_error(homestore::ReplServiceError error, sisl::blob const&, sisl::blob const&,
+                                  cintrusive< homestore::repl_req_ctx >&) {
+    LOGW("group={}: replication error {}", boost::uuids::to_string(group_id_), enum_name(error));
 }
 
 } // namespace homeblocks

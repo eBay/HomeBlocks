@@ -3158,13 +3158,6 @@ std::vector< std::string > CraftReplDev::invariant_violations() {
 }
 #endif
 
-void CraftReplDev::CraftRaftListener::on_error(homestore::ReplServiceError err, sisl::blob const& /* header */,
-                                               sisl::blob const& /* key */,
-                                               cintrusive< homestore::repl_req_ctx >& ctx) {
-    LOGW("proposal failed to replicate: {}", enum_name(err));
-    complete_proposal(ctx, std::unexpected(proposal_error(err)));
-}
-
 void CraftReplDev::CraftRaftListener::on_rollback(int64_t lsn, sisl::blob const& /* header */,
                                                   sisl::blob const& /* key */,
                                                   cintrusive< homestore::repl_req_ctx >& ctx) {
