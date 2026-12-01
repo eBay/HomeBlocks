@@ -1091,8 +1091,8 @@ TEST_F(CraftRaftEntriesTest, OnCommitRejectsInternalLoginWrongSize) {
 // must be rejected just as much as one that's too small.
 TEST_F(CraftRaftEntriesTest, OnCommitRejectsInternalLoginKeyTooLarge) {
     auto header_buf = make_header(CraftEntryType::InternalLogin);
-    auto long_key = make_internal_login_key(/*client_token=*/42, /*term=*/5);
-    long_key.push_back(0);
+    std::vector< uint8_t > long_key(sizeof(InternalLoginPayload) + 1, 0);
+    serialize_internal_login(long_key.data(), /*client_token=*/42, /*term=*/5, /*rs_commit_lsn=*/-1);
     cintrusive< homestore::repl_req_ctx > ctx{};
 
     dev_->raft_listener().on_commit(1, as_blob(header_buf), as_blob(long_key), {}, ctx);
