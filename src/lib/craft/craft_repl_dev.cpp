@@ -1167,6 +1167,11 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     if (!raft_proposer_->is_leader()) {
         auto const leader = raft_proposer_->leader_id();
+        // Mid-election no leader is known: a redirect needs a non-nil leader_hint, so retry later instead.
+        if (leader.is_nil()) {
+            LOGW("login on a follower while no leader is known -- OFFLINE, retry");
+            co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+        }
         LOGI("login on a follower: redirecting to the leader {}", boost::uuids::to_string(leader));
         craft::LoginResult redirect;
         redirect.leader_hint = leader; // term 0: a redirect
@@ -1196,6 +1201,13 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
     // Held from the poll through the InternalLogin: no background round, Resolve or other login on this member
     // proposes in between.
     auto lock = co_await watermark_mu_.lock();
+    // Leadership may have moved while this waited (lost and won again, say): checked again before polling, as before.
+    if (!raft_proposer_->is_leader())
+        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    if (!raft_proposer_->is_ready_for_traffic()) {
+        LOGW("login rejected: the RAFT group isn't ready for traffic yet");
+        co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    }
     auto const poll = co_await login_poll(term);
     if (!poll) co_return std::unexpected(poll.error());
     auto empty_slots = co_await login_resolve(poll->rs_commit_lsn, term, poll->quiesced);
@@ -3634,6 +3646,9 @@ void mark_craft_state_faulted(volume_id_t vol_id, homestore::superblk< craft_sta
 void CraftReplDev::fault() {
     faulted_.store(true, std::memory_order_release);
     if (state_store_) state_store_->mark_faulted(); // the store marks the record once
+    // A login waiting for a committed login to apply may wait for an apply that never comes now: it re-checks and fails
+    // INTERNAL_ERROR. Called with no lock held, as wake_login_waiters() needs.
+    wake_login_waiters();
 }
 
 async_status CraftReplDev::save_state() {

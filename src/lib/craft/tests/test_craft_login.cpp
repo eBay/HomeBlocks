@@ -276,6 +276,7 @@ protected:
                 (void)co_await dev->wait_login_applied(term);
             }(dev_, term));
     }
+    AsyncMutex::Lock hold_watermark() { return homeblocks::detail::sync_get(dev_->watermark_mu_.lock()); }
     size_t login_apply_waiters() {
         std::lock_guard lk{dev_->apply_mu_};
         return dev_->login_apply_waiters_.size();
@@ -1612,6 +1613,47 @@ TEST_F(CraftLoginTest, LoginWaitsForACommittedLoginToApply) {
     EXPECT_EQ(poller_.last_term, 1u);
     EXPECT_EQ(login_apply_waiters(), 0u);
     EXPECT_EQ(dev_->term(), 1u);
+}
+
+// A fault while a login waits for a committed login's apply ends the wait: the apply won't come.
+TEST_F(CraftLoginTest, AFaultEndsALoginWaitingForAnApply) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    auto const r = start_login(/*client_token=*/42);
+    ASSERT_EQ(login_apply_waiters(), 1u);
+
+    dev_->fault_for_test();
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), make_error_condition(volume_error::INTERNAL_ERROR));
+    EXPECT_EQ(login_apply_waiters(), 0u);
+    dev_->resume_apply(); // the faulted partition drops what it queued
+}
+
+// Mid-election a follower knows no leader: login is OFFLINE (retry), not a redirect to nowhere.
+TEST_F(CraftLoginTest, LoginOnAFollowerThatKnowsNoLeaderIsOffline) {
+    proposer_.leader = false; // leader_hint stays nil
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), offline());
+}
+
+// Readiness is checked again once the watermark lock is held: leadership may have moved and come back meanwhile.
+TEST_F(CraftLoginTest, LoginRechecksReadinessAfterTheLock) {
+    auto held = std::make_optional(hold_watermark());
+    auto const r = start_login(/*client_token=*/42);
+    ASSERT_FALSE(r->has_value());
+    proposer_.ready = false;
+
+    held.reset();
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), offline());
+    EXPECT_EQ(poller_.poll_calls, 0);
 }
 
 // A login that gives up while it waits (its caller's deadline, S7 PR 10) leaves no waiter behind.

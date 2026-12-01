@@ -298,6 +298,7 @@ TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
     (*vol)->craft_dev()->set_peer_fetcher(&peers);
 
     auto const r = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
+    (*vol)->craft_dev()->set_peer_fetcher(nullptr); // before any assertion can return: `peers` is this frame's
 
     ASSERT_TRUE(r) << r.error().message();
     EXPECT_EQ(r->term, 1u);
@@ -310,7 +311,6 @@ TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
     ASSERT_EQ(r->members.size(), 1u);
     EXPECT_EQ(r->members[0].id, g_helper->svc_id());
     EXPECT_EQ((*vol)->craft_dev()->term(), 1u);
-    (*vol)->craft_dev()->set_peer_fetcher(nullptr);
     remove(id);
 }
 
