@@ -130,6 +130,14 @@ public:
     std::vector< shared< VolumeChunkSelector::HBChunk > > get_chunks(uint64_t volume_ordinal);
     uint64_t num_free_chunks() const;
 
+    // What allocate_init_chunks() needs for a volume of size_bytes, that many free chunks on one device, and the most
+    // free on any one device now: a check ahead of it, as racy as any.
+    struct Room {
+        uint64_t needed{1};
+        uint64_t most_free{0};
+    };
+    Room room_for(uint64_t size_bytes) const;
+
 private:
     std::vector< shared< HBChunk > > allocate_init_chunks_from_pdev(uint64_t init_chunks, uint64_t total_chunks);
     std::vector< shared< HBChunk > > allocate_resize_chunks_from_pdev(uint32_t pdev, uint64_t num_chunks);

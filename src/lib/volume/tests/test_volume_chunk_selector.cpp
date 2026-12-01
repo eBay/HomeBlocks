@@ -182,6 +182,24 @@ TEST_F(ChunkSelectorTest, AllocateReleaseChunksTest) {
     RELEASE_ASSERT_EQ(init_num_free_chunks, chunk_sel->num_free_chunks(), "num free chunks mismatch");
 }
 
+// room_for() asks what allocate_init_chunks() needs: all of a volume's chunks free on one device.
+TEST_F(ChunkSelectorTest, RoomForTest) {
+    auto chunk_sel =
+        std::make_shared< VolumeChunkSelector >("test", [](uint64_t, const std::vector< chunk_num_t >&) {});
+    EXPECT_EQ(chunk_sel->room_for(16 * Ki).most_free, 0u) << "no chunks yet";
+    add_chunks_per_pdev(chunk_sel, /*pdevs=*/2, /*num_chunks_per_pdev=*/3); // 16 KiB chunks
+    auto const r = chunk_sel->room_for(40 * Ki);
+    EXPECT_EQ(r.needed, 3u);
+    EXPECT_EQ(r.most_free, 3u);
+
+    uint32_t pdev_id;
+    ASSERT_FALSE(chunk_sel->allocate_init_chunks(0, 40 * Ki, pdev_id).empty());
+    EXPECT_EQ(chunk_sel->room_for(40 * Ki).most_free, 3u) << "the other device";
+    ASSERT_FALSE(chunk_sel->allocate_init_chunks(1, 40 * Ki, pdev_id).empty());
+    EXPECT_EQ(chunk_sel->room_for(40 * Ki).most_free, 2u);
+    EXPECT_TRUE(chunk_sel->allocate_init_chunks(2, 40 * Ki, pdev_id).empty()) << "room_for() said it wouldn't fit";
+}
+
 TEST_F(ChunkSelectorTest, SelectChunksTest) {
     auto chunk_sel =
         std::make_shared< VolumeChunkSelector >("test", [this](uint64_t, const std::vector< chunk_num_t >&) {});
