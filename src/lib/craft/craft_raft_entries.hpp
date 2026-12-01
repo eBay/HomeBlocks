@@ -19,6 +19,7 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <boost/uuid/uuid.hpp>
@@ -46,16 +47,19 @@
 //     Applied by the volume layer (the partition has no CraftReplDev before it).
 //
 // Wire layout:
-//   header blob → CraftEntryHeader  (discriminant only)
+//   header blob → CraftEntryHeader  (type, request id)
 //   key blob    → SyncRSCommitLSNPayload | InternalLoginPayload | CreateVolumeHeader
+//
+// Proposed through repl_dev::propose() as one message, the header followed by the key, which every member receives
+// as the header with an empty key: split_craft_message() splits it again.
 //
 // For SyncRSCommitLSN the key blob is variable-length: the fixed
 // SyncRSCommitLSNPayload struct is followed immediately by
 // payload.num_empty_slots × int64_t (the Empty-verdicted LSNs).
 //
 // Each key starts with its own version byte, so a key written in another layout is
-// rejected rather than misread; the header carries only the entry type, whose values
-// are fixed (append new types, never reorder them). All of these are persisted in the
+// rejected rather than misread; the header carries the entry type, whose values
+// are fixed (append new types, never reorder them), and the request id. All of these are persisted in the
 // RAFT log: a layout change is a format change.
 //
 // Parsing: parse_sync_rs_commit_lsn, parse_internal_login and parse_create_volume
@@ -71,10 +75,48 @@ static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
 
 // ─── header blob ─────────────────────────────────────────────────────────────
 
+// request_id is the proposing node's id of the request (ProposalWaiters), 0 for none. A header written before it
+// existed holds the type alone.
+#pragma pack(push, 1)
 struct CraftEntryHeader {
     CraftEntryType type;
+    uint64_t request_id{0};
 };
-static_assert(sizeof(CraftEntryHeader) == 1, "CraftEntryHeader is persisted in the RAFT log");
+#pragma pack(pop)
+static_assert(sizeof(CraftEntryHeader) == 1 + sizeof(uint64_t) && offsetof(CraftEntryHeader, type) == 0 &&
+                  offsetof(CraftEntryHeader, request_id) == 1,
+              "CraftEntryHeader is persisted in the RAFT log: reordering its fields is a format change");
+
+inline std::optional< CraftEntryType > craft_entry_type(sisl::blob const& header) {
+    if (header.size() != sizeof(CraftEntryType) && header.size() != sizeof(CraftEntryHeader)) { return std::nullopt; }
+    return static_cast< CraftEntryType >(header.cbytes()[0]);
+}
+
+inline uint64_t craft_request_id(sisl::blob const& header) {
+    if (header.size() != sizeof(CraftEntryHeader)) { return 0; }
+    uint64_t id;
+    std::memcpy(&id, header.cbytes() + offsetof(CraftEntryHeader, request_id), sizeof(id));
+    return id;
+}
+
+// The message repl_dev::propose() replicates: the header, then the key.
+inline std::vector< uint8_t > make_craft_message(CraftEntryType type, uint64_t request_id, sisl::blob const& key) {
+    std::vector< uint8_t > msg(sizeof(CraftEntryHeader) + key.size());
+    CraftEntryHeader const hdr{.type = type, .request_id = request_id};
+    std::memcpy(msg.data(), &hdr, sizeof(hdr));
+    if (key.size() > 0) { std::memcpy(msg.data() + sizeof(hdr), key.cbytes(), key.size()); }
+    return msg;
+}
+
+// {header, key} of a committed entry. A message from repl_dev::propose() arrives as the header with an empty key; an
+// entry with a key of its own, or too short to hold a header, is returned as it came.
+inline std::pair< sisl::blob, sisl::blob > split_craft_message(sisl::blob const& header, sisl::blob const& key) {
+    if (key.size() > 0 || header.size() < sizeof(CraftEntryHeader)) { return {header, key}; }
+    auto* const bytes = const_cast< uint8_t* >(header.cbytes());
+    return {sisl::blob{bytes, static_cast< uint32_t >(sizeof(CraftEntryHeader))},
+            sisl::blob{bytes + sizeof(CraftEntryHeader),
+                       static_cast< uint32_t >(header.size() - sizeof(CraftEntryHeader))}};
+}
 
 // ─── key blob: SyncRSCommitLSN ───────────────────────────────────────────────
 

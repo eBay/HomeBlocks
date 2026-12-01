@@ -30,6 +30,7 @@
 #include <sisl/async/value_awaitable.hpp>   // value_awaitable<T>: lock-free completion-before-suspend-safe bridge
 
 #include <optional>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -505,17 +506,14 @@ checkpoint_trigger_fn_t make_homestore_checkpoint_trigger_fn() {
 // ─── HomeStore RAFT proposer ──────────────────────────────────────────────────
 
 namespace {
-// One in-flight proposal: owns the entry bytes until HomeStore is done with them, and carries the
-// completion CraftRaftListener's on_commit / on_error fulfil. Same bridge as volume.hpp's repl_result_ctx.
+// One in-flight proposal: the completion its entry's apply (or the proposal's failure) fulfils.
 struct craft_propose_ctx : public homestore::repl_req_ctx {
-    std::vector< uint8_t > header;
-    std::vector< uint8_t > key;
     sisl::async::value_awaitable< status > promise_;
     std::atomic< bool > completed_{false}; // value_awaitable must complete exactly once
 };
 
-// No-op unless ctx is one of ours -- followers and log replay see a null ctx. First outcome wins, should
-// HomeStore ever report more than one (e.g. on_rollback then on_error).
+// No-op unless ctx is one of ours -- another node's entry and log replay come with none. First outcome wins: the
+// apply and the proposal's own failure can both report one.
 void complete_proposal(cintrusive< homestore::repl_req_ctx >& ctx, status s) {
     auto* p = dynamic_cast< craft_propose_ctx* >(ctx.get());
     if (p == nullptr || p->completed_.exchange(true, std::memory_order_acq_rel)) return;
@@ -534,6 +532,56 @@ bool proposal_completed(cintrusive< homestore::repl_req_ctx >& ctx) {
     return p == nullptr || p->completed_.load(std::memory_order_acquire);
 }
 } // namespace
+
+ProposalWaiters::ProposalWaiters() {
+    std::random_device rd;
+    next_id_ = (static_cast< uint64_t >(rd()) << 32) | rd();
+}
+
+uint64_t ProposalWaiters::add(homestore::group_id_t const& group, intrusive< homestore::repl_req_ctx > ctx) {
+    std::lock_guard lk{mu_};
+    uint64_t id;
+    do {
+        id = next_id_++;
+    } while (id == 0 || waiting_.contains({group, id}));
+    waiting_.emplace(std::pair{group, id}, std::move(ctx));
+    return id;
+}
+
+intrusive< homestore::repl_req_ctx > ProposalWaiters::take(homestore::group_id_t const& group, uint64_t request_id) {
+    if (request_id == 0) return nullptr;
+    std::lock_guard lk{mu_};
+    auto const it = waiting_.find({group, request_id});
+    if (it == waiting_.end()) return nullptr;
+    auto ctx = std::move(it->second);
+    waiting_.erase(it);
+    return ctx;
+}
+
+size_t ProposalWaiters::pending() const {
+    std::lock_guard lk{mu_};
+    return waiting_.size();
+}
+
+ProposalWaiters& proposal_waiters() {
+    static ProposalWaiters waiters;
+    return waiters;
+}
+
+std::error_condition proposal_error(homestore::ReplServiceError err) {
+    switch (err) {
+    case homestore::ReplServiceError::NOT_LEADER:
+        return craft::make_error_condition(craft::craft_error::NOT_LEADER);
+    // The group isn't active, starting or being destroyed: this replica doesn't serve now, as when it recovers.
+    case homestore::ReplServiceError::SERVER_IS_JOINING:
+    case homestore::ReplServiceError::UNREADY_STATE:
+    case homestore::ReplServiceError::SERVER_IS_LEAVING:
+    case homestore::ReplServiceError::STOPPING:
+        return make_error_condition(volume_error::OFFLINE);
+    default:
+        return make_error_condition(volume_error::INTERNAL_ERROR);
+    }
+}
 
 void JournalWriteDeadlines::add(shared< Wait > w, clock::time_point deadline) {
     std::lock_guard lk{mu_};
@@ -603,6 +651,21 @@ size_t ProposalDeadlines::pending() const {
 }
 
 namespace {
+// Awaited apart from the proposer, which waits for its deadline instead: a leader without quorum never answers.
+// Success needs nothing more here, as the entry's commit completes the request.
+sisl::async::task< void > fail_on_propose_error(homestore::async_status proposed, homestore::group_id_t group,
+                                                uint64_t request_id) {
+    auto const r = co_await std::move(proposed);
+    if (r) co_return;
+    auto const ctx = proposal_waiters().take(group, request_id);
+    if (!ctx) co_return; // already committed, or the proposer gave up waiting
+    auto const& ec = r.error();
+    complete_proposal(ctx,
+                      std::unexpected(ec.category() == homestore::repl_error_category_inst()
+                                          ? proposal_error(static_cast< homestore::ReplServiceError >(ec.value()))
+                                          : ec));
+}
+
 class HomeStoreCraftRaftProposer : public CraftRaftProposer {
 public:
     HomeStoreCraftRaftProposer(shared< homestore::repl_dev > rd, craft::peer_id_t replica_id) :
@@ -623,29 +686,28 @@ public:
         return ids;
     }
 
-    // Once the entry is in the log, only commit or rollback completes it (gc_repl_reqs() skips the proposer), so a
-    // leader without quorum would wait out the outage: expire_overdue() completes it with timed_out instead, and the
-    // caller then resumes inside it.
+    // The entry carries a request id, under which the group's listener finds ctx when the entry commits here and
+    // completes it with the apply's outcome. A leader without quorum would wait out the outage: expire_overdue()
+    // completes it with timed_out instead, and the caller then resumes inside it.
     async_status propose(sisl::blob header, sisl::blob key) override {
-        // HomeStore drops a proposal on a group that isn't active without telling its proposer: it checks the stage
-        // before it marks the request as the proposer's, and reports errors to proposers only. Sent, the proposal would
-        // wait out its deadline.
-        // ponytail: a stage change between this check and HomeStore's still waits out the deadline.
-        if (rd_->get_stage() != homestore::repl_dev_stage_t::ACTIVE)
-            co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+        auto const type = craft_entry_type(header);
+        if (!type) co_return std::unexpected(make_error_condition(volume_error::INVALID_ENTRY));
         auto ctx = intrusive< craft_propose_ctx >{new craft_propose_ctx()};
-        ctx->header.assign(header.cbytes(), header.cbytes() + header.size());
-        ctx->key.assign(key.cbytes(), key.cbytes() + key.size());
         // Tracked even without a deadline, for stop() to complete it.
         auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
         auto const deadline = ms > 0 ? ProposalDeadlines::clock::now() + std::chrono::milliseconds{ms}
                                      : ProposalDeadlines::clock::time_point::max();
         if (!deadlines_.add(ctx, deadline))
             co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
-        rd_->async_alloc_write(sisl::blob{ctx->header.data(), static_cast< uint32_t >(ctx->header.size())},
-                               sisl::blob{ctx->key.data(), static_cast< uint32_t >(ctx->key.size())},
-                               sisl::sg_list{} /* key-only entry */, ctx);
-        co_return co_await ctx->promise_;
+        auto const group = rd_->group_id();
+        auto const request_id = proposal_waiters().add(group, ctx);
+        auto const msg = make_craft_message(*type, request_id, key);
+        detail::detach(fail_on_propose_error(
+            rd_->propose(sisl::blob{const_cast< uint8_t* >(msg.data()), static_cast< uint32_t >(msg.size())}), group,
+            request_id));
+        auto outcome = co_await ctx->promise_;
+        proposal_waiters().take(group, request_id);
+        co_return outcome;
     }
 
     void expire_overdue() override { deadlines_.sweep(ProposalDeadlines::clock::now()); }
@@ -2708,12 +2770,12 @@ void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& h
     auto const invalid = [&ctx] {
         complete_proposal(ctx, std::unexpected(make_error_condition(volume_error::INVALID_ENTRY)));
     };
-    if (header.size() < sizeof(CraftEntryHeader)) {
-        LOGE("on_commit lsn={} header too small ({} bytes)", lsn, header.size());
+    auto const type = craft_entry_type(header);
+    if (!type) {
+        LOGE("on_commit lsn={} header malformed ({} bytes)", lsn, header.size());
         return invalid();
     }
-    PendingApply entry{
-        .lsn = lsn, .type = reinterpret_cast< const CraftEntryHeader* >(header.cbytes())->type, .ctx = ctx};
+    PendingApply entry{.lsn = lsn, .type = *type, .ctx = ctx};
     std::vector< int64_t > empty_slots;
 
     switch (entry.type) {
@@ -3085,23 +3147,7 @@ void CraftReplDev::CraftRaftListener::on_error(homestore::ReplServiceError err, 
                                                sisl::blob const& /* key */,
                                                cintrusive< homestore::repl_req_ctx >& ctx) {
     LOGW("proposal failed to replicate: {}", enum_name(err));
-    std::error_condition ec;
-    switch (err) {
-    case homestore::ReplServiceError::NOT_LEADER:
-        ec = craft::make_error_condition(craft::craft_error::NOT_LEADER);
-        break;
-    // The group isn't active, starting or being destroyed: this replica doesn't serve now, as when it recovers.
-    // HomeStore checks the stage before it marks a request as the proposer's, so it doesn't report these to one
-    // today: propose() refuses such a group itself.
-    case homestore::ReplServiceError::SERVER_IS_JOINING:
-    case homestore::ReplServiceError::UNREADY_STATE:
-    case homestore::ReplServiceError::SERVER_IS_LEAVING:
-        ec = make_error_condition(volume_error::OFFLINE);
-        break;
-    default:
-        ec = make_error_condition(volume_error::INTERNAL_ERROR);
-    }
-    complete_proposal(ctx, std::unexpected(ec));
+    complete_proposal(ctx, std::unexpected(proposal_error(err)));
 }
 
 void CraftReplDev::CraftRaftListener::on_rollback(int64_t lsn, sisl::blob const& /* header */,

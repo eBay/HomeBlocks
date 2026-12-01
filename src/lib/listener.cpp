@@ -53,14 +53,14 @@ HBListener::get_blk_alloc_hints(sisl::blob const& header, uint32_t data_size,
 void HBListener::on_destroy(const homestore::group_id_t& group_id) {}
 
 static bool is_create_volume(sisl::blob const& header) {
-    return header.size() >= sizeof(CraftEntryHeader) &&
-        reinterpret_cast< const CraftEntryHeader* >(header.cbytes())->type == CraftEntryType::CreateVolume;
+    return craft_entry_type(header) == CraftEntryType::CreateVolume;
 }
 
 // HomeStore calls it on every member as the entry is appended, ahead of its commit, and again for each entry its log
 // replay replays: those are skipped, the volume's create having run then.
-bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
+bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header, sisl::blob const& msg_key,
                                        cintrusive< homestore::repl_req_ctx >&) {
+    auto const [header, key] = split_craft_message(msg_header, msg_key);
     if (is_create_volume(header) && !replaying_.load()) hb_->warn_if_create_wont_fit(lsn, key);
     return true;
 }
@@ -71,9 +71,12 @@ shared< CraftReplDev > CraftGroupListener::craft_device() const {
     return nullptr;
 }
 
-void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
+// HomeStore's ctx is never the proposer's: the entry's request id names it.
+void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, sisl::blob const& msg_key,
                                    std::vector< homestore::multi_blk_id > const& blkids,
-                                   cintrusive< homestore::repl_req_ctx >& ctx) {
+                                   cintrusive< homestore::repl_req_ctx >&) {
+    auto const [header, key] = split_craft_message(msg_header, msg_key);
+    auto const ctx = proposal_waiters().take(group_id_, craft_request_id(header));
     if (is_create_volume(header)) {
         hb_->on_create_volume_commit(lsn, key, ctx, replaying_.load());
     } else if (auto vol = hb_->get_volume(group_id_);
@@ -86,12 +89,15 @@ void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& header, sisl::
     }
 }
 
-void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
-                                     cintrusive< homestore::repl_req_ctx >& ctx) {
+void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, sisl::blob const& msg_key,
+                                     cintrusive< homestore::repl_req_ctx >&) {
+    auto const [header, key] = split_craft_message(msg_header, msg_key);
     if (is_create_volume(header)) {
-        create_volume_ctx::complete(ctx, std::unexpected(std::errc::operation_canceled));
+        create_volume_ctx::complete(proposal_waiters().take(group_id_, craft_request_id(header)),
+                                    std::unexpected(std::errc::operation_canceled));
     } else if (auto const dev = craft_device()) {
-        dev->raft_listener().on_rollback(lsn, header, key, ctx);
+        dev->raft_listener().on_rollback(lsn, header, key,
+                                         proposal_waiters().take(group_id_, craft_request_id(header)));
     }
 }
 
