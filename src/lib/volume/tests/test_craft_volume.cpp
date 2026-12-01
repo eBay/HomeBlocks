@@ -38,6 +38,7 @@
 #include "home_blks_config.hpp"
 #include "test_common.hpp"
 #include <volume/volume.hpp>
+#include "craft/craft_repl_dev.hpp" // CraftPeerFetcher, CraftRaftProposer: the login tests' stand-ins
 
 SISL_LOGGING_INIT(HOMEBLOCKS_LOG_MODS)
 SISL_OPTION_GROUP(test_craft_volume_setup,
@@ -251,6 +252,94 @@ TEST_F(CraftVolumeTest, CreateFormsGroupAndAttachesCraftDev) {
     auto const quorum = rd->get_replication_quorum();
     EXPECT_EQ(quorum.size(), 1u);
     EXPECT_NE(std::find(quorum.begin(), quorum.end(), g_helper->svc_id()), quorum.end());
+}
+
+namespace {
+// This group's only member has no peers: the login poll and fetches find nobody.
+class NoPeers : public CraftPeerFetcher {
+public:
+    async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t, bool) override { co_return RsCommitLsnReply{}; }
+    async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >&, uint32_t) override {
+        co_return std::vector< JournalSlot >{};
+    }
+    async_result< std::vector< QuorumSlotResponse > > fetch_from_quorum(std::vector< int64_t >, uint32_t) override {
+        co_return std::vector< QuorumSlotResponse >{};
+    }
+    async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t, bool, uint32_t) override {
+        co_return std::vector< QuorumLsnResponse >{};
+    }
+};
+
+// A follower's view of the group, for the redirect.
+class FollowerView : public CraftRaftProposer {
+public:
+    explicit FollowerView(craft::peer_id_t leader) : leader_{leader} {}
+    bool is_leader() const override { return false; }
+    craft::peer_id_t leader_id() const override { return leader_; }
+    craft::peer_id_t my_id() const override { return {}; }
+    std::vector< craft::peer_id_t > voters() const override { return {}; }
+    async_status propose(sisl::blob, sisl::blob) override {
+        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    }
+
+private:
+    craft::peer_id_t leader_;
+};
+} // namespace
+
+// The public login fills in the volume's geometry (S7, SDSTOR-22893): the page size, the size, and max_tx from
+// craft_max_io_len_mb in bytes. This group has one member, so the poll needs nobody else.
+TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
+    auto info = craft_vol_info("craft_vol_login");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol) << vol.error().message();
+    NoPeers peers;
+    (*vol)->craft_dev()->set_peer_fetcher(&peers);
+
+    auto const r = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
+
+    ASSERT_TRUE(r) << r.error().message();
+    EXPECT_EQ(r->term, 1u);
+    EXPECT_EQ(r->dLSN, -1);
+    EXPECT_EQ(r->lba_size, 4096u);
+    EXPECT_EQ(r->capacity, 1024ull * 1024 * 1024);
+    EXPECT_EQ(r->max_tx,
+              static_cast< uint32_t >(std::min< uint64_t >(HB_DYNAMIC_CONFIG(craft_max_io_len_mb) * 1024 * 1024,
+                                                           std::numeric_limits< uint32_t >::max())));
+    ASSERT_EQ(r->members.size(), 1u);
+    EXPECT_EQ(r->members[0].id, g_helper->svc_id());
+    EXPECT_EQ((*vol)->craft_dev()->term(), 1u);
+    (*vol)->craft_dev()->set_peer_fetcher(nullptr);
+    remove(id);
+}
+
+// A follower's redirect carries the leader and no geometry: the client logs in again there.
+TEST_F(CraftVolumeTest, LoginOnAFollowerRedirectsWithoutGeometry) {
+    auto info = craft_vol_info("craft_vol_login_redirect");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol) << vol.error().message();
+    NoPeers peers;
+    auto* const dev = (*vol)->craft_dev();
+    dev->set_peer_fetcher(&peers);
+    auto const leader = boost::uuids::random_generator()();
+    FollowerView follower{leader};
+    auto* const own = dev->raft_proposer();
+    dev->set_raft_proposer(&follower);
+
+    auto const r = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
+
+    dev->set_raft_proposer(own);
+    dev->set_peer_fetcher(nullptr);
+    ASSERT_TRUE(r) << r.error().message();
+    EXPECT_EQ(r->term, 0u);
+    EXPECT_EQ(r->leader_hint, leader);
+    EXPECT_EQ(r->lba_size, 0u);
+    EXPECT_EQ(r->capacity, 0u);
+    EXPECT_EQ(r->max_tx, 0u);
+    EXPECT_TRUE(r->members.empty());
+    remove(id);
 }
 
 TEST_F(CraftVolumeTest, CreateRetryReturnsTheVolume) {

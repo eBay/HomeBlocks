@@ -658,6 +658,7 @@ public:
 
     // Test seam: a proposer the device doesn't own (a mock the test keeps), in place of create()'s.
     void set_raft_proposer(CraftRaftProposer* p) { raft_proposer_ = p; }
+    CraftRaftProposer* raft_proposer() const { return raft_proposer_; }
     // HomeBlocks' timer, every second: the proposals (CraftRaftProposer::expire_overdue()) and the journal writes
     // (CraftJournalBackend::expire_overdue()) past their deadline fail, and a checkpoint trigger that didn't checkpoint
     // is tried again (retry_checkpoint()), and the journal is reclaimed up to a floor that moved (request_reclaim()):
