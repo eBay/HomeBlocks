@@ -55,6 +55,7 @@
 #include <future>
 #include <map>
 #include <optional>
+#include <set>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
 
@@ -1640,6 +1641,111 @@ TEST(InternalLoginCodecTest, RejectsAnotherVersion) {
 TEST(InternalLoginCodecTest, RejectsAWatermarkBelowMinusOne) {
     auto buf = make_internal_login_key(/*client_token=*/42, /*term=*/5, /*rs_commit_lsn=*/-2);
     EXPECT_FALSE(parse_internal_login(as_blob(buf)));
+}
+
+// ── the message repl_dev::propose() replicates ───────────────────────────────
+
+TEST(CraftMessageTest, SplitsBackIntoTheHeaderAndKeyItWasMadeOf) {
+    auto key = make_internal_login_key(/*client_token=*/42, /*term=*/5);
+    auto msg = make_craft_message(CraftEntryType::InternalLogin, /*request_id=*/77, as_blob(key));
+    std::vector< uint8_t > no_key;
+
+    auto const [header, split_key] = split_craft_message(as_blob(msg), as_blob(no_key));
+
+    EXPECT_EQ(craft_entry_type(header), CraftEntryType::InternalLogin);
+    EXPECT_EQ(craft_request_id(header), 77u);
+    EXPECT_EQ(std::vector< uint8_t >(split_key.cbytes(), split_key.cbytes() + split_key.size()), key);
+}
+
+TEST(CraftMessageTest, LeavesAnEntryWithAKeyOfItsOwnAsItCame) {
+    auto header = make_header(CraftEntryType::SyncRSCommitLSN);
+    auto key = make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/3, /*client_token=*/0, {});
+
+    auto const [h, k] = split_craft_message(as_blob(header), as_blob(key));
+
+    EXPECT_EQ(h.cbytes(), header.data());
+    EXPECT_EQ(h.size(), header.size());
+    EXPECT_EQ(k.cbytes(), key.data());
+    EXPECT_EQ(k.size(), key.size());
+}
+
+TEST(CraftMessageTest, LeavesAMessageTooShortForAHeaderAsItCame) {
+    std::vector< uint8_t > short_msg(sizeof(CraftEntryHeader) - 1);
+    std::vector< uint8_t > no_key;
+
+    auto const [h, k] = split_craft_message(as_blob(short_msg), as_blob(no_key));
+
+    EXPECT_EQ(h.size(), short_msg.size());
+    EXPECT_EQ(k.size(), 0u);
+}
+
+TEST(CraftMessageTest, ReadsAHeaderWrittenWithoutARequestId) {
+    std::vector< uint8_t > type_only{static_cast< uint8_t >(CraftEntryType::CreateVolume)};
+    EXPECT_EQ(craft_entry_type(as_blob(type_only)), CraftEntryType::CreateVolume);
+    EXPECT_EQ(craft_request_id(as_blob(type_only)), 0u);
+}
+
+TEST(CraftMessageTest, RejectsAHeaderOfAnyOtherSize) {
+    for (size_t const size : {size_t{0}, size_t{2}, sizeof(CraftEntryHeader) + 1}) {
+        std::vector< uint8_t > header(size);
+        EXPECT_FALSE(craft_entry_type(as_blob(header))) << size << " bytes";
+        EXPECT_EQ(craft_request_id(as_blob(header)), 0u) << size << " bytes";
+    }
+}
+
+TEST_F(CraftRaftEntriesTest, AppliesAnEntryWhoseHeaderHasNoRequestId) {
+    std::vector< uint8_t > type_only{static_cast< uint8_t >(CraftEntryType::InternalLogin)};
+    auto key = make_internal_login_key(/*client_token=*/42, /*term=*/5);
+
+    dev_->raft_listener().on_commit(1, as_blob(type_only), as_blob(key), {}, {});
+
+    EXPECT_EQ(dev_->term(), 5u);
+    EXPECT_EQ(dev_->client_token(), 42u);
+}
+
+// ── ProposalWaiters ──────────────────────────────────────────────────────────
+
+TEST(ProposalWaitersTest, HandsARequestBackOnce) {
+    ProposalWaiters waiters;
+    auto const group = boost::uuids::random_generator()();
+    auto const ctx = make_test_proposal_ctx();
+
+    auto const id = waiters.add(group, ctx);
+
+    EXPECT_NE(id, 0u);
+    EXPECT_EQ(waiters.take(group, id), ctx);
+    EXPECT_EQ(waiters.take(group, id), nullptr);
+    EXPECT_EQ(waiters.pending(), 0u);
+}
+
+TEST(ProposalWaitersTest, FindsARequestOnlyUnderItsOwnGroup) {
+    ProposalWaiters waiters;
+    auto const group = boost::uuids::random_generator()();
+    auto const id = waiters.add(group, make_test_proposal_ctx());
+
+    EXPECT_EQ(waiters.take(boost::uuids::random_generator()(), id), nullptr);
+    EXPECT_EQ(waiters.take(group, 0), nullptr);
+    EXPECT_EQ(waiters.pending(), 1u);
+}
+
+TEST(ProposalWaitersTest, GivesEveryRequestItsOwnId) {
+    ProposalWaiters waiters;
+    auto const group = boost::uuids::random_generator()();
+    std::set< uint64_t > ids;
+    for (int i = 0; i < 100; ++i)
+        ids.insert(waiters.add(group, make_test_proposal_ctx()));
+    EXPECT_EQ(ids.size(), 100u);
+    EXPECT_FALSE(ids.contains(0));
+}
+
+TEST(ProposalErrorTest, MapsHomeStoresFailures) {
+    using homestore::ReplServiceError;
+    EXPECT_EQ(proposal_error(ReplServiceError::NOT_LEADER),
+              craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    for (auto const err : {ReplServiceError::SERVER_IS_JOINING, ReplServiceError::UNREADY_STATE,
+                           ReplServiceError::SERVER_IS_LEAVING, ReplServiceError::STOPPING})
+        EXPECT_EQ(proposal_error(err), make_error_condition(volume_error::OFFLINE)) << enum_name(err);
+    EXPECT_EQ(proposal_error(ReplServiceError::TIMEOUT), make_error_condition(volume_error::INTERNAL_ERROR));
 }
 
 // ── proposal completion (make_homestore_raft_proposer's ctx) ──────────────────

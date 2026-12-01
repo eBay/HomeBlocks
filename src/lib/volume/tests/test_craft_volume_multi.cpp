@@ -631,6 +631,74 @@ TEST_F(CraftVolumeMultiTest, ShutdownEndsAProposalWithoutADeadline) {
     ASSERT_TRUE(sync());
 }
 
+// A member that isn't the leader proposes through its group: the leader commits the entry, every member applies it,
+// and the proposer is told the outcome of its own apply.
+TEST_F(CraftVolumeMultiTest, AFollowersProposalIsForwardedToTheLeader) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(14);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(14)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+
+    // Member 0's view decides which follower proposes, so that exactly one does.
+    if (me() == 0) {
+        uint32_t follower = 0;
+        while (member_id(follower) == group(id)->get_leader_id()) {
+            ++follower;
+        }
+        g_barrier->publish(follower);
+    }
+    ASSERT_TRUE(sync());
+
+    auto vol = hb()->get_volume(id);
+    ASSERT_TRUE(vol);
+    if (me() == static_cast< uint32_t >(g_barrier->published())) {
+        auto const rd = group(id);
+        ASSERT_FALSE(rd->is_leader());
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(42 /* client_token */, 7 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            make_homestore_raft_proposer(rd, member_id(me()))
+                ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+        EXPECT_EQ((*vol)->craft_dev()->term(), 7u) << "the proposal completed before its apply here";
+    }
+    EXPECT_TRUE(
+        wait_until([&vol] { return (*vol)->craft_dev()->term() == 7 && (*vol)->craft_dev()->client_token() == 42; }));
+    ASSERT_TRUE(sync());
+}
+
+// Two logins for the same term both commit. The later one is ignored as it applies, and its proposer learns that it
+// lost: the group hands each proposer its own entry's outcome.
+TEST_F(CraftVolumeMultiTest, ALoginThatLostItsTermFailsStaleTerm) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(15);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(15)));
+        ASSERT_TRUE(vol) << vol.error().message();
+        auto const proposer = make_homestore_raft_proposer(group(id), member_id(0));
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto winner = login_key(42 /* client_token */, 7 /* term */);
+        auto const won = homeblocks::detail::sync_get(proposer->propose(
+            sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(winner)));
+        ASSERT_TRUE(won) << won.error().message();
+        auto loser = login_key(43 /* client_token */, 7 /* term */);
+        auto const lost = homeblocks::detail::sync_get(
+            proposer->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(loser)));
+        ASSERT_FALSE(lost);
+        EXPECT_EQ(lost.error(), craft::make_error_condition(craft::craft_error::STALE_TERM)) << lost.error().message();
+        EXPECT_EQ((*vol)->craft_dev()->client_token(), 42u);
+    }
+    ASSERT_TRUE(sync());
+}
+
 #ifdef _PRERELEASE
 // A restarting member holds what its group commits until its device has recovered, then applies it in log order: here
 // a login committed while it was down, which it gets when it rejoins, during a reattach held for 10 seconds.
