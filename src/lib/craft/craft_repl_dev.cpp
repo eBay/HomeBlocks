@@ -1366,9 +1366,7 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
     login_fenced_ = false;
     try {
         co_return co_await run_login(client_token, *cancel, deadline);
-    } catch (std::exception const& e) {
-        LOGE("login: threw: {}", e.what());
-    } catch (...) {
+    } catch (std::exception const& e) { LOGE("login: threw: {}", e.what()); } catch (...) {
         LOGE("login: threw");
     }
     // The exception skipped give_up(): a fence its poll raised is ended by the unfinished-login cleanup instead,
