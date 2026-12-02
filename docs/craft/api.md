@@ -150,6 +150,19 @@ As implemented (S7 PR 9, SDSTOR-22893; PR 10, SDSTOR-22910):
 - Where this still departs from [resync.md](resync.md) §4.6 (in #198): no unfenced pre-sync phase (the fenced poll
   runs first), and a failed final round fails the login (the client retries) rather than being repeated. A
   follower answers with the `term = 0` redirect, not a `NOT_LEADER` error (C1, dropped). Logout is PR 11.
+- A poll isn't tied to its leader's RAFT term: a poll from a leader that has since crashed, delivered after the next
+  leader's cleanup looked, fences its member with nobody left to abort it, until the next login. A login whose own
+  `LoginAborted` didn't commit keeps retrying it, as a follower too (the proposal is forwarded).
+- Where this differs from the S7 handoff's PR 10 notes:
+  - the fence is persisted (`CraftDurableState` v4), where the handoff left the quiesce in memory: §4.6 I8 needs a
+    restart not to lift it;
+  - there is no quiesce timeout: only a committed `InternalLogin` or `LoginAborted` lifts the fence;
+  - the deadline ends a wait by completing it, not by destroying its coroutine frame (that races a release in
+    `drain_writes()`);
+  - busy is `std::errc::device_or_resource_busy`; craft_client's wire has no busy status yet, so a CRAFT server maps it
+    to the closest one until it does.
+- The CRAFT-Design wiki's "a failed login never wedges the owner" no longer holds: a fenced write gets `STALE_TERM`,
+  which craft_client takes as "re-login" (above).
 
 ---
 

@@ -822,6 +822,18 @@ TEST(AsyncMutexTest, ADestroyedCancellableWaitIsForgotten) {
     EXPECT_FALSE(mu.locked());
 }
 
+// ...a free mutex too: a lock asked for after the cancel isn't granted (a cleanup stop() cancelled mustn't go on).
+TEST(AsyncMutexTest, AFreeMutexIsNotGrantedAfterACancel) {
+    AsyncMutex mu;
+    Canceller cancel;
+    cancel.cancel();
+
+    auto r = homeblocks::detail::sync_get(mu.lock(cancel));
+
+    EXPECT_FALSE(r.has_value());
+    EXPECT_FALSE(mu.locked());
+}
+
 // A wait that starts after the cancel gives up at once, without queueing.
 TEST(AsyncMutexTest, AWaitAfterACancelGivesUpAtOnce) {
     AsyncMutex mu;

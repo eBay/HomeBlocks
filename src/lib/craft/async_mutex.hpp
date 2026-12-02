@@ -93,6 +93,8 @@ public:
     // lock(), or nullopt if `cancel` ends the wait first (a deadline): the waiter leaves the queue under the mutex's
     // lock, so a hand-off and a cancel never both resume it. One already handed the mutex holds it.
     sisl::async::task< std::optional< Lock > > lock(Canceller& cancel) {
+        // Already cancelled: no lock, even a free one (the caller's deadline or stop() has passed).
+        if (cancel.cancelled()) co_return std::nullopt;
         auto waiter = std::make_shared< Waiter >();
         {
             std::lock_guard lk{mu_};

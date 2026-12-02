@@ -2252,6 +2252,93 @@ TEST_F(CraftLoginTest, AVoterThatDoesNotReplyBacksTheCleanupOff) {
     EXPECT_EQ(cleanups_pending(), 0u);
 }
 
+// The deadline passed by the time the login holds the lock (a hand-off wins over a later cancel): it fences nobody,
+// so it polls nobody and has nothing to abort.
+TEST_F(CraftLoginTest, ALoginPastItsDeadlineAtThePollFencesNobody) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    proposer_.on_ready_check = [this] { expire_login_deadline(); }; // the check after the lock
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(poller_.poll_calls, 0);
+    EXPECT_TRUE(proposer_.proposed.empty());
+    EXPECT_EQ(dev_->fence_term(), 0u);
+}
+
+// The deadline passes during a poll that also fails: timed_out wins over the poll's own error.
+TEST_F(CraftLoginTest, TheDeadlineWinsOverAFailedPoll) {
+    loop_back_proposals();
+    poller_.should_fail = true;
+    poller_.on_poll = [this] { expire_login_deadline(); };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+}
+
+// The deadline passes once the fetch returned: the resolution starts no slot I/O, it aborts.
+TEST_F(CraftLoginTest, TheDeadlineStopsTheResolutionsSlotWrites) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1, {zeros(3), zeros(4)}), holding(2, {zeros(3), zeros(4)})};
+    poller_.on_fetch = [this] { expire_login_deadline(); };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(dev_->last_append_lsn(), 2) << "no slot was journalled past the deadline";
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(aborted(proposer_.proposed[0]));
+}
+
+// The InternalLogin applies after the deadline but before the timer's sweep: still timed_out, the session stands.
+TEST_F(CraftLoginTest, AnInstallPastTheDeadlineBeforeTheSweepTimesOut) {
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1), holding(2)};
+    auto const timeout = HB_DYNAMIC_CONFIG(craft_login_timeout_ms);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_login_timeout_ms = 50; });
+    proposer_.on_commit = [this](sisl::blob const& h, sisl::blob const& k) {
+        if (reinterpret_cast< CraftEntryHeader const* >(h.cbytes())->type == CraftEntryType::InternalLogin)
+            std::this_thread::sleep_for(std::chrono::milliseconds{60});
+        loop_back(proposer_, *dev_, h, k);
+    };
+
+    auto r = do_login(/*client_token=*/42);
+    HB_SETTINGS_FACTORY().modifiable_settings([timeout](auto& s) { s.craft_login_timeout_ms = timeout; });
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
+// A login that lost leadership and whose LoginAborted didn't commit keeps retrying it as a follower (forwarded to the
+// leader): an old leader's poll still in flight can fence a member after the new leader's cleanup looked.
+TEST_F(CraftLoginTest, AFollowerRetriesItsOwnFailedAbort) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})};
+    proposer_.fail = true;
+    ASSERT_FALSE(do_login(/*client_token=*/42).has_value());
+    ASSERT_EQ(dev_->fence_term(), 1u);
+
+    proposer_.leader = false;
+    proposer_.fail = false;
+    dev_->expire_overdue();
+
+    EXPECT_EQ(dev_->aborted_upto(), 1u);
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
 // stop() ends a running cleanup's wait and starts no new one.
 TEST_F(CraftLoginTest, StopEndsARunningCleanupAndStartsNoOther) {
     loop_back_proposals();

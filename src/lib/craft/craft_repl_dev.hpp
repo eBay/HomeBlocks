@@ -1026,8 +1026,10 @@ private:
     // still ack an old-session write to a slot after reporting it lacks it. Set, a fetch with no usable reply fails
     // NO_QUORUM rather than not_supported.
     async_result< PreResolution >
+    // `cancel`, if given, is a login deadline's: once it has fired no further slot is claimed (timed_out).
     pre_resolve_slots(int64_t upto, uint64_t term,
-                      std::optional< std::vector< craft::peer_id_t > > counted_lackers = std::nullopt);
+                      std::optional< std::vector< craft::peer_id_t > > counted_lackers = std::nullopt,
+                      Canceller* cancel = nullptr);
 
     // Login step 1, leader-only: quiesces this member's writes at or below `term` (the latest committed session
     // term), then polls every other member with the same fence and waits for all of them up to the poll timeout.
@@ -1513,6 +1515,10 @@ private:
     shared< sisl::async::value_awaitable< bool > > unfinished_login_idle_;
     std::chrono::steady_clock::time_point unfinished_login_retry_at_{};
     std::shared_ptr< Canceller > unfinished_login_cancel_; // the running cleanup's; stop() cancels it
+    // Guarded by state_mu_: the term of a login of this member's own whose LoginAborted didn't commit, 0 if none.
+    // Retried by the cleanup even once this member no longer leads (propose() forwards it): an old leader's poll still
+    // in flight can fence a member after a new leader's cleanup looked, and only this abort (or a later login) ends it.
+    uint64_t own_abort_pending_{0};
     static constexpr std::chrono::seconds k_unfinished_login_backoff{30};
     // Runs the pending cleanup, if this member leads and can serve, and none is running.
     void try_unfinished_login_cleanup();
