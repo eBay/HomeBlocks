@@ -342,15 +342,21 @@ status HomeBlocksImpl::validate_craft_volume(volume_info const& info) const {
     return ok();
 }
 
-// The CreateVolume entry for `info`, in a ctx that collects its outcome.
-static intrusive< create_volume_ctx > make_create_volume_ctx(volume_info const& info) {
-    auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
-    ctx->hdr_buf_ = sisl::io_blob_safe{static_cast< uint32_t >(sizeof(CraftEntryHeader)), 0};
-    reinterpret_cast< CraftEntryHeader* >(ctx->hdr_buf_.bytes())->type = CraftEntryType::CreateVolume;
-    ctx->key_buf_ =
-        sisl::io_blob_safe{static_cast< uint32_t >(create_volume_key_size(info.members.size(), info.name.size())), 0};
-    serialize_create_volume(ctx->key_buf_.bytes(), info);
-    return ctx;
+static std::vector< uint8_t > create_volume_key(volume_info const& info) {
+    std::vector< uint8_t > key(create_volume_key_size(info.members.size(), info.name.size()));
+    serialize_create_volume(key.data(), info);
+    return key;
+}
+
+// Fails the create waiting under `request_id` with the proposal's final error (final_proposal_error()). Success needs
+// nothing more: the entry's commit here completes the create.
+static sisl::async::task< void > fail_create_on_propose_error(homestore::async_status proposed, volume_id_t id,
+                                                              uint64_t request_id) {
+    auto const r = co_await std::move(proposed);
+    if (r) co_return;
+    if (auto const err = final_proposal_error(r.error())) {
+        create_volume_ctx::complete(proposal_waiters().take(id, request_id), std::unexpected(*err));
+    }
 }
 
 result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
@@ -395,20 +401,20 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
 
     // create_repl_dev returns once the RAFT layer reports this node as the group's leader. For a group id used before
     // in this process (a create retried after its group was destroyed), that layer still holds the old group's leader
-    // flag, so it may not have waited: wait for the leadership itself before proposing. The leadership and the commit
-    // share one deadline.
+    // flag, so it may not have waited: wait for a leader, which a proposal from any member reaches. The election and
+    // the commit share one deadline.
     auto const deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(HB_DYNAMIC_CONFIG(craft_create_volume_timeout_ms));
-    while (!group->is_leader() && std::chrono::steady_clock::now() < deadline) {
+    while (group->get_leader_id().is_nil() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
     // 2. Replicate the volume itself: every member creates its replica when this entry commits.
-    auto ctx = make_create_volume_ctx(info);
+    auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
     auto applied = ctx->done_.get_future();
-    bool propose = group->is_leader();
+    bool propose = !group->get_leader_id().is_nil();
     if (!propose) {
-        LOGE("vol={}: not the leader of its RAFT group in time, CreateVolume not proposed", vol_str);
+        LOGE("vol={}: its RAFT group elected no leader in time, CreateVolume not proposed", vol_str);
         ctx->complete(std::unexpected(std::errc::timed_out));
     }
 #ifdef _PRERELEASE
@@ -418,10 +424,19 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
         propose = false;
     }
 #endif
-    if (propose) { group->async_alloc_write(ctx->hdr_buf_, ctx->key_buf_, sisl::sg_list{}, ctx); }
+    uint64_t request_id = 0;
+    if (propose) {
+        request_id = proposal_waiters().add(id, ctx);
+        auto key = create_volume_key(info);
+        auto const msg = make_craft_message(CraftEntryType::CreateVolume, request_id,
+                                            sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
+        detail::detach(fail_create_on_propose_error(
+            group->propose(sisl::blob{msg.data(), static_cast< uint32_t >(msg.size())}), id, request_id));
+    }
 
     status st = std::unexpected(std::make_error_condition(std::errc::timed_out));
     if (applied.wait_until(deadline) == std::future_status::ready) { st = applied.get(); }
+    proposal_waiters().take(id, request_id);
     if (!st) {
         LOGE("vol={}: CreateVolume did not commit and apply here: {}", vol_str, st.error().message());
         bool rollback = true;

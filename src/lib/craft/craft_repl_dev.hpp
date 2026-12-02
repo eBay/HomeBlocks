@@ -233,8 +233,8 @@ public:
     // Voting members, this one included; learners excluded. The denominator of every quorum decision here.
     // Only the leader's view is complete, and quorum decisions are leader-only.
     virtual std::vector< craft::peer_id_t > voters() const = 0;
-    // Proposes a key-only RAFT entry (no data payload). Completes once the entry has committed and been
-    // dispatched to this member's CraftRaftListener::on_commit, or with an error if replication fails.
+    // Proposes a key-only RAFT entry (no data payload). Completes with the entry's outcome once it has committed and
+    // applied on this member, or with an error if replication fails.
     virtual async_status propose(sisl::blob header, sisl::blob key) = 0;
     // Completes the proposals past their deadline (craft_raft_propose_timeout_ms) with timed_out: their entries may
     // still commit. HomeBlocks calls it every second for each partition's device, on one of its own timer's reactors.
@@ -253,8 +253,8 @@ inline bool is_going_away(homestore::repl_dev const& group) {
         stage == homestore::repl_dev_stage_t::PERMANENT_DESTROYED;
 }
 
-// Wraps a HomeStore repl_dev whose listener is this partition's CraftRaftListener -- that listener is
-// what completes each proposal (on_commit / on_error), so the two must belong to the same repl_dev.
+// Wraps a HomeStore repl_dev whose listener is a CraftGroupListener: it hands each committed entry's outcome to the
+// request that proposed it here (ProposalWaiters). Followers forward their proposals to the leader.
 // replica_id is this member's id: HomeBlocks' our_uuid(), which HomeStore gets from the repl_application.
 // Once the group is going away it answers not leader and no voters: the reaper frees the group's RAFT server
 // repl_dev_cleanup_interval_sec later, while the device (its watchdog's ticks, a resolution resuming from an await)
@@ -310,6 +310,36 @@ private:
     std::vector< std::pair< intrusive< homestore::repl_req_ctx >, clock::time_point > > pending_;
     bool closed_{false};
 };
+
+// The requests proposed on this node and not yet committed, by group and request id (CraftEntryHeader::request_id).
+// The group's listener takes a committed entry's request and completes it with the entry's outcome; the proposer
+// takes it back if the entry never got that far. Process-wide: any proposer to a group, not only its device's, must
+// reach the one listener.
+class ProposalWaiters {
+public:
+    ProposalWaiters();
+    // A fresh request id, never 0, under which `ctx` waits.
+    uint64_t add(homestore::group_id_t const& group, intrusive< homestore::repl_req_ctx > ctx);
+    // The request's ctx, forgotten from now on; null if it isn't waiting here (proposed elsewhere, or already taken).
+    intrusive< homestore::repl_req_ctx > take(homestore::group_id_t const& group, uint64_t request_id);
+    size_t pending() const;
+
+private:
+    mutable std::mutex mu_;
+    std::map< std::pair< homestore::group_id_t, uint64_t >, intrusive< homestore::repl_req_ctx > > waiting_;
+    // Starts at random: an entry this node proposed before a restart can still commit after it, and must not match a
+    // request made since.
+    uint64_t next_id_;
+};
+ProposalWaiters& proposal_waiters();
+
+// The error a proposal fails with when HomeStore fails it with `err`.
+std::error_condition proposal_error(homestore::ReplServiceError err);
+
+// The error a request ends with when repl_dev::propose() fails with `ec`; none while its entry may still commit (a
+// leader stepping down cancels entries it already appended, a forward can fail after the leader appended), and then the
+// entry's commit or rollback here, or the request's deadline, ends it.
+std::optional< std::error_condition > final_proposal_error(std::error_condition const& ec);
 
 #ifdef _PRERELEASE
 // Test seam for proposal completion: the same ctx make_homestore_raft_proposer() hands HomeStore, and its
@@ -863,11 +893,10 @@ private:
                        std::vector< homestore::multi_blk_id > const& blkids,
                        cintrusive< homestore::repl_req_ctx >& ctx) override;
 
-        // Fails this member's own pending proposal (see make_homestore_raft_proposer()).
-        void on_error(homestore::ReplServiceError err, const sisl::blob& header, const sisl::blob& key,
-                      cintrusive< homestore::repl_req_ctx >& ctx) override;
-
         // ── no-ops ────────────────────────────────────────────────────────
+        // repl_dev::propose() reports its failures to its caller, never here.
+        void on_error(homestore::ReplServiceError, const sisl::blob&, const sisl::blob&,
+                      cintrusive< homestore::repl_req_ctx >&) override {}
         bool on_pre_commit(int64_t, const sisl::blob&, const sisl::blob&,
                            cintrusive< homestore::repl_req_ctx >&) override {
             return true;

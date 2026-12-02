@@ -10,7 +10,7 @@ required_conan_version = ">=1.60.0"
 
 class HomeBlocksConan(ConanFile):
     name = "homeblocks"
-    version = "6.0.34"
+    version = "6.0.35"
 
     homepage = "https://github.com/eBay/HomeBlocks"
     description = "Block Store built on HomeStore"
@@ -51,7 +51,7 @@ class HomeBlocksConan(ConanFile):
         self.test_requires("ublkpp/[^0.42]@oss/main")
 
     def requirements(self):
-        self.requires("homestore/[^8.0]@oss/dev", transitive_headers=True)
+        self.requires("homestore/[^8.4]@oss/dev", transitive_headers=True)
         self.requires("iomgr/[^13.0]@oss/dev", transitive_headers=True)
         self.requires("sisl/[^14.9]@oss/dev", transitive_headers=True)
         self.requires("craft_client/[^0.6]@oss/dev", transitive_headers=True) # the extracted CRAFT wire + client + reference

@@ -215,6 +215,9 @@ public:
 
     bool need_timeline_consistency() const override { return tl_consistency_; }
 
+    // Every CRAFT entry is proposed through repl_dev::propose(), so a member that isn't the leader can propose too.
+    bool need_auto_forwarding() const override { return hb_->is_craft(); }
+
     // this will be called by homestore when create_repl_dev is called;
     std::shared_ptr< homestore::repl_dev_listener > create_repl_dev_listener(homestore::group_id_t group_id) override {
         if (hb_->is_craft()) {
