@@ -835,7 +835,7 @@ TEST_F(CraftVolumeMultiTest, AMemberThatMissedTheDeletePurgesItsCopy) {
 
     if (me() == 2) {
         g_helper->start();
-        auto const ids = hb()->partition_ids();
+        auto const ids = hb()->partition_ids().value();
         EXPECT_NE(std::ranges::find(ids, id), ids.end()) << "its peers left the group, it didn't";
         EXPECT_TRUE(hb()->get_volume(id));
 
@@ -845,9 +845,57 @@ TEST_F(CraftVolumeMultiTest, AMemberThatMissedTheDeletePurgesItsCopy) {
         g_helper->restart();
         EXPECT_FALSE(hb()->get_volume(id));
         EXPECT_EQ(group(id), nullptr);
-        auto const after = hb()->partition_ids();
+        auto const after = hb()->partition_ids().value();
         EXPECT_EQ(std::ranges::find(after, id), after.end());
     }
+    ASSERT_TRUE(sync());
+}
+
+// A delete without a quorum times out, and nothing is deleted yet. Its entry stays in the leader's log and usually
+// commits once the quorum is back (a member elected leader before it caught up would drop it). OM resends a delete that
+// timed out: the resend answers not found (the first one committed) or deletes the partition itself. Either way every
+// member ends without the group and its replica.
+TEST_F(CraftVolumeMultiTest, ADeleteWithoutAQuorumTimesOutAndAResendCompletesIt) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(19);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(19)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+
+    if (me() != 0) { g_helper->stop(); }
+    ASSERT_TRUE(sync());
+
+    if (me() == 0) {
+        ASSERT_TRUE(group(id)->is_leader());
+        auto const timeout_ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
+        HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 1000; });
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        HB_SETTINGS_FACTORY().modifiable_settings(
+            [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
+        ASSERT_FALSE(deleted);
+        EXPECT_EQ(deleted.error(), std::make_error_condition(std::errc::timed_out)) << deleted.error().message();
+        EXPECT_TRUE(hb()->get_volume(id)) << "nothing deleted yet";
+        EXPECT_FALSE(is_going_away(*group(id)));
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() != 0) { g_helper->start(); }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        status resent;
+        EXPECT_TRUE(wait_until([&id, &resent] {
+            resent = homeblocks::detail::sync_get(hb()->remove_volume(id));
+            return resent || resent.error() == make_error_condition(volume_error::UNKNOWN_VOLUME);
+        })) << resent.error().message();
+    }
+    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
     ASSERT_TRUE(sync());
 }
 

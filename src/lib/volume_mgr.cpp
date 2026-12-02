@@ -624,6 +624,14 @@ static sisl::async::task< void > fail_create_on_propose_error(homestore::async_s
 // Proposes DeleteVolume to volume `id`'s group and waits, at most craft_raft_propose_timeout_ms, for it to commit and
 // apply here. Blocks: never on a reactor.
 static status propose_delete(shared< homestore::repl_dev > const& group, volume_id_t const& id) {
+    // A proposal reaches the leader from any member, but there must be one: a group still electing (just formed, or
+    // just restarted) refuses it NOT_LEADER at once. Wait for one; the election and the commit share one deadline.
+    auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (group->get_leader_id().is_nil() && !is_going_away(*group) &&
+           (ms == 0 || std::chrono::steady_clock::now() < deadline)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
     auto applied = ctx->done_.get_future();
     auto const request_id = proposal_waiters().add(id, ctx);
@@ -635,9 +643,9 @@ static status propose_delete(shared< homestore::repl_dev > const& group, volume_
         request_id));
 
     status st = std::unexpected(std::make_error_condition(std::errc::timed_out));
-    if (auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms); ms == 0) {
+    if (ms == 0) {
         st = applied.get();
-    } else if (applied.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
+    } else if (applied.wait_until(deadline) == std::future_status::ready) {
         st = applied.get();
     }
     proposal_waiters().take(id, request_id);
@@ -749,8 +757,10 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
 void HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
     if (!group || is_going_away(**group)) { return; } // gone, or already on its way out
-    if (auto const st = propose_delete(*group, id); !st) {
+    // Failed while another delete of the group applied here: it goes all the same.
+    if (auto const st = propose_delete(*group, id); !st && !is_going_away(**group)) {
         LOGE("vol={}: failed to delete its RAFT group: {}", boost::uuids::to_string(id), st.error().message());
+        COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
     }
 }
 
@@ -1029,10 +1039,21 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
         LOGI("vol={}: not here, or already deleted", id_str);
         return std::unexpected(volume_error::UNKNOWN_VOLUME);
     }
+#ifdef _PRERELEASE
+    // Holds the delete between its check and its proposal, for a test to delete the partition meanwhile.
+    if (auto const ms = iomgr_flip::instance()->get_test_flip< long >("craft_delete_volume_delay_ms")) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{*ms});
+    }
+#endif
 
     auto const st = propose_delete(*group, id);
     if (st) {
         LOGI("vol={}: deleted: committed in its RAFT group, each member's replica goes as the group is reaped", id_str);
+    } else if (is_going_away(**group)) {
+        // Another delete (or a purge) of the partition applied here first, and HomeStore refused this one's proposal
+        // to a group on its way out (OFFLINE); or this one applied just past its deadline. Deleted either way.
+        LOGI("vol={}: deleted meanwhile: {}", id_str, st.error().message());
+        return std::unexpected(volume_error::UNKNOWN_VOLUME);
     } else {
         LOGE("vol={}: DeleteVolume did not commit and apply here: {}", id_str, st.error().message());
     }
@@ -1051,14 +1072,22 @@ void HomeBlocksImpl::on_delete_volume_commit(volume_id_t const& id, int64_t lsn,
         create_volume_ctx::complete(ctx, std::unexpected(volume_error::INVALID_ENTRY));
         return;
     }
-    if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
-        LOGE("vol={} lsn={}: failed to leave its RAFT group: {}", id_str, lsn, left.error().message());
-        COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
-        create_volume_ctx::complete(ctx, std::unexpected(left.error()));
+    // A second DeleteVolume of the group (two deletes appended before the first committed) finds it left already.
+    if (auto const group = homestore::hs()->repl_service().get_repl_dev(id); group && is_going_away(**group)) {
+        LOGI("vol={} lsn={}: deleted already, this member has left its RAFT group", id_str, lsn);
+        create_volume_ctx::complete(ctx, ok());
         return;
     }
-    LOGI("vol={} lsn={}: deleted, this member left its RAFT group", id_str, lsn);
-    COUNTER_INCREMENT(metrics_, craft_partitions_deleted, 1);
+    // The delete committed whatever happens here: the other members leave. A member that fails to leave (HomeStore 8.4
+    // never fails it) keeps the group, counted, until a purge: its proposer's delete still succeeded.
+    if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
+        LOGE("vol={} lsn={}: deleted, but this member failed to leave its RAFT group: {}", id_str, lsn,
+             left.error().message());
+        COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
+    } else {
+        LOGI("vol={} lsn={}: deleted, this member left its RAFT group", id_str, lsn);
+        COUNTER_INCREMENT(metrics_, craft_partitions_deleted, 1);
+    }
     create_volume_ctx::complete(ctx, ok());
 }
 
@@ -1309,33 +1338,29 @@ std::vector< volume_id_t > HomeBlocksImpl::volume_ids() const {
     return vol_ids;
 }
 
-std::vector< volume_id_t > HomeBlocksImpl::partition_ids() const {
+result< std::vector< volume_id_t > > HomeBlocksImpl::partition_ids() const {
     // Counted like a create: a shutdown either waits for this listing or is seen by it, before it touches HomeStore.
+    // Seen, it can't list the groups: no list rather than a partial one.
     struct ListRef {
         HomeBlocksImpl const& hb;
         ~ListRef() { hb.dec_ref(); }
     };
     inc_ref();
     ListRef const ref{*this};
+    if (!is_craft() || is_shutting_down()) { return std::unexpected(std::errc::operation_not_supported); }
     // The groups first, then vol_lock_: never call into HomeStore while holding it. A partition whose group is going
     // away is being dropped here, its replica with it.
     std::set< volume_id_t > ids, dropped;
-    if (is_craft() && !is_shutting_down()) {
-        homestore::hs()->repl_service().iterate_repl_devs([&ids, &dropped](cshared< homestore::repl_dev >& rd) {
-            (is_going_away(*rd) ? dropped : ids).insert(rd->group_id());
-        });
-    }
+    homestore::hs()->repl_service().iterate_repl_devs([&ids, &dropped](cshared< homestore::repl_dev >& rd) {
+        (is_going_away(*rd) ? dropped : ids).insert(rd->group_id());
+    });
     auto lg = std::shared_lock(vol_lock_);
     for (auto const& [id, vol] : vol_map_) {
         if (!vol->is_destroying() && !dropped.contains(id)) { ids.insert(id); }
     }
-    return {ids.begin(), ids.end()};
+    return std::vector< volume_id_t >{ids.begin(), ids.end()};
 }
 
-// Leaves the group here only, as the apply of a DeleteVolume does on every member: no RAFT round, so it works for a
-// member its peers left behind (they deleted the partition, or moved it away, while it was down), which can no longer
-// reach a quorum. The reaper then destroys the group and on_destroy() removes the replica; a replica whose group is
-// already gone is removed at once.
 async_status HomeBlocksImpl::purge_volume(volume_id_t const& id) {
     // Counted like a create: a shutdown either waits for this purge or is seen by it, before it touches HomeStore.
     struct PurgeRef {
@@ -1349,27 +1374,41 @@ async_status HomeBlocksImpl::purge_volume(volume_id_t const& id) {
              boost::uuids::to_string(id));
         co_return std::unexpected(std::errc::operation_not_supported);
     }
+    // Leaving writes the group's superblock: on a thread of its own, as a delete's proposal, never on the caller's.
+    auto done = std::make_shared< sisl::async::value_awaitable< status > >();
+    std::thread([self = shared_from_this(), id, done]() { done->complete(self->purge_craft_volume(id)); }).detach();
+    co_return co_await *done;
+}
+
+// Leaves the group here only, as the apply of a DeleteVolume does on every member: no RAFT round, so it works for a
+// member its peers left behind (they deleted the partition, or moved it away, while it was down), which can no longer
+// reach a quorum. The reaper then destroys the group and on_destroy() removes the replica; a replica whose group is
+// already gone is removed at once.
+status HomeBlocksImpl::purge_craft_volume(volume_id_t const& id) {
+    auto const id_str = boost::uuids::to_string(id);
     {
         auto lg = std::scoped_lock(vol_lock_);
-        if (creating_vols_.contains(id)) { co_return std::unexpected(std::errc::operation_in_progress); }
+        if (creating_vols_.contains(id)) { return std::unexpected(std::errc::operation_in_progress); }
     }
     if (auto const group = homestore::hs()->repl_service().get_repl_dev(id)) {
-        if (!is_going_away(**group)) {
-            if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
-                LOGE("vol={}: failed to leave its RAFT group: {}", boost::uuids::to_string(id), left.error().message());
-                COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
-                co_return std::unexpected(left.error());
-            }
-            COUNTER_INCREMENT(metrics_, craft_partitions_purged, 1);
+        if (is_going_away(**group)) {
+            LOGI("vol={}: purged already: its RAFT group is on its way out", id_str);
+            return ok();
         }
-        LOGI("vol={}: purged here: this member left its RAFT group", boost::uuids::to_string(id));
-        co_return ok();
+        if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
+            LOGE("vol={}: failed to leave its RAFT group: {}", id_str, left.error().message());
+            COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
+            return std::unexpected(left.error());
+        }
+        LOGI("vol={}: purged here: this member left its RAFT group", id_str);
+        COUNTER_INCREMENT(metrics_, craft_partitions_purged, 1);
+        return ok();
     }
-    if (!get_volume(id)) { co_return std::unexpected(volume_error::UNKNOWN_VOLUME); }
-    if (!start_volume_removal(id)) { co_return std::unexpected(std::errc::operation_not_supported); }
-    LOGI("vol={}: purged here: its replica, without a RAFT group, is being removed", boost::uuids::to_string(id));
+    if (!get_volume(id)) { return std::unexpected(volume_error::UNKNOWN_VOLUME); }
+    if (!start_volume_removal(id)) { return std::unexpected(std::errc::operation_not_supported); }
+    LOGI("vol={}: purged here: its replica, without a RAFT group, is being removed", id_str);
     COUNTER_INCREMENT(metrics_, craft_partitions_purged, 1);
-    co_return ok();
+    return ok();
 }
 
 // ======================= public data-plane: free functions over a volume_handle =======================

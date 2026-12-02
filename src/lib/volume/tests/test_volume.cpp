@@ -93,14 +93,6 @@ public:
             return !vol || (*vol)->is_destroying();
         });
     }
-
-    // Whether a volume can be deleted now. A CRAFT volume's delete goes through its RAFT group, which needs a leader:
-    // after a restart, once this node, its only member, won its election.
-    static bool deletable(volume_id_t const& id) {
-        if (!craft()) { return true; }
-        auto const rd = homestore::hs()->repl_service().get_repl_dev(id);
-        return rd && (*rd)->is_leader();
-    }
 };
 
 #ifdef _PRERELEASE
@@ -304,6 +296,25 @@ TEST_F(VolumeTest, ALegacyVolumeHasNoExposure) {
     ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
 }
 
+// This instance runs legacy volumes, which aren't partitions: partition_ids() and purge_volume() are CRAFT's and
+// refuse, and the volume is untouched.
+TEST_F(VolumeTest, PartitionCallsInLegacyMode) {
+    if (craft()) { GTEST_SKIP() << "a legacy-mode case"; }
+    auto hb = g_helper->inst();
+    auto vinfo = gen_vol_info(0);
+    auto const id = vinfo.id;
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb->create_volume(std::move(vinfo))));
+    auto const listed = hb->partition_ids();
+    ASSERT_FALSE(listed);
+    EXPECT_EQ(listed.error(), std::errc::operation_not_supported);
+    auto const purged = homeblocks::detail::sync_get(hb->purge_volume(id));
+    ASSERT_FALSE(purged);
+    EXPECT_EQ(purged.error(), std::errc::operation_not_supported);
+    EXPECT_TRUE(hb->get_volume(id)) << "untouched";
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb->remove_volume(id)));
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}));
+}
+
 TEST_F(VolumeTest, CreateVolumeThenRecover) {
     std::vector< volume_id_t > vol_ids;
     {
@@ -343,7 +354,6 @@ TEST_F(VolumeTest, CreateVolumeThenRecover) {
         auto hb = g_helper->inst();
         auto vol_mgr = hb;
         for (const auto& id : vol_ids) {
-            ASSERT_TRUE(wait_until([&id] { return deletable(id); }));
             auto ret = homeblocks::detail::sync_get(vol_mgr->remove_volume(id));
             ASSERT_TRUE(ret);
             // verify the volume is not there
@@ -518,7 +528,8 @@ TEST_F(VolumeTest, DestroyVolumeAfterIndexCrashRecovery) {
 
 TEST_F(VolumeTest, ShutdownWithBackedOffRemoveVol) {
     // A remove that finds IO outstanding marks the volume DESTROYING and backs off, leaving the destroy to the reaper.
-    // Shutdown starting before the reaper gets to it must not wait for that destroy: it resumes on the next boot.
+    // Shutdown starting before the reaper gets to it must not wait for that destroy: it resumes on the next boot. In
+    // CRAFT mode the remove is the replica's, which starts as HomeStore's reaper destroys the deleted group.
     auto vinfo = gen_vol_info(0);
     auto const id = vinfo.id;
     volume_handle vol_ptr;
@@ -544,6 +555,17 @@ TEST_F(VolumeTest, ShutdownWithBackedOffRemoveVol) {
     while (!hb_impl->is_shutting_down()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    // Meanwhile the control calls refuse: the node can't serve them, nor list what it holds.
+    auto const refused = std::make_error_condition(std::errc::operation_not_supported);
+    auto const removed = homeblocks::detail::sync_get(hb_impl->remove_volume(id));
+    EXPECT_FALSE(removed);
+    if (!removed) { EXPECT_EQ(removed.error(), refused); }
+    auto const purged = homeblocks::detail::sync_get(hb_impl->purge_volume(id));
+    EXPECT_FALSE(purged);
+    if (!purged) { EXPECT_EQ(purged.error(), refused); }
+    auto const listed = hb_impl->partition_ids();
+    EXPECT_FALSE(listed);
+    if (!listed) { EXPECT_EQ(listed.error(), refused); }
     vol_ptr->dec_ref();
     vol_ptr.reset();
 

@@ -75,13 +75,15 @@ public:
                          "RAFT leaderships this node handed to another member, having no replica of the volume");
         REGISTER_COUNTER(craft_recoveries_failed,
                          "CRAFT partitions whose recovery at restart failed: faulted, they refuse I/O until replaced");
-        REGISTER_COUNTER(craft_partitions_deleted,
-                         "CRAFT partitions this node left as their DeleteVolume applied here; each replica goes as its "
-                         "group is reaped");
+        REGISTER_COUNTER(
+            craft_partitions_deleted,
+            "CRAFT partitions this node left as their DeleteVolume applied here (deletes, and failed creates' "
+            "rollbacks); each replica goes as its group is reaped");
         REGISTER_COUNTER(craft_partitions_purged, "CRAFT partitions purge_volume dropped here, without a RAFT round");
-        REGISTER_COUNTER(craft_partition_teardowns_failed,
-                         "CRAFT partitions this node failed to leave, or whose replica it couldn't start removing as "
-                         "their group went: purge_volume retries either");
+        REGISTER_COUNTER(
+            craft_partition_teardowns_failed,
+            "CRAFT partitions this node failed to leave or to roll back, or whose replica it couldn't start "
+            "removing as their group went: purge_volume retries each");
         register_me_to_farm();
     }
     ~HomeBlocksMetrics() { deregister_me_from_farm(); }
@@ -218,7 +220,7 @@ public:
 
     [[nodiscard]] result< volume_stats > get_stats(volume_id_t id) const final;
     std::vector< volume_id_t > volume_ids() const final;
-    std::vector< volume_id_t > partition_ids() const final;
+    [[nodiscard]] result< std::vector< volume_id_t > > partition_ids() const final;
     [[nodiscard]] async_status purge_volume(volume_id_t const& id) final;
 
     [[nodiscard]] async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) final;
@@ -389,6 +391,7 @@ private:
     // then for the apply here), so it runs on a thread of its own, never on a reactor.
     async_status remove_craft_volume(volume_id_t id);
     status delete_craft_volume(volume_id_t const& id);
+    status purge_craft_volume(volume_id_t const& id);
     // The group this thread's create_repl_dev forms, and whether that call made it rather than was handed one a peer's
     // join installed: nuraft_mesg instantiates a group once, on the thread whose create or join won.
     struct craft_group_forming {

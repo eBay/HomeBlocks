@@ -389,7 +389,8 @@ partition runs on the other two until a partition move replaces it (see [Members
 replica](#members-without-a-replica)).
 
 If a create that formed the group fails, or nothing commits within `craft_create_volume_timeout_ms` (default 30s), it
-destroys the group again: a member that already created its replica removes it when the group is destroyed. The page
+deletes the group again (a `DeleteVolume`, see [Deleting a partition](#deleting-a-partition)): a member that already
+created its replica removes it when the group is destroyed. The page
 size must be 4096, the node's data block size, the volume size a positive multiple of it, the name at most 99 bytes
 without NUL, and the id `craft_volume_id(name)`; otherwise the create fails with `invalid_argument`. Retrying a create
 that succeeded (same id, size, page size and name) returns the volume; any other create with that id fails with
@@ -464,23 +465,28 @@ RAFT group, forwarded to the leader when this member doesn't lead, and returns o
 here. Every member leaves the group as it applies the entry, so the partition's CRAFT ops are refused from then on;
 HomeStore's reaper destroys the group a minute later (`repl_dev_cleanup_interval_sec`), and each member's replica and
 state record go with it. A partition this node doesn't know, or one already deleted here, answers
-`volume_error::UNKNOWN_VOLUME`. A delete that finds a create of the same volume running here waits for it first. Until
-the group has a leader (right after a restart, say), the delete answers `NOT_LEADER`, as any proposal does.
+`volume_error::UNKNOWN_VOLUME`; so does a delete that another delete of the partition beat to it. A delete that finds a
+create of the same volume running here waits for it first. A group still electing its leader (right after a restart,
+say) gets one before the delete proposes: the election and the commit share the deadline `craft_raft_propose_timeout_ms`
+(10 s), past which the delete answers `timed_out`. Its entry may still commit, and resending it is safe.
 
 A failed create's rollback deletes its group the same way, from whichever member the create ran on.
 
 A member that was down while its partition was deleted, or moved away, comes back to a group its peers have left:
 nobody answers it, and it keeps the group and its replica. `partition_ids()` lists every partition the node holds, its
-groups without a replica here included, those being deleted excluded: what OM compares with the partitions it assigns
-to the node. `purge_volume(id)` drops one here only: the member leaves the group without a RAFT round, needing neither a
-quorum nor a leader, and its replica goes as the group is reaped. On a partition that is still alive it takes the member
-out of the group, so it is for OM to decide. A purge answers `volume_error::UNKNOWN_VOLUME` when the node holds neither
-the group nor a replica, and `operation_in_progress` while a create of the partition runs here.
+groups without a replica here included, but those whose delete or purge already applied here (one still in flight is
+listed): what OM compares with the partitions it assigns to the node. It answers `operation_not_supported` rather than
+a list in legacy mode, and while the node shuts down, when it couldn't list the groups: a partial list would show
+partitions as lost. `purge_volume(id)` drops one here only: the member leaves the group without a RAFT round, needing
+neither a quorum nor a leader, and its replica goes as the group is reaped. On a partition that is still alive it takes
+the member out of the group for good (the group goes on one member short; a partition whose other members are gone is
+lost), so it is for OM to decide. A purge answers `volume_error::UNKNOWN_VOLUME` when the node holds neither the group
+nor a replica, and `operation_in_progress` while a create of the partition runs here.
 
 The counters `craft_partitions_deleted` and `craft_partitions_purged` count the partitions this node left through a
-`DeleteVolume` and through a purge; `craft_partition_teardowns_failed` those it failed to leave, or whose replica it
-couldn't start removing as their group went. A purge retries either; a restart also removes a replica whose group is
-gone.
+`DeleteVolume` (deletes, and failed creates' rollbacks) and through a purge; `craft_partition_teardowns_failed` those it
+failed to leave or to roll back, or whose replica it couldn't start removing as their group went. A purge retries each;
+a restart also removes a replica whose group is gone.
 
 ### Snapshots and member changes
 
