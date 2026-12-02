@@ -244,8 +244,10 @@ async_status async_unmap(volume_handle const& vol, uint64_t addr, uint64_t len);
 // (HomeBlocks #198).
 [[nodiscard]] async_result< craft::LoginResult > login(volume_handle const& vol, uint64_t client_token);
 
-// Explicit session teardown. Term-fenced; leader propagates InternalLogout to all live replicas so
-// subsequent IOs from the old client fail with STALE_TERM. Returns NOT_LEADER on a follower.
+// Explicit session teardown. Term-fenced; the leader commits an InternalLogout, which marks "no active client" on every
+// replica and clears the client token, so later IO from the old client fails with STALE_TERM. The term is kept, because
+// terms only increase: the next login takes a higher one. NOT_LEADER on a follower; device_or_resource_busy while a
+// login runs on the leader (retry).
 [[nodiscard]] async_status logout(volume_handle const& vol, craft::client_hdr hdr);
 
 // Append one client-assigned write at slot `dlsn`. `addr`/`len` are BYTE offset/length and must be

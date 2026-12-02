@@ -2688,30 +2688,120 @@ TEST_F(CraftRaftEntriesTest, TheFenceAndAbortsSurviveARestart) {
     EXPECT_EQ(dev_->aborted_upto(), 2u);
 }
 
+std::vector< uint8_t > make_internal_logout_key(uint64_t client_token, uint64_t term) {
+    std::vector< uint8_t > buf(sizeof(InternalLogoutPayload));
+    serialize_internal_logout(buf.data(), client_token, term);
+    return buf;
+}
+
+TEST(InternalLogoutCodecTest, RoundTripsAndRejectsMalformedKeys) {
+    auto buf = make_internal_logout_key(/*client_token=*/42, /*term=*/5);
+    EXPECT_EQ(buf[0], InternalLogoutPayload::VERSION);
+    auto const out = parse_internal_logout(as_blob(buf));
+    ASSERT_TRUE(out);
+    EXPECT_EQ(out->client_token, 42u);
+    EXPECT_EQ(out->term, 5u);
+
+    auto truncated = std::vector< uint8_t >(buf.begin(), buf.end() - 1);
+    EXPECT_FALSE(parse_internal_logout(as_blob(truncated)));
+    auto other = buf;
+    other[0] = InternalLogoutPayload::VERSION + 1;
+    EXPECT_FALSE(parse_internal_logout(as_blob(other)));
+    auto zero = make_internal_logout_key(42, /*term=*/0);
+    EXPECT_FALSE(parse_internal_logout(as_blob(zero)));
+}
+
+// Committed, it ends the session: no active client, the token cleared, the term kept. The next login goes above it
+// and admits a client again.
+TEST_F(CraftRaftEntriesTest, InternalLogoutEndsTheSessionAndKeepsTheTerm) {
+    commit(1, make_header(CraftEntryType::InternalLogin), make_internal_login_key(7, /*term=*/1, /*rs=*/-1));
+    commit(2, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(7, /*term=*/1));
+    EXPECT_TRUE(dev_->logged_out());
+    EXPECT_EQ(dev_->term(), 1u);
+    EXPECT_EQ(dev_->client_token(), 0u);
+
+    commit(3, make_header(CraftEntryType::InternalLogin), make_internal_login_key(8, /*term=*/2, /*rs=*/-1));
+    EXPECT_FALSE(dev_->logged_out());
+    EXPECT_EQ(dev_->term(), 2u);
+    EXPECT_EQ(dev_->client_token(), 8u);
+}
+
+// One that commits behind a newer login names a session already replaced: rejected, the newer session goes on.
+TEST_F(CraftRaftEntriesTest, InternalLogoutForAReplacedSessionIsRejected) {
+    commit(1, make_header(CraftEntryType::InternalLogin), make_internal_login_key(7, /*term=*/1, /*rs=*/-1));
+    commit(2, make_header(CraftEntryType::InternalLogin), make_internal_login_key(8, /*term=*/2, /*rs=*/-1));
+    auto hdr = make_header(CraftEntryType::InternalLogout);
+    auto key = make_internal_logout_key(7, /*term=*/1);
+    auto const ctx = make_test_proposal_ctx();
+
+    dev_->raft_listener().on_commit(3, as_blob(hdr), as_blob(key), {}, ctx);
+
+    auto const outcome = take_test_proposal_outcome(ctx);
+    ASSERT_TRUE(outcome.has_value());
+    ASSERT_FALSE(outcome->has_value());
+    EXPECT_EQ(outcome->error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    EXPECT_FALSE(dev_->logged_out());
+    EXPECT_EQ(dev_->term(), 2u);
+}
+
+// The logout survives a restart, because its entry may be compacted out of the RAFT log.
+TEST_F(CraftRaftEntriesTest, ALogoutSurvivesARestart) {
+    auto* store = with_store();
+    commit(1, make_header(CraftEntryType::InternalLogin), make_internal_login_key(7, /*term=*/1, /*rs=*/-1));
+    commit(2, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(7, /*term=*/1));
+    ASSERT_TRUE(store->saved);
+    EXPECT_TRUE(store->saved->logged_out);
+
+    restart(*store->saved, {});
+
+    EXPECT_TRUE(dev_->logged_out());
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
 // ── codec ──
 
-// v4 carries the fence and aborted_upto; a v3 image (without them) still decodes, with both 0.
-TEST(CraftDurableStateCodec, CarriesTheFenceAndDecodesAV3Image) {
+// v5 carries logged_out; a v4 image (without it) decodes with it false, and a v3 image (without the fence and
+// aborted_upto either) with all three cleared, because neither existed when it was written.
+TEST(CraftDurableStateCodec, CarriesTheFenceAndLogoutAndDecodesOlderImages) {
     auto s = sample_state();
     s.fence_term = 4;
     s.aborted_upto = 3;
-    auto const v4 = encode_durable_state(s);
+    s.logged_out = true;
+    auto const v5 = encode_durable_state(s);
+    auto const d5 = decode_durable_state(v5.data(), v5.size());
+    ASSERT_TRUE(d5);
+    EXPECT_EQ(*d5, s);
+
+    constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
+    constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
+    auto const with_version = [](std::vector< uint8_t > img, uint32_t version) {
+        std::memcpy(img.data() + 8, &version, sizeof(version));
+        return img;
+    };
+    // v4: the header without logged_out.
+    std::vector< uint8_t > v4(v5.begin(), v5.begin() + k_v4_header);
+    v4.insert(v4.end(), v5.begin() + k_v4_header + 1, v5.end());
+    v4 = with_version(std::move(v4), 4);
     auto const d4 = decode_durable_state(v4.data(), v4.size());
     ASSERT_TRUE(d4);
-    EXPECT_EQ(*d4, s);
+    auto expected = s;
+    expected.logged_out = false;
+    EXPECT_EQ(*d4, expected);
 
-    // v3: the header without its last two fields, version 3.
-    constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
-    std::vector< uint8_t > v3(v4.begin(), v4.begin() + k_v3_header);
-    v3.insert(v3.end(), v4.begin() + k_v3_header + 2 * sizeof(uint64_t), v4.end());
-    uint32_t const three = 3;
-    std::memcpy(v3.data() + 8, &three, sizeof(three));
+    // v3: without the fence and aborted_upto too.
+    std::vector< uint8_t > v3(v5.begin(), v5.begin() + k_v3_header);
+    v3.insert(v3.end(), v5.begin() + k_v4_header + 1, v5.end());
+    v3 = with_version(std::move(v3), 3);
     auto const d3 = decode_durable_state(v3.data(), v3.size());
     ASSERT_TRUE(d3);
-    auto expected = s;
     expected.fence_term = 0;
     expected.aborted_upto = 0;
     EXPECT_EQ(*d3, expected);
+
+    // logged_out is a bool: any other byte is a malformed image.
+    auto bad = v5;
+    bad[k_v4_header] = 2;
+    EXPECT_FALSE(decode_durable_state(bad.data(), bad.size()));
 }
 
 TEST(CraftDurableStateCodec, RoundTrips) {

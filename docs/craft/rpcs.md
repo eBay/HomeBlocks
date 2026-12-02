@@ -189,8 +189,8 @@ Response: { status: Status }
 ```
 
 Explicit session teardown. Term-fenced (`hdr.term` must match the session term). The leader commits an
-`InternalLogout` RAFT entry (#11); once it applies, subsequent IOs from the old client fail with
-`STALE_TERM`. A follower replies `NOT_LEADER`.
+`InternalLogout` RAFT entry (#11); once it commits, subsequent IOs from the old client fail with
+`STALE_TERM`. The term is kept. A follower replies `NOT_LEADER`; a leader running a login replies busy.
 
 HomeBlocks handler: `CraftReplDev::logout()`
 
@@ -381,12 +381,14 @@ and its proposer gets `STALE_TERM`: RAFT orders the two, and exactly one outcome
 ### 11. InternalLogout (RAFT proposal, from leader)
 
 ```
-RAFT entry payload: not yet specified (S10)
+RAFT entry payload: { version, client_token, term }   (CraftEntryType::InternalLogout = 8; 4 is reserved for the snapshot retention entries)
 ```
 
 Records logout or lease expiry: proposed by the leader on an explicit **Logout** (#6), or once the
-watchdog lease has lapsed. On apply each replica marks "no active client" and clears the session
-(`client_token`, `term`), so IO from the old client fails with `STALE_TERM`. A committed logout is what
+watchdog lease has lapsed (S10). At commit, in log order, each replica marks "no active client" and clears
+`client_token`, so IO from the old client fails with `STALE_TERM`. The `term` is kept, because terms only increase
+(the next login takes a higher one). One for a session a committed login already replaced is rejected
+(`STALE_TERM`). A committed logout is what
 authorizes the leader to act as the stand-in client for detached recovery; it yields on the next
 committed `InternalLogin`.
 

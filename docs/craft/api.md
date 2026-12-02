@@ -151,7 +151,7 @@ As implemented (S7 PR 9, SDSTOR-22893; PR 10, SDSTOR-22910):
   benefits if it keeps going: its own re-login (or, once craft_client does it, the automatic one) succeeds.
 - Where this still departs from [resync.md](resync.md) §4.6 (in #198): no unfenced pre-sync phase (the fenced poll
   runs first), and a failed final round fails the login (the client retries) rather than being repeated. A
-  follower answers with the `term = 0` redirect, not a `NOT_LEADER` error (C1, dropped). Logout is PR 11.
+  follower answers with the `term = 0` redirect, not a `NOT_LEADER` error (C1, dropped). Logout is PR 11 (below).
 - A poll isn't tied to its leader's RAFT term: a poll from a leader that has since crashed, delivered after the next
   leader's cleanup looked, fences its member with nobody left to abort it, until the next login. A login whose own
   `LoginAborted` didn't commit keeps retrying it, as a follower too (the proposal is forwarded), until that abort
@@ -221,10 +221,18 @@ misalignment.
 async_status logout(volume_handle const& vol, client_hdr hdr);
 ```
 
-Explicit session teardown. Term-fenced (`hdr.term` must match the session term). The leader commits an
-`InternalLogout` entry, which clears `client_token` and `term` on all live replicas; subsequent IOs from
-the old client fail with `craft_error::STALE_TERM`. Returns `craft_error::NOT_LEADER` on a follower.
+Explicit session teardown. Term-fenced (`hdr.term` must be the current session, not already logged out, else
+`craft_error::STALE_TERM`). The leader commits an `InternalLogout` entry, which at commit, in log order, marks "no
+active client" on every replica and clears `client_token`. Subsequent IO from the old client (write, read,
+keep_alive, Resolve) fails with `craft_error::STALE_TERM`, and the watchdog runs no rounds.
 
+- The term is kept (C3), because terms only increase: the next login takes a higher one, and a cleared term could be
+  reused. The flag and the cleared token are persisted, because the entry may be compacted out of the RAFT log.
+- `craft_error::NOT_LEADER` on a follower; `std::errc::device_or_resource_busy` while a login runs on the leader,
+  because that login replaces the session the logout names (retry).
+- No final `SyncRSCommitLSN`: settling a detached volume is the leader stand-in's (S10), which a committed logout
+  authorizes. Lease expiry (a logout the watchdog proposes) is S10 too.
+- A logout whose first try committed but timed out succeeds when retried with the same term.
 ---
 
 ### `keep_alive`

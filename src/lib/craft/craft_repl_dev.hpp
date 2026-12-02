@@ -429,6 +429,10 @@ struct CraftDurableState {
     // restart must not lift a fence, and an aborted term must never be reused.
     uint64_t fence_term{0};
     uint64_t aborted_upto{0};
+    // A committed InternalLogout ended the session at `term` (CraftReplDev::logged_out_). Persisted, because the
+    // logout's RAFT entry may be compacted away once a checkpoint covers it, and a restart must not admit the old client
+    // again.
+    bool logged_out{false};
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -572,8 +576,10 @@ public:
     // completes into its frame. Its waits end by themselves or through its deadline, which completes them.
     async_result< craft::LoginResult > login(uint64_t client_token);
 
-    // Explicit end of session. Term-fenced; the leader propagates InternalLogout so subsequent IO at the old term
-    // is rejected STALE_TERM. craft_error::NOT_LEADER on a follower.
+    // Explicit end of session. Term-fenced (hdr.term must be the current, not logged-out session, else STALE_TERM).
+    // The leader proposes InternalLogout, which at commit marks "no active client" on every member and clears the
+    // client token; the term is kept, because terms only increase and the next login must go above it. IO at that term
+    // is then STALE_TERM. craft_error::NOT_LEADER on a follower, device_or_resource_busy while a login runs here.
     async_status logout(craft::client_hdr hdr);
 
     // Append data at the client-assigned dLSN. Zero-copy; does NOT apply to the LBA index (hdr.commit_lsn drives
@@ -857,6 +863,11 @@ public:
     AsyncMutex& watermark_mutex() { return watermark_mu_; }
 
     // Ends the unfinished-login cleanup's backoff, as if it had passed: the timer's next call retries at once.
+    // A committed InternalLogout ended the session (logged_out_).
+    bool logged_out() const {
+        std::lock_guard lk{state_mu_};
+        return logged_out_;
+    }
     void end_unfinished_login_backoff() {
         std::lock_guard lk{state_mu_};
         unfinished_login_retry_at_ = {};
@@ -1394,7 +1405,9 @@ private:
     // login still holds, and logs them under `who`. Takes state_mu_.
     void erase_login_dropped(std::vector< JournalSlot >& slots, std::string_view who);
     // True if a login poll has quiesced writes at term. Caller holds state_mu_.
-    bool write_quiesced_locked(uint64_t term) const { return term < fence_term_; }
+    // A logout counts too, because after it no client owns the volume: a write still in flight from the old session
+    // must not be acked, as for a fenced one.
+    bool write_quiesced_locked(uint64_t term) const { return term < fence_term_ || logged_out_; }
     // Releases lsn's write claim. The release that empties in_flight_write_dlsns_ resumes the drain_writes() callers on
     // this thread, one at a time; a release made while it does leaves them to it.
     void release_slot_write(int64_t lsn);
@@ -1555,6 +1568,11 @@ private:
     // up until the next login or election. Written only by the one running login (login_running_).
     uint64_t login_attempt_term_{0};
     bool login_fenced_{false};
+    // Guarded by state_mu_: a committed InternalLogout ended the session at state_.term, and no client owns the volume
+    // until the next InternalLogin applies. A flag rather than a cleared term, because terms only increase (C3): the
+    // next login must still go above this one, and a cleared term would let a later login reuse it. Client IO at the
+    // logged-out term gets STALE_TERM; the login machinery still sees state_.term as the session it replaces.
+    bool logged_out_{false};
     static constexpr std::chrono::seconds k_unfinished_login_backoff{30};
     // Runs the pending cleanup, if this member leads and can serve, and none is running.
     void try_unfinished_login_cleanup();

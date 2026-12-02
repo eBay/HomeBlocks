@@ -82,14 +82,15 @@ namespace homeblocks {
 
 // 4 is reserved for the snapshot retention entries.
 ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN = 0, InternalLogin = 1, CreateVolume = 2, LoginAborted = 3,
-     AddExposure = 5, AddEndpoint = 6, RemExposure = 7);
+     AddExposure = 5, AddEndpoint = 6, RemExposure = 7, InternalLogout = 8);
 static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogin) == 1 &&
                   static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2 &&
                   static_cast< uint8_t >(CraftEntryType::LoginAborted) == 3 &&
                   static_cast< uint8_t >(CraftEntryType::AddExposure) == 5 &&
                   static_cast< uint8_t >(CraftEntryType::AddEndpoint) == 6 &&
-                  static_cast< uint8_t >(CraftEntryType::RemExposure) == 7,
+                  static_cast< uint8_t >(CraftEntryType::RemExposure) == 7 &&
+                  static_cast< uint8_t >(CraftEntryType::InternalLogout) == 8,
               "CraftEntryType values are persisted in the RAFT log: append new types, never reorder them");
 
 // ─── header blob ─────────────────────────────────────────────────────────────
@@ -180,6 +181,18 @@ struct LoginAbortedPayload {
     uint64_t term;
 };
 
+// ─── key blob: InternalLogout ─────────────────────────────────────────────────
+
+// `version` comes first, as in InternalLoginPayload. term is the session the logout ends, and client_token its client.
+// The term is carried, not taken from the member applying it, because a logout proposed in one session can commit
+// behind a newer login, and must then be rejected rather than end the newer session.
+struct InternalLogoutPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint64_t client_token;
+    uint64_t term;
+};
+
 // ─── key blob: CreateVolume ───────────────────────────────────────────────────
 
 // The key blob's fixed-size part, its header: num_members × member uuid follow it, then name_len name bytes. No
@@ -200,6 +213,10 @@ static_assert(sizeof(SyncRSCommitLSNPayload) == 1 + 3 * sizeof(uint64_t) + sizeo
               "SyncRSCommitLSNPayload must stay packed");
 static_assert(sizeof(InternalLoginPayload) == 1 + 3 * sizeof(uint64_t), "InternalLoginPayload must stay packed");
 static_assert(sizeof(LoginAbortedPayload) == 1 + 2 * sizeof(uint64_t), "LoginAbortedPayload must stay packed");
+static_assert(sizeof(InternalLogoutPayload) == 1 + 2 * sizeof(uint64_t), "InternalLogoutPayload must stay packed");
+static_assert(offsetof(InternalLogoutPayload, version) == 0 && offsetof(InternalLogoutPayload, client_token) == 1 &&
+                  offsetof(InternalLogoutPayload, term) == 9,
+              "InternalLogoutPayload's fields are persisted in this order: reordering them is a format change");
 static_assert(offsetof(LoginAbortedPayload, version) == 0 && offsetof(LoginAbortedPayload, client_token) == 1 &&
                   offsetof(LoginAbortedPayload, term) == 9,
               "LoginAbortedPayload's fields are persisted in this order: reordering them is a format change");
@@ -331,6 +348,28 @@ inline std::optional< LoginAbortedEntry > parse_login_aborted(sisl::blob const& 
     std::memcpy(&p, key.cbytes(), sizeof(p));
     if (p.version != LoginAbortedPayload::VERSION || p.term == 0) { return std::nullopt; }
     return LoginAbortedEntry{p.client_token, p.term};
+}
+
+inline void serialize_internal_logout(uint8_t* buf, uint64_t client_token, uint64_t term) {
+    auto* p = reinterpret_cast< InternalLogoutPayload* >(buf);
+    p->version = InternalLogoutPayload::VERSION;
+    p->client_token = client_token;
+    p->term = term;
+}
+
+struct InternalLogoutEntry {
+    uint64_t client_token;
+    uint64_t term;
+};
+
+// `key` is persisted RAFT log data, as for parse_internal_login. Returns std::nullopt if its size or version is wrong,
+// or its term is 0 (no session has term 0, so there is nothing to end).
+inline std::optional< InternalLogoutEntry > parse_internal_logout(sisl::blob const& key) {
+    if (key.size() != sizeof(InternalLogoutPayload)) { return std::nullopt; }
+    InternalLogoutPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    if (p.version != InternalLogoutPayload::VERSION || p.term == 0) { return std::nullopt; }
+    return InternalLogoutEntry{p.client_token, p.term};
 }
 
 inline size_t create_volume_key_size(size_t num_members, size_t name_len) {
