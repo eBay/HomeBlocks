@@ -465,6 +465,40 @@ TEST_F(CraftVolumeMultiTest, OnlyTheLeaderRunsAResolution) {
 }
 
 // A leader cut off from its group doesn't wait out the outage: its proposal times out, outcome unknown.
+// A follower's login redirects to the leader (S7, SDSTOR-22893), with no geometry: homeblocks::login() fills it in only
+// for a session it installed. A redirect needs no peer transport, which isn't wired yet.
+TEST_F(CraftVolumeMultiTest, LoginOnAFollowerRedirectsWithoutGeometry) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(16);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(16)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        return vol && (*vol)->craft_dev() != nullptr;
+    }));
+    ASSERT_TRUE(wait_until([&id] {
+        auto rd = group(id);
+        return rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+
+    if (!group(id)->is_leader()) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        auto const r = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
+        ASSERT_TRUE(r) << r.error().message();
+        EXPECT_EQ(r->term, 0u);
+        EXPECT_EQ(r->leader_hint, group(id)->get_leader_id());
+        EXPECT_EQ(r->lba_size, 0u);
+        EXPECT_EQ(r->capacity, 0u);
+        EXPECT_EQ(r->max_tx, 0u);
+        EXPECT_TRUE(r->members.empty());
+    }
+    ASSERT_TRUE(sync());
+}
+
 TEST_F(CraftVolumeMultiTest, ProposalWithoutQuorumTimesOut) {
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(8);

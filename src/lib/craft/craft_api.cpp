@@ -28,12 +28,16 @@
 // std::errc::operation_not_supported, and an offline volume with volume_error::OFFLINE. A write or read reaching past
 // the end of the volume is std::errc::invalid_argument.
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <optional>
 
 #include <homeblks/home_blocks.hpp>
 
 #include "craft/craft_repl_dev.hpp" // CraftReplDev: the concrete backend
 #include "homeblks_impl.hpp"        // the system-level guards
+#include "home_blks_config.hpp"     // HB_DYNAMIC_CONFIG: craft_max_io_len_mb, login's max_tx
 #include "volume/volume.hpp"        // volume::craft_dev()
 
 namespace homeblocks {
@@ -90,7 +94,28 @@ async_result< craft::LoginResult > login(volume_handle const& vol, uint64_t clie
     if (!vol) co_return no_craft_backend();
     vol_io_guard const guard{vol};
     if (auto const err = craft_unavailable(vol, "login")) co_return std::unexpected(*err);
-    co_return co_await vol->craft_dev()->login(client_token);
+    // A zero craft_max_io_len_mb refuses every write and read here (invalid_argument), so a session would be useless:
+    // refused before the login installs one. Checked first, as nothing undoes an installed session.
+    auto const max_io_bytes = HB_DYNAMIC_CONFIG(craft_max_io_len_mb) * 1024ULL * 1024ULL;
+    if (max_io_bytes == 0) {
+        LOGE("Can't serve CRAFT login on volume {}: craft_max_io_len_mb is 0, so every IO would be refused.",
+             vol->id_str());
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
+    auto result = co_await vol->craft_dev()->login(client_token);
+    if (!result || result->term == 0) co_return result; // an error, or a redirect: no geometry on a redirect
+    // The volume's geometry, so the client's device is self-describing over the wire. max_tx is this node's
+    // craft_max_io_len_mb: every member must accept it, so the setting must match across nodes (SDSTOR-22744's open
+    // point: or store it with the volume).
+    // A CRAFT volume's page size is this node's data block size (create_craft_volume() checks it): far below 4 GiB.
+    DEBUG_ASSERT_LE(vol->info()->page_size, std::numeric_limits< uint32_t >::max(), "page size overflows lba_size");
+    result->lba_size = static_cast< uint32_t >(vol->info()->page_size);
+    result->capacity = vol->info()->size_bytes;
+    // Capped to the wire's 32 bits, then down to whole pages: the device refuses an IO that isn't page-aligned.
+    auto const page = static_cast< uint64_t >(vol->info()->page_size);
+    auto const capped = std::min< uint64_t >(max_io_bytes, std::numeric_limits< uint32_t >::max());
+    result->max_tx = static_cast< uint32_t >(capped / page * page);
+    co_return result;
 }
 
 async_status logout(volume_handle const& vol, craft::client_hdr hdr) {

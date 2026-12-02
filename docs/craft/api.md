@@ -124,6 +124,23 @@ won). Postconditions: the leader has `commit_lsn == rs_commit_lsn` and has adopt
 session term. Other members reach both as they apply the two entries, in the background; the client admits
 IO once a quorum accepts the new term and at least one member has `commit_lsn ≥ dLSN`.
 
+As implemented (S7 PR 9, SDSTOR-22893):
+- The session it replaces is T = the latest committed `InternalLogin`'s term (replicated state, never a local
+  counter), and the new session is T+1. Login first waits for that login to apply on the leader.
+- `dLSN` is the last durable dLSN, `rs_commit_lsn`: every member holds it or will catch up to it, and the client's
+  next write takes `dLSN + 1`.
+- `members` are the RAFT voters' ids, with `addr` empty: HomeBlocks doesn't know the CRAFT client endpoints, so the
+  caller (block_mgr2) fills them in. The geometry is the volume's (`lba_size` = page size, `capacity` = size,
+  `max_tx` = `craft_max_io_len_mb`).
+- Before the group is ready for traffic (right after an election) login fails `OFFLINE`, as on a restart that is
+  still rebuilding; retry.
+- Where this departs from [resync.md](resync.md) §4.6 (in #198): no unfenced pre-sync phase (the fenced poll runs first);
+  a slot left unresolved or a step that fails fails the login and the client retries, instead of repeating the
+  final round and then proposing `LoginAborted`; no `aborted_upto` in the term; the quiesce is in memory and lifts
+  when the next `InternalLogin` applies, not on a committed abort; no login deadline, and logins are serialized per
+  leader only (by the watermark mutex). `LoginAborted`, the `NOT_LEADER` error in place of the redirect, the busy
+  status and the deadline are S7 PR 10; logout is PR 11.
+
 ---
 
 ### `async_write`

@@ -243,6 +243,44 @@ protected:
             }(dev_, rs_commit_lsn, std::move(quiesced), outcome));
         return outcome;
     }
+    auto do_login(uint64_t client_token) { return homeblocks::detail::sync_get(dev_->login(client_token)); }
+    // Starts login() without waiting for it, sharing its result as start_write() does.
+    std::shared_ptr< std::optional< result< craft::LoginResult > > > start_login(uint64_t client_token) {
+        auto outcome = std::make_shared< std::optional< result< craft::LoginResult > > >();
+        homeblocks::detail::detach(
+            [](std::shared_ptr< CraftReplDev > dev, uint64_t token,
+               std::shared_ptr< std::optional< result< craft::LoginResult > > > out) -> sisl::async::task< void > {
+                *out = co_await dev->login(token);
+            }(dev_, client_token, outcome));
+        return outcome;
+    }
+    // Holds login() started and lets a test destroy it while it waits.
+    std::unique_ptr< HeldTask > hold_login(uint64_t client_token) {
+        return std::make_unique< HeldTask >(
+            [](std::shared_ptr< CraftReplDev > dev, uint64_t token) -> sisl::async::task< void > {
+                (void)co_await dev->login(token);
+            }(dev_, client_token));
+    }
+    // Starts wait_login_applied(term) and runs `then` once it returns (capture by value, as for start_drain_then()).
+    void start_wait_then(uint64_t term, std::function< void() > then) {
+        homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, uint64_t term,
+                                      std::function< void() > then) -> sisl::async::task< void > {
+            (void)co_await dev->wait_login_applied(term);
+            then();
+        }(dev_, term, std::move(then)));
+    }
+    // Starts wait_login_applied(term) and holds it, so a test can destroy it while it waits.
+    std::unique_ptr< HeldTask > hold_wait(uint64_t term) {
+        return std::make_unique< HeldTask >(
+            [](std::shared_ptr< CraftReplDev > dev, uint64_t term) -> sisl::async::task< void > {
+                (void)co_await dev->wait_login_applied(term);
+            }(dev_, term));
+    }
+    AsyncMutex::Lock hold_watermark() { return homeblocks::detail::sync_get(dev_->watermark_mu_.lock()); }
+    size_t login_apply_waiters() {
+        std::lock_guard lk{dev_->apply_mu_};
+        return dev_->login_apply_waiters_.size();
+    }
     // Starts drain_writes() and destroys it while it waits, as a caller that gives up would.
     void abandon_drain() { HeldTask held{dev_->drain_writes()}; }
     // Starts drain_writes() and holds it, so a test can destroy it while it waits.
@@ -1423,6 +1461,340 @@ TEST_F(CraftLoginTest, ResolveJudgesASlotByTheFirstLoginAfterItsTerm) {
     EXPECT_FALSE(journal_->slots.contains(4));
     ASSERT_TRUE(journal_->slots.contains(5));
     EXPECT_EQ(journal_->slots[5].term, 1u);
+}
+
+// ── login(): the assembled sequence (SDSTOR-22893) ────────────────────────────
+//
+// The steps above, chained: poll, resolve, Sync, InternalLogin. The cluster-level outcome (every member converged on
+// the watermark) is in test_craft_login_cluster.cpp.
+
+std::error_condition offline() { return make_error_condition(volume_error::OFFLINE); }
+
+// The whole sequence on a 3-voter leader: the Sync, then the InternalLogin, both with the client's token; the result
+// is the new session, dLSN = the watermark, and the voters as members (ids only: no endpoints).
+TEST_F(CraftLoginTest, LoginInstallsTheNextSession) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 3)};
+    poller_.fetched = {holding(1), holding(2)};
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->term, 1u);
+    EXPECT_EQ(r->dLSN, 4);
+    EXPECT_EQ(r->leader_hint, craft::peer_id_t{});
+    ASSERT_EQ(r->members.size(), 3u);
+    for (uint32_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(r->members[i].id, test_member_id(i));
+        EXPECT_TRUE(r->members[i].addr.empty());
+    }
+    EXPECT_EQ(poller_.last_term, 0u);
+    EXPECT_TRUE(poller_.last_is_login);
+
+    ASSERT_EQ(proposer_.proposed.size(), 2u);
+    auto const sync = decode(proposer_.proposed[0]);
+    EXPECT_EQ(sync.type, CraftEntryType::SyncRSCommitLSN);
+    EXPECT_EQ(sync.rs_commit_lsn, 4);
+    EXPECT_EQ(sync.client_token, 42u);
+    auto& [header, key] = proposer_.proposed[1];
+    EXPECT_EQ(reinterpret_cast< CraftEntryHeader const* >(header.data())->type, CraftEntryType::InternalLogin);
+    auto const login = parse_internal_login(sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
+    ASSERT_TRUE(login);
+    EXPECT_EQ(login->term, 1u);
+    EXPECT_EQ(login->client_token, 42u);
+    EXPECT_EQ(login->rs_commit_lsn, 4);
+
+    EXPECT_EQ(dev_->term(), 1u);
+    EXPECT_EQ(dev_->client_token(), 42u);
+    EXPECT_EQ(dev_->commit_lsn(), 4);
+    // The new session admits the client's next write, at dLSN + 1.
+    auto const w = start_write(/*dlsn=*/5, /*term=*/1);
+    ASSERT_TRUE(w->has_value());
+    EXPECT_TRUE(w->value().has_value()) << w->value().error().message();
+}
+
+// The resolve's verdicts ride the login's Sync: a slot no quiesced member holds is Empty.
+TEST_F(CraftLoginTest, LoginCarriesTheResolvedEmpties) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 3), reply(2, 3)};
+    poller_.fetched = {holding(1), holding(2)}; // both lack 3, as does the leader
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->dLSN, 3);
+    ASSERT_EQ(proposer_.proposed.size(), 2u);
+    EXPECT_EQ(decode(proposer_.proposed[0]).empty_slots, (std::vector< int64_t >{3}));
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+}
+
+// A second login replaces the first: T is the latest committed login's term, so the session moves to T + 1 = 2.
+TEST_F(CraftLoginTest, ASecondLoginMovesToTheNextTerm) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4, /*term=*/0), reply(2, 4, /*term=*/0)};
+    poller_.fetched = {holding(1), holding(2)};
+    ASSERT_TRUE(do_login(/*client_token=*/42).has_value());
+    poller_.replies = {reply(1, 4, /*term=*/1), reply(2, 4, /*term=*/1)};
+
+    auto r = do_login(/*client_token=*/43);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->term, 2u);
+    EXPECT_EQ(poller_.last_term, 1u);
+    EXPECT_EQ(dev_->term(), 2u);
+    EXPECT_EQ(dev_->client_token(), 43u);
+}
+
+// A follower answers with a redirect (term 0) naming the leader it knows of, and touches nothing. (The NOT_LEADER
+// error of resync.md C1 replaces this in S7 PR 10.)
+TEST_F(CraftLoginTest, LoginOnAFollowerRedirectsToTheLeader) {
+    proposer_.leader = false;
+    proposer_.leader_hint = test_member_id(2);
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->term, 0u);
+    EXPECT_EQ(r->leader_hint, test_member_id(2));
+    EXPECT_TRUE(r->members.empty());
+    EXPECT_EQ(poller_.poll_calls, 0);
+    EXPECT_TRUE(proposer_.proposed.empty());
+}
+
+// Right after an election the leader's committed state may lag its log: retry later.
+TEST_F(CraftLoginTest, LoginBeforeTheGroupIsReadyIsOffline) {
+    proposer_.ready = false;
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), offline());
+    EXPECT_EQ(poller_.poll_calls, 0);
+}
+
+TEST_F(CraftLoginTest, LoginOnAFaultedPartitionFails) {
+    fault_partition();
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), make_error_condition(volume_error::INTERNAL_ERROR));
+    EXPECT_EQ(poller_.poll_calls, 0);
+}
+
+// A login committed but not yet applied here (a new leader catching up, say): the session it installs is the one to
+// replace, so login waits for its apply, then polls at its term. The login resumes on the apply drainer, where this
+// mock's synchronous propose() can't see its own entry apply (a real proposal suspends until it does), so the Sync
+// proposal fails here; ASecondLoginMovesToTheNextTerm covers the rest of a login at T = 1.
+TEST_F(CraftLoginTest, LoginWaitsForACommittedLoginToApply) {
+    // Held in the journal: the term-1 login's watermark covers them, so none of them can be judged Empty now.
+    for (int64_t l = 0; l <= 4; ++l)
+        ASSERT_TRUE(write_zeros(l).has_value());
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    poller_.replies = {reply(1, 4, /*term=*/1), reply(2, 4, /*term=*/1)};
+    poller_.fetched = {holding(1), holding(2)};
+    proposer_.fail = true;
+
+    auto const r = start_login(/*client_token=*/42);
+    EXPECT_FALSE(r->has_value());
+    EXPECT_EQ(poller_.poll_calls, 0);
+    EXPECT_EQ(login_apply_waiters(), 1u);
+
+    dev_->resume_apply();
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), std::make_error_condition(std::errc::io_error));
+    EXPECT_EQ(poller_.poll_calls, 1);
+    EXPECT_EQ(poller_.last_term, 1u);
+    EXPECT_EQ(login_apply_waiters(), 0u);
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
+// A fault while a login waits for a committed login's apply ends the wait: the apply won't come.
+TEST_F(CraftLoginTest, AFaultEndsALoginWaitingForAnApply) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    auto const r = start_login(/*client_token=*/42);
+    ASSERT_EQ(login_apply_waiters(), 1u);
+
+    dev_->fault_for_test();
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), make_error_condition(volume_error::INTERNAL_ERROR));
+    EXPECT_EQ(login_apply_waiters(), 0u);
+    dev_->resume_apply(); // the faulted partition drops what it queued
+}
+
+// Mid-election a follower knows no leader: login is OFFLINE (retry), not a redirect to nowhere.
+TEST_F(CraftLoginTest, LoginOnAFollowerThatKnowsNoLeaderIsOffline) {
+    proposer_.leader = false; // leader_hint stays nil
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), offline());
+}
+
+// Readiness is checked again once the watermark lock is held: leadership may have moved and come back meanwhile.
+TEST_F(CraftLoginTest, LoginRechecksReadinessAfterTheLock) {
+    auto held = std::make_optional(hold_watermark());
+    auto const r = start_login(/*client_token=*/42);
+    ASSERT_FALSE(r->has_value());
+    proposer_.ready = false;
+
+    held.reset();
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), offline());
+    EXPECT_EQ(poller_.poll_calls, 0);
+}
+
+// A login that gives up while it waits (its caller's deadline, S7 PR 10) leaves no waiter behind.
+TEST_F(CraftLoginTest, AnAbandonedLoginLeavesNoApplyWaiter) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    {
+        auto held = hold_login(/*client_token=*/42);
+        EXPECT_EQ(login_apply_waiters(), 1u);
+    }
+    EXPECT_EQ(login_apply_waiters(), 0u);
+    dev_->resume_apply();
+    EXPECT_EQ(dev_->term(), 1u);
+    EXPECT_EQ(poller_.poll_calls, 0);
+}
+
+// The login resumed first destroys another still waiting (its caller gave up): the second stayed listed until its
+// turn, so its own guard takes it off the list and nothing resumes its destroyed frame.
+TEST_F(CraftLoginTest, ALoginResumedFirstCanDestroyAnotherStillWaiting) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    auto const second = std::make_shared< std::unique_ptr< HeldTask > >();
+    start_wait_then(/*term=*/1, [second] { second->reset(); });
+    *second = hold_wait(/*term=*/1);
+    ASSERT_EQ(login_apply_waiters(), 2u);
+
+    dev_->resume_apply();
+
+    EXPECT_FALSE(*second);
+    EXPECT_EQ(login_apply_waiters(), 0u);
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
+// The same when the queue stops: stop_apply() wakes the waiters one at a time too.
+TEST_F(CraftLoginTest, ALoginWokenByAStopCanDestroyAnotherStillWaiting) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    auto const second = std::make_shared< std::unique_ptr< HeldTask > >();
+    start_wait_then(/*term=*/1, [second] { second->reset(); });
+    *second = hold_wait(/*term=*/1);
+    ASSERT_EQ(login_apply_waiters(), 2u);
+
+    (void)homeblocks::detail::sync_get(dev_->stop_apply());
+
+    EXPECT_FALSE(*second);
+    EXPECT_EQ(login_apply_waiters(), 0u);
+}
+
+// A waiter woken before its login applies lists itself again and is woken by the next one; the wake doesn't spin on
+// it.
+TEST_F(CraftLoginTest, AWaiterForALaterLoginKeepsWaitingAcrossAnEarlierOne) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    commit_login(/*term=*/2);
+    auto const done = std::make_shared< bool >(false);
+    start_wait_then(/*term=*/2, [done] { *done = true; });
+
+    dev_->resume_apply();
+
+    EXPECT_TRUE(*done);
+    EXPECT_EQ(dev_->term(), 2u);
+    EXPECT_EQ(login_apply_waiters(), 0u);
+}
+
+// This member steps down while the InternalLogin applies: the session is installed, but the member list is a
+// follower's view, so login answers NOT_LEADER and the client logs in again at the new leader.
+TEST_F(CraftLoginTest, LoginThatLosesLeadershipDuringTheInstallIsNotLeader) {
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1), holding(2)};
+    proposer_.on_commit = [this](sisl::blob const& h, sisl::blob const& k) {
+        loop_back(proposer_, *dev_, h, k);
+        if (reinterpret_cast< CraftEntryHeader const* >(h.cbytes())->type == CraftEntryType::InternalLogin)
+            proposer_.leader = false;
+    };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
+// Each step's failure ends the login with nothing installed, and the client retries.
+TEST_F(CraftLoginTest, LoginFailsWhenThePollFallsShortOfAQuorum) {
+    loop_back_proposals();
+    proposer_.members = 5;
+    poller_.replies = {reply(1, 4)};
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), no_quorum());
+    EXPECT_TRUE(proposer_.proposed.empty());
+    EXPECT_EQ(dev_->term(), 0u);
+}
+
+TEST_F(CraftLoginTest, LoginFailsWhenASlotStaysUnresolved) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};            // only member 1 is quiesced
+    poller_.fetched = {holding(2, {zeros(3)})}; // and it doesn't answer the fetch
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), no_quorum());
+    EXPECT_TRUE(proposer_.proposed.empty());
+    EXPECT_EQ(dev_->term(), 0u);
+}
+
+TEST_F(CraftLoginTest, LoginFailsWhenItsSyncDoesNotCommit) {
+    proposer_.fail = true;
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1), holding(2)};
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::io_error));
+    EXPECT_TRUE(proposer_.proposed.empty());
+    EXPECT_EQ(dev_->term(), 0u);
+}
+
+// The InternalLogin's proposal times out after the Sync committed: login fails, and no new session is installed.
+TEST_F(CraftLoginTest, LoginFailsWhenItsInstallTimesOut) {
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1), holding(2)};
+    proposer_.on_commit = [this](sisl::blob const& h, sisl::blob const& k) {
+        loop_back(proposer_, *dev_, h, k);
+        proposer_.time_out = true; // the next proposal, the InternalLogin
+    };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(proposer_.proposed.size(), 2u);
+    EXPECT_EQ(dev_->term(), 0u);
 }
 
 } // namespace

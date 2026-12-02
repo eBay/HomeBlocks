@@ -38,6 +38,7 @@
 #include "home_blks_config.hpp"
 #include "test_common.hpp"
 #include <volume/volume.hpp>
+#include "craft/craft_repl_dev.hpp" // CraftPeerFetcher, CraftRaftProposer: the login tests' stand-ins
 
 SISL_LOGGING_INIT(HOMEBLOCKS_LOG_MODS)
 SISL_OPTION_GROUP(test_craft_volume_setup,
@@ -251,6 +252,59 @@ TEST_F(CraftVolumeTest, CreateFormsGroupAndAttachesCraftDev) {
     auto const quorum = rd->get_replication_quorum();
     EXPECT_EQ(quorum.size(), 1u);
     EXPECT_NE(std::find(quorum.begin(), quorum.end(), g_helper->svc_id()), quorum.end());
+}
+
+namespace {
+// This group's only member has no peers: the login poll and fetches find nobody.
+class NoPeers : public CraftPeerFetcher {
+public:
+    async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t, bool) override { co_return RsCommitLsnReply{}; }
+    async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >&, uint32_t) override {
+        co_return std::vector< JournalSlot >{};
+    }
+    async_result< std::vector< QuorumSlotResponse > > fetch_from_quorum(std::vector< int64_t >, uint32_t) override {
+        co_return std::vector< QuorumSlotResponse >{};
+    }
+    async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t, bool, uint32_t) override {
+        co_return std::vector< QuorumLsnResponse >{};
+    }
+};
+
+// Removes the volume when the test returns, a failed ASSERT included: a test that returns early leaves no volume
+// behind for the next one.
+template < typename Fixture >
+struct RemoveAtExit {
+    volume_id_t id;
+    ~RemoveAtExit() { Fixture::remove(id); }
+};
+
+} // namespace
+
+// The public login fills in the volume's geometry (S7, SDSTOR-22893): the page size, the size, and max_tx from
+// craft_max_io_len_mb in bytes. This group has one member, so the poll needs nobody else.
+TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
+    auto info = craft_vol_info("craft_vol_login");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol) << vol.error().message();
+    RemoveAtExit< CraftVolumeTest > const cleanup{id};
+    NoPeers peers;
+    (*vol)->craft_dev()->set_peer_fetcher(&peers);
+
+    auto const r = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
+    (*vol)->craft_dev()->set_peer_fetcher(nullptr); // before any assertion can return: `peers` is this frame's
+
+    ASSERT_TRUE(r) << r.error().message();
+    EXPECT_EQ(r->term, 1u);
+    EXPECT_EQ(r->dLSN, -1);
+    EXPECT_EQ(r->lba_size, 4096u);
+    EXPECT_EQ(r->capacity, 1024ull * 1024 * 1024);
+    auto const max_io = std::min< uint64_t >(HB_DYNAMIC_CONFIG(craft_max_io_len_mb) * 1024 * 1024,
+                                             std::numeric_limits< uint32_t >::max());
+    EXPECT_EQ(r->max_tx, static_cast< uint32_t >(max_io / 4096 * 4096)) << "whole pages, within 32 bits";
+    ASSERT_EQ(r->members.size(), 1u);
+    EXPECT_EQ(r->members[0].id, g_helper->svc_id());
+    EXPECT_EQ((*vol)->craft_dev()->term(), 1u);
 }
 
 TEST_F(CraftVolumeTest, CreateRetryReturnsTheVolume) {

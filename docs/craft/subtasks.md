@@ -190,6 +190,13 @@ term across the replica set.
 - Login is serialized (only one in-flight login per partition at a time)
 - Integration test: 3-node mock cluster; login with divergent replica state; verify the leader is at `commit_lsn == rs_commit_lsn` when login returns, and every member converges to it afterwards (including one that missed the login, once healed)
 
+**Status:** steps 1–6 are assembled in `CraftReplDev::login()` (PR 9, SDSTOR-22893), with the integration test in
+`test_craft_login_cluster.cpp`. T in step 1 is the latest committed `InternalLogin`'s term, which the leader waits to
+apply before polling, rather than its applied session term. Not done yet: the quiesce release and login deadline,
+`NOT_LEADER` in place of the redirect, and the one-login-per-partition rule across leaders (PR 10, with
+`LoginAborted`), and the unfenced pre-sync phase of [resync.md](resync.md) §4.6 (in #198), a follow-up. Until PR 10 a failed
+login leaves its quiesce until the next login applies or the member restarts, and the client retries.
+
 ---
 
 ## S8 — CRAFT Volume Lifecycle

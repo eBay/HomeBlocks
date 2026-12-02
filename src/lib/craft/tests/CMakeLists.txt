@@ -202,6 +202,23 @@ add_dependencies(test_craft_login ${PROJECT_NAME}_core)
 
 add_test(NAME CraftLoginTest COMMAND test_craft_login)
 
+# login() on a 3-member mock cluster (S7 PR 9, SDSTOR-22893): three devices, a mock RAFT and peer fetchers routed to
+# each other. Same pattern: compile craft_repl_dev.cpp directly.
+add_executable(test_craft_login_cluster)
+target_sources(test_craft_login_cluster PRIVATE
+    test_craft_login_cluster.cpp
+    ../craft_repl_dev.cpp
+)
+target_compile_definitions(test_craft_login_cluster PRIVATE _PRERELEASE)
+target_sources(test_craft_login_cluster PRIVATE ${HB_CONFIG_BINDUMP})
+target_link_libraries(test_craft_login_cluster
+    ${COMMON_TEST_DEPS}
+    -rdynamic
+)
+add_dependencies(test_craft_login_cluster ${PROJECT_NAME}_core)
+
+add_test(NAME CraftLoginClusterTest COMMAND test_craft_login_cluster)
+
 # Seeded randomized interleaving test (S7: SDSTOR-26679): random client writes, Sync and InternalLogin commits, apply
 # pauses, held writes, rounds, Resolves and reads against one member, with safety checks after every step. Same
 # pattern: compile craft_repl_dev.cpp directly. --seed=N replays one seed; --seeds and --steps size the run.
