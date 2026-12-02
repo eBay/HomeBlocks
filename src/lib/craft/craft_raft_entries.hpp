@@ -76,7 +76,8 @@ static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
 // ─── header blob ─────────────────────────────────────────────────────────────
 
 // request_id is the proposing node's id of the request (ProposalWaiters), 0 for none. A header written before it
-// existed holds the type alone.
+// existed holds the type alone. Members of an earlier version can't read this format: a CRAFT group upgrades all its
+// members together, and can't downgrade once an entry in this format is in its log.
 #pragma pack(push, 1)
 struct CraftEntryHeader {
     CraftEntryType type;
@@ -112,7 +113,7 @@ inline std::vector< uint8_t > make_craft_message(CraftEntryType type, uint64_t r
 // entry with a key of its own, or too short to hold a header, is returned as it came.
 inline std::pair< sisl::blob, sisl::blob > split_craft_message(sisl::blob const& header, sisl::blob const& key) {
     if (key.size() > 0 || header.size() < sizeof(CraftEntryHeader)) { return {header, key}; }
-    auto* const bytes = const_cast< uint8_t* >(header.cbytes());
+    auto const* const bytes = header.cbytes();
     return {sisl::blob{bytes, static_cast< uint32_t >(sizeof(CraftEntryHeader))},
             sisl::blob{bytes + sizeof(CraftEntryHeader),
                        static_cast< uint32_t >(header.size() - sizeof(CraftEntryHeader))}};

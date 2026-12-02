@@ -431,8 +431,7 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
         auto const msg = make_craft_message(CraftEntryType::CreateVolume, request_id,
                                             sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
         detail::detach(fail_create_on_propose_error(
-            group->propose(sisl::blob{const_cast< uint8_t* >(msg.data()), static_cast< uint32_t >(msg.size())}), id,
-            request_id));
+            group->propose(sisl::blob{msg.data(), static_cast< uint32_t >(msg.size())}), id, request_id));
     }
 
     status st = std::unexpected(std::make_error_condition(std::errc::timed_out));

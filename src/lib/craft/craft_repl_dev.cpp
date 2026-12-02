@@ -717,9 +717,8 @@ public:
         auto const group = rd_->group_id();
         auto const request_id = proposal_waiters().add(group, ctx);
         auto const msg = make_craft_message(*type, request_id, key);
-        detail::detach(fail_on_propose_error(
-            rd_->propose(sisl::blob{const_cast< uint8_t* >(msg.data()), static_cast< uint32_t >(msg.size())}), group,
-            request_id));
+        detail::detach(fail_on_propose_error(rd_->propose(sisl::blob{msg.data(), static_cast< uint32_t >(msg.size())}),
+                                             group, request_id));
         auto outcome = co_await ctx->promise_;
         proposal_waiters().take(group, request_id);
         co_return outcome;
@@ -2614,7 +2613,8 @@ async_status CraftReplDev::propose_sync(AsyncMutex::Lock const& lock, int64_t rs
 async_status CraftReplDev::propose_entry([[maybe_unused]] AsyncMutex::Lock const& lock, CraftEntryType type,
                                          std::vector< uint8_t >& key, uint64_t term) {
     DEBUG_ASSERT(watermark_mu_.holds(lock), "proposing without holding watermark_mu_");
-    // The caller awaited (pre-resolution at least): re-check right before proposing.
+    // The caller awaited (pre-resolution at least): re-check right before proposing. Advisory: if leadership moves
+    // before the append, propose() forwards the entry to the new leader.
     if (!raft_proposer_->is_leader())
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     {
