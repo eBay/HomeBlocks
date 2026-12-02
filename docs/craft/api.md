@@ -501,12 +501,16 @@ compaction isn't sent one: it stays behind until a partition move replaces it. `
 - The Empty verdicts and the login history are kept for the partition's lifetime.
 - A member behind the compaction keeps serving the session it knows: it can serve, and index, a slot a Sync past the
   compaction voided if it holds that slot.
-- A partition created again under the same ID gets a RAFT group of the same ID, which RAFT never expects to come back:
-  - While a member's reaper hasn't destroyed the old group yet, a create there answers `operation_in_progress`.
-  - A create run on the member that led the old group fails `NOT_LEADER` until that member's process restarts:
+- A partition's ID is OM's for the whole life of its volume: a deleted partition never comes back. The one ID that does
+  is a failed create's, when OM retries it. The retry gets a RAFT group of the same ID as the failed attempt's, which
+  its rollback deleted, and RAFT never expects a group ID to come back:
+  - While a member's reaper hasn't destroyed the old group yet, the create there answers `operation_in_progress`.
+  - On the member that led the old group, the create fails `NOT_LEADER` until that member's process restarts:
     nuraft_mesg keeps its old leader flag for the group.
-  - A member that missed the delete still holds the old group and replica. Made a member again, it would take its old
-    replica for an earlier copy of this create, and its old RAFT log would meet the new group's.
+  - A member that joined the failed group and was away from before its rollback committed until its peers reaped the
+    old group never gets the rollback. It keeps the old group, and the replica if the CreateVolume applied there first:
+    a replica that never served, as the create failed. A retry that makes it a member again would meet its old RAFT
+    log and term under the new group's ID. `partition_ids()` lists the leftover, and `purge_volume()` drops it.
 
 ---
 
