@@ -1350,6 +1350,18 @@ TEST_F(CraftExposureTest, AConcealClearsTheExposureOfItsClientOrOfAny) {
     remove(id);
 }
 
+TEST_F(CraftExposureTest, RemovingAnExposedPartitionClearsItsExposure) {
+    hb()->set_exposure_handler(handler);
+    auto const id = create_exposable("craft_expose_removed");
+    ASSERT_TRUE(expose(id, client_a));
+    ASSERT_TRUE(wait_for_own_endpoint(id));
+    remove(id);
+    EXPECT_TRUE(wait_until([&] {
+        auto const changes = handler->changes(id);
+        return !changes.empty() && changes.back() == exposure_state{};
+    }));
+}
+
 TEST_F(CraftExposureTest, NothingIsPublishedUntilTheReplicaCanServe) {
     handler->set_address(std::nullopt);
     hb()->set_exposure_handler(handler);

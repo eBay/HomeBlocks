@@ -215,17 +215,29 @@ void HomeBlocksImpl::on_craft_exposure_commit(volume_id_t const& group_id, int64
     complete_proposal(ctx, ok());
 }
 
-static shared< CraftReplDev > craft_device_of(result< volume_handle > const& vol) {
-    return vol ? (*vol)->craft_dev_ref() : nullptr;
+struct HomeBlocksImpl::ExposureRef {
+    HomeBlocksImpl& hb;
+    explicit ExposureRef(HomeBlocksImpl& h) : hb{h} { hb.inc_ref(); }
+    ~ExposureRef() { hb.dec_ref(); }
+};
+
+result< shared< CraftReplDev > > HomeBlocksImpl::exposure_device(volume_id_t const& id) const {
+    if (is_shutting_down()) { return std::unexpected(std::make_error_condition(std::errc::operation_not_supported)); }
+    auto const vol = get_volume(id);
+    if (!vol) { return std::unexpected(make_error_condition(volume_error::UNKNOWN_VOLUME)); }
+    auto dev = (*vol)->craft_dev_ref();
+    if (!dev) { return std::unexpected(make_error_condition(volume_error::OFFLINE)); }
+    return dev;
 }
 
-async_result< exposure_state > HomeBlocksImpl::expose_volume(volume_id_t const& id, exposure_client client) {
+async_result< exposure_state > HomeBlocksImpl::expose_volume(volume_id_t id, exposure_client client) {
+    ExposureRef const ref{*this};
     if (client.name.empty() || !exposure_strings_fit({client.name, client.addr})) {
         co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
-    auto const dev = craft_device_of(get_volume(id));
-    if (!dev) { co_return std::unexpected(make_error_condition(volume_error::UNKNOWN_VOLUME)); }
-    if (auto const r = co_await dev->propose_exposure(CraftEntryType::AddExposure, serialize_add_exposure(client));
+    auto const dev = exposure_device(id);
+    if (!dev) { co_return std::unexpected(dev.error()); }
+    if (auto const r = co_await (*dev)->propose_exposure(CraftEntryType::AddExposure, serialize_add_exposure(client));
         !r) {
         LOGW("vol={}: exposing it to {} ({}) failed: {}", boost::uuids::to_string(id), client.name, client.addr,
              r.error().message());
@@ -233,20 +245,24 @@ async_result< exposure_state > HomeBlocksImpl::expose_volume(volume_id_t const& 
     }
     std::lock_guard lk{craft_exposure_mu_};
     auto const it = craft_exposures_.find(id);
+    if (it == craft_exposures_.end() || !it->second.state.exposed()) {
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
+    }
     // Its endpoints carry that client's credentials.
-    if (it == craft_exposures_.end() || it->second.state.client != client) {
+    if (it->second.state.client != client) {
         co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
     }
     co_return it->second.state;
 }
 
-async_status HomeBlocksImpl::conceal_volume(volume_id_t const& id, std::string client_name) {
+async_status HomeBlocksImpl::conceal_volume(volume_id_t id, std::string client_name) {
+    ExposureRef const ref{*this};
     if (!exposure_strings_fit({client_name})) {
         co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
-    auto const dev = craft_device_of(get_volume(id));
-    if (!dev) { co_return std::unexpected(make_error_condition(volume_error::UNKNOWN_VOLUME)); }
-    auto const r = co_await dev->propose_exposure(CraftEntryType::RemExposure, serialize_rem_exposure(client_name));
+    auto const dev = exposure_device(id);
+    if (!dev) { co_return std::unexpected(dev.error()); }
+    auto const r = co_await (*dev)->propose_exposure(CraftEntryType::RemExposure, serialize_rem_exposure(client_name));
     if (!r) {
         LOGW("vol={}: concealing it from '{}' failed: {}", boost::uuids::to_string(id), client_name,
              r.error().message());
@@ -255,6 +271,7 @@ async_status HomeBlocksImpl::conceal_volume(volume_id_t const& id, std::string c
 }
 
 std::optional< exposure_state > HomeBlocksImpl::get_exposure(volume_id_t const& id) const {
+    if (!is_craft()) { return std::nullopt; }
     {
         std::lock_guard lk{craft_exposure_mu_};
         if (craft_exposure_replaying_.contains(id)) { return std::nullopt; }
@@ -281,9 +298,13 @@ void HomeBlocksImpl::set_exposure_handler(std::shared_ptr< exposure_handler > ha
     }
 }
 
-void HomeBlocksImpl::on_craft_group_replaying(volume_id_t const& group_id) {
+void HomeBlocksImpl::on_craft_group_listened(volume_id_t const& group_id, bool recovered) {
     std::lock_guard lk{craft_exposure_mu_};
-    craft_exposure_replaying_.insert(group_id);
+    if (recovered) {
+        craft_exposure_replaying_.insert(group_id);
+    } else {
+        craft_exposure_replaying_.erase(group_id);
+    }
 }
 
 void HomeBlocksImpl::on_craft_group_replayed(volume_id_t const& group_id) {
@@ -301,11 +322,15 @@ void HomeBlocksImpl::on_craft_group_replayed(volume_id_t const& group_id) {
 
 void HomeBlocksImpl::trigger_craft_reconcile(volume_id_t const& group_id) {
     if (is_shutting_down() || !craft_reconciler_.trigger(group_id)) { return; }
-    iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
-                            [this, group_id]() { detail::detach(drain_craft_reconcile(group_id)); });
+    start_craft_reconcile(group_id);
 }
 
-sisl::async::task< void > HomeBlocksImpl::drain_craft_reconcile(volume_id_t group_id) {
+void HomeBlocksImpl::start_craft_reconcile(volume_id_t const& group_id) {
+    iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                            [this, group_id]() { detail::detach(run_craft_reconcile(group_id)); });
+}
+
+sisl::async::task< void > HomeBlocksImpl::run_craft_reconcile(volume_id_t group_id) {
     // A shutdown waits for this, as for a leadership hand-off.
     struct ReconcileRef {
         HomeBlocksImpl& hb;
@@ -313,7 +338,7 @@ sisl::async::task< void > HomeBlocksImpl::drain_craft_reconcile(volume_id_t grou
     };
     inc_ref();
     ReconcileRef const ref{*this};
-    co_await craft_reconciler_.drain(group_id);
+    if (co_await craft_reconciler_.run_once(group_id)) { start_craft_reconcile(group_id); }
 }
 
 sisl::async::task< void > HomeBlocksImpl::reconcile_craft_exposure(volume_id_t group_id) {
@@ -344,15 +369,19 @@ sisl::async::task< void > HomeBlocksImpl::reconcile_craft_exposure(volume_id_t g
     auto const r =
         co_await dev->propose_exposure(CraftEntryType::AddEndpoint, serialize_add_endpoint(s.epoch, our_uuid(), *ep));
     if (!r) {
-        LOGW("group={} epoch={}: this member's endpoint {}:{} wasn't published: {}; the next trigger retries",
+        LOGW("group={} epoch={}: this member's endpoint {}:{} wasn't published: {}; an expose or reconcile_exposure "
+             "republishes it",
              group_str, s.epoch, ep->host, ep->port, r.error().message());
     }
 }
 
 void HomeBlocksImpl::remove_craft_exposure(volume_id_t const& group_id) {
     std::lock_guard lk{craft_exposure_mu_};
-    craft_exposure_replaying_.erase(group_id);
+    bool const replaying = craft_exposure_replaying_.erase(group_id) > 0;
     if (auto const it = craft_exposures_.find(group_id); it != craft_exposures_.end()) {
+        if (it->second.state.exposed() && !replaying && exposure_handler_) {
+            exposure_handler_->on_exposure_changed(group_id, exposure_state{});
+        }
         it->second.sb.destroy();
         craft_exposures_.erase(it);
     }

@@ -263,6 +263,17 @@ TEST_F(VolumeTest, CraftVolumeNeedsCraftMode) {
     EXPECT_FALSE(g_helper->inst()->get_volume(id));
 }
 
+TEST_F(VolumeTest, ALegacyVolumeHasNoExposure) {
+    if (craft()) { GTEST_SKIP() << "a legacy-mode case"; }
+    auto const hb = g_helper->inst();
+    auto vinfo = gen_vol_info(0);
+    auto const id = vinfo.id;
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb->create_volume(std::move(vinfo))));
+    EXPECT_EQ(hb->get_exposure(id), std::nullopt);
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb->remove_volume(id)));
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+}
+
 TEST_F(VolumeTest, CreateVolumeThenRecover) {
     std::vector< volume_id_t > vol_ids;
     {

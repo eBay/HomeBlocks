@@ -93,10 +93,11 @@ public:
     using run_fn = std::function< sisl::async::task< void >(volume_id_t) >;
     explicit ExposureReconciler(run_fn run) : run_{std::move(run)} {}
 
-    // True if no run of `id` was in progress: the caller starts drain(id).
+    // True if no run of `id` was in progress: the caller starts run_once(id).
     bool trigger(volume_id_t const& id);
-    // Runs `id` until no trigger came during the last run.
-    sisl::async::task< void > drain(volume_id_t id);
+    // Runs `id` once. True if a trigger came during the run: `id` stays in progress and the caller starts run_once(id)
+    // again. A run resumes on whichever thread completed what it awaited, so the caller starts each run afresh.
+    sisl::async::task< bool > run_once(volume_id_t id);
 
 private:
     run_fn run_;

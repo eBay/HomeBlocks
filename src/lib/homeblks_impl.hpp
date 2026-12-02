@@ -212,8 +212,8 @@ public:
     std::vector< volume_id_t > volume_ids() const final;
 
     [[nodiscard]] async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) final;
-    [[nodiscard]] async_result< exposure_state > expose_volume(volume_id_t const& id, exposure_client client) final;
-    [[nodiscard]] async_status conceal_volume(volume_id_t const& id, std::string client_name) final;
+    [[nodiscard]] async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) final;
+    [[nodiscard]] async_status conceal_volume(volume_id_t id, std::string client_name) final;
     std::optional< exposure_state > get_exposure(volume_id_t const& id) const final;
     void set_exposure_handler(std::shared_ptr< exposure_handler > handler) final;
     void reconcile_exposure(volume_id_t const& id) final { trigger_craft_reconcile(id); }
@@ -253,9 +253,9 @@ public:
     void on_craft_exposure_commit(volume_id_t const& group_id, int64_t lsn, CraftEntryType type, sisl::blob const& key,
                                   cintrusive< homestore::repl_req_ctx > const& ctx, bool replaying);
     void remove_craft_exposure(volume_id_t const& group_id);
-    // CRAFT: a recovered group is about to replay its log, or has replayed it. Once done, the handler hears of the
-    // group's exposure and this member's endpoint is reconciled.
-    void on_craft_group_replaying(volume_id_t const& group_id);
+    // CRAFT: a group got its listener (`recovered`: its log is still to replay), or has replayed its log. Once
+    // replayed, the handler hears of the group's exposure and this member's endpoint is reconciled.
+    void on_craft_group_listened(volume_id_t const& group_id, bool recovered);
     void on_craft_group_replayed(volume_id_t const& group_id);
     // CRAFT: gets this member's endpoint for the group into its exposure if it is due (endpoint_to_publish()), on a
     // worker, never two at once for a group.
@@ -373,8 +373,13 @@ private:
     void on_craft_snapshot_meta_blk_found(sisl::byte_view const& buf, void* cookie);
     void on_craft_exposure_meta_blk_found(sisl::byte_view const& buf, void* cookie);
     void write_craft_exposure(volume_id_t const& group_id, craft_exposure_rec& rec);
+    // Shutdown waits for an expose or conceal in progress.
+    struct ExposureRef;
+    // The volume's CRAFT device for an expose or conceal.
+    result< shared< CraftReplDev > > exposure_device(volume_id_t const& id) const;
     sisl::async::task< void > reconcile_craft_exposure(volume_id_t group_id);
-    sisl::async::task< void > drain_craft_reconcile(volume_id_t group_id);
+    void start_craft_reconcile(volume_id_t const& group_id);
+    sisl::async::task< void > run_craft_reconcile(volume_id_t group_id);
 
     void vol_gc();
 

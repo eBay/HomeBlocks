@@ -201,17 +201,22 @@ bool ExposureReconciler::trigger(volume_id_t const& id) {
     return added;
 }
 
-sisl::async::task< void > ExposureReconciler::drain(volume_id_t id) {
-    while (true) {
+sisl::async::task< bool > ExposureReconciler::run_once(volume_id_t id) {
+    try {
         co_await run_(id);
+    } catch (...) {
         std::lock_guard lk{mu_};
-        auto const it = rerun_.find(id);
-        if (!it->second) {
-            rerun_.erase(it);
-            co_return;
-        }
-        it->second = false;
+        rerun_.erase(id);
+        throw;
     }
+    std::lock_guard lk{mu_};
+    auto const it = rerun_.find(id);
+    if (!it->second) {
+        rerun_.erase(it);
+        co_return false;
+    }
+    it->second = false;
+    co_return true;
 }
 
 } // namespace homeblocks

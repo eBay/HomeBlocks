@@ -88,7 +88,7 @@ public:
     // `recovered`: HomeStore is recovering this group at restart, so its log replay is still to come.
     CraftGroupListener(HomeBlocksImpl* hb, homestore::group_id_t group_id, bool recovered) :
             hb_{hb}, group_id_{group_id}, replaying_{recovered} {
-        if (recovered) { hb_->on_craft_group_replaying(group_id_); }
+        hb_->on_craft_group_listened(group_id_, recovered);
     }
 
     void on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,

@@ -388,11 +388,11 @@ public:
     //
     // Exposes the partition to `client` and returns its exposure once applied on this member: the endpoints published
     // so far, which may not be every member's yet. Another client exposed meanwhile fails it with
-    // device_or_resource_busy.
-    [[nodiscard]] virtual async_result< exposure_state > expose_volume(volume_id_t const& id,
-                                                                       exposure_client client) = 0;
+    // device_or_resource_busy, a conceal meanwhile with operation_canceled. Both calls fail with UNKNOWN_VOLUME
+    // without a replica here, and OFFLINE until the replica's CRAFT device is attached.
+    [[nodiscard]] virtual async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) = 0;
     // Conceals the partition from `client_name`, or from any client if empty; returns once applied on this member.
-    [[nodiscard]] virtual async_status conceal_volume(volume_id_t const& id, std::string client_name) = 0;
+    [[nodiscard]] virtual async_status conceal_volume(volume_id_t id, std::string client_name) = 0;
     // The partition's exposure on this member; std::nullopt if it has no CRAFT group here, or its log is still
     // replaying.
     virtual std::optional< exposure_state > get_exposure(volume_id_t const& id) const = 0;

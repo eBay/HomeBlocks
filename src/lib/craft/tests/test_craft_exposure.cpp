@@ -14,6 +14,7 @@
  *********************************************************************************/
 #include <algorithm>
 #include <cstring>
+#include <stdexcept>
 
 #include <boost/uuid/random_generator.hpp>
 #include <gtest/gtest.h>
@@ -345,9 +346,22 @@ TEST(ExposureReconcilerTest, TriggersDuringARunMakeExactlyOneMoreRun) {
     self = &reconciler;
 
     ASSERT_TRUE(reconciler.trigger(id));
-    detail::sync_get(reconciler.drain(id));
+    EXPECT_TRUE(detail::sync_get(reconciler.run_once(id)));
+    EXPECT_EQ(runs, 1) << "the caller starts the next run";
+    EXPECT_FALSE(detail::sync_get(reconciler.run_once(id)));
     EXPECT_EQ(runs, 2);
     EXPECT_TRUE(reconciler.trigger(id)) << "no run is left in progress";
+}
+
+TEST(ExposureReconcilerTest, ARunThatThrowsLeavesNoRunInProgress) {
+    auto const id = boost::uuids::random_generator()();
+    ExposureReconciler reconciler{[](volume_id_t) -> sisl::async::task< void > {
+        throw std::runtime_error{"no endpoint"};
+        co_return;
+    }};
+    ASSERT_TRUE(reconciler.trigger(id));
+    EXPECT_THROW(detail::sync_get(reconciler.run_once(id)), std::runtime_error);
+    EXPECT_TRUE(reconciler.trigger(id));
 }
 
 TEST(ExposureReconcilerTest, PartitionsRunIndependently) {
@@ -361,8 +375,9 @@ TEST(ExposureReconcilerTest, PartitionsRunIndependently) {
     ASSERT_TRUE(reconciler.trigger(a));
     ASSERT_TRUE(reconciler.trigger(b));
     EXPECT_FALSE(reconciler.trigger(a));
-    detail::sync_get(reconciler.drain(b));
-    detail::sync_get(reconciler.drain(a));
+    EXPECT_FALSE(detail::sync_get(reconciler.run_once(b)));
+    EXPECT_TRUE(detail::sync_get(reconciler.run_once(a)));
+    EXPECT_FALSE(detail::sync_get(reconciler.run_once(a)));
     EXPECT_EQ(ran, (std::vector< volume_id_t >{b, a, a}));
 }
 
