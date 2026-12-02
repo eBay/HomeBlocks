@@ -15,6 +15,7 @@
  *********************************************************************************/
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <limits>
 #include <optional>
@@ -621,17 +622,24 @@ static sisl::async::task< void > fail_create_on_propose_error(homestore::async_s
     }
 }
 
-// Proposes DeleteVolume to volume `id`'s group and waits, at most craft_raft_propose_timeout_ms, for it to commit and
-// apply here. Blocks: never on a reactor.
-static status propose_delete(shared< homestore::repl_dev > const& group, volume_id_t const& id) {
-    // A proposal reaches the leader from any member, but there must be one: a group still electing (just formed, or
-    // just restarted) refuses it NOT_LEADER at once. Wait for one; the election and the commit share one deadline.
+// Proposes DeleteVolume to volume `id`'s group and waits, at most craft_raft_propose_timeout_ms (0: no deadline), for
+// it to commit and apply here. `stopping` (a shutdown) ends the waits as the deadline would, so a shutdown never waits
+// on a delete. Blocks: never on a reactor.
+static status propose_delete(shared< homestore::repl_dev > const& group, volume_id_t const& id,
+                             std::function< bool() > const& stopping) {
     auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
-    while (group->get_leader_id().is_nil() && !is_going_away(*group) &&
-           (ms == 0 || std::chrono::steady_clock::now() < deadline)) {
+    auto const waiting = [&] { return !stopping() && (ms == 0 || std::chrono::steady_clock::now() < deadline); };
+    auto const timed_out = std::unexpected(std::make_error_condition(std::errc::timed_out));
+    // A proposal reaches the leader from any member, but there must be one: a group still electing (just formed, or
+    // just restarted) refuses it NOT_LEADER at once. Wait for one; the election and the commit share one deadline.
+    // None in time, nothing is proposed: as a create whose group elects no leader in time, it times out.
+    while (group->get_leader_id().is_nil() && !is_going_away(*group) && waiting()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    if (stopping()) { return std::unexpected(std::errc::operation_not_supported); }
+    if (group->get_leader_id().is_nil() && !is_going_away(*group)) { return timed_out; }
+
     auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
     auto applied = ctx->done_.get_future();
     auto const request_id = proposal_waiters().add(id, ctx);
@@ -641,11 +649,15 @@ static status propose_delete(shared< homestore::repl_dev > const& group, volume_
     detail::detach(fail_create_on_propose_error(
         group->propose(sisl::blob{msg.data(), static_cast< uint32_t >(msg.size())}), id, request_id));
 
-    status st = std::unexpected(std::make_error_condition(std::errc::timed_out));
-    if (ms == 0) {
-        st = applied.get();
-    } else if (applied.wait_until(deadline) == std::future_status::ready) {
-        st = applied.get();
+    // Past the deadline, or once stopping, the outcome is unknown: the entry may still commit (timed_out).
+    status st = timed_out;
+    for (auto const poll = std::chrono::milliseconds(100);;) {
+        auto const now = std::chrono::steady_clock::now();
+        if (applied.wait_until(ms == 0 ? now + poll : std::min(deadline, now + poll)) == std::future_status::ready) {
+            st = applied.get();
+            break;
+        }
+        if (!waiting()) { break; }
     }
     proposal_waiters().take(id, request_id);
     return st;
@@ -757,7 +769,8 @@ void HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
     if (!group || is_going_away(**group)) { return; } // gone, or already on its way out
     // Failed while another delete of the group applied here: it goes all the same.
-    if (auto const st = propose_delete(*group, id); !st && !is_going_away(**group)) {
+    if (auto const st = propose_delete(*group, id, [this] { return is_shutting_down(); });
+        !st && !is_going_away(**group)) {
         LOGE("vol={}: failed to delete its RAFT group: {}", boost::uuids::to_string(id), st.error().message());
         COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
     }
@@ -1045,7 +1058,7 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
     }
 #endif
 
-    auto const st = propose_delete(*group, id);
+    auto const st = propose_delete(*group, id, [this] { return is_shutting_down(); });
     if (st) {
         LOGI("vol={}: deleted: committed in its RAFT group, each member's replica goes as the group is reaped", id_str);
     } else if (is_going_away(**group)) {

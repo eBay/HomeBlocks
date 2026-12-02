@@ -59,8 +59,9 @@
 //     is exposed to and each member's endpoint for it. Proposed by any member;
 //     applied by every replica.
 //
-//   DeleteVolume — deletes the partition: proposed by whichever member is asked; every member leaves the RAFT group as
-//     it applies it, and HomeStore's reaper then destroys the group and its replica. Applied by the volume layer.
+//   DeleteVolume — deletes the partition: proposed by whichever member is asked (remove_volume), or by a failed
+//     create's rollback; every member leaves the RAFT group as it applies it, and HomeStore's reaper then destroys the
+//     group and its replica. Applied by the volume layer.
 //
 // Wire layout:
 //   header blob → CraftEntryHeader  (type, request id)

@@ -47,12 +47,14 @@ table HomeBlksSettings{
     craft_max_io_len_mb: uint64 = 128;
 
     // CRAFT create_volume: how long (in milliseconds) the member that formed the RAFT group waits for the
-    // volume's CreateVolume entry to commit and apply locally before it gives up and destroys the group, and for a
-    // delete that finds a create of the volume running to wait for it.
+    // volume's CreateVolume entry to commit and apply locally before it gives up and deletes the group again (its
+    // DeleteVolume waits within craft_raft_propose_timeout_ms), and how long a delete that finds a create of the volume
+    // running here waits for it.
     craft_create_volume_timeout_ms: uint32 = 30000;
 
-    // CRAFT: deadline (in milliseconds) for a RAFT proposal (SyncRSCommitLSN, InternalLogin, DeleteVolume) to commit. A
-    // proposal that misses it completes with timed_out, but the entry may still commit later. 0 = no deadline.
+    // CRAFT: deadline (in milliseconds) for a RAFT proposal (SyncRSCommitLSN, InternalLogin, DeleteVolume) to commit; a
+    // DeleteVolume waits within it for its group to have a leader too. A proposal that misses it completes with
+    // timed_out, but the entry may still commit later. 0 = no deadline (a shutdown still ends the wait).
     craft_raft_propose_timeout_ms: uint32 = 10000;
 
     // CRAFT: deadline (in milliseconds) for a login. It ends the waits that have no deadline of their own (the watermark

@@ -181,6 +181,34 @@ protected:
         }
         return pred();
     }
+
+    // Once a delete of the partition committed: this member ends without its group and replica. A member that came
+    // back after its peers applied the delete and reaped the group (the reaper runs every second here) holds them for
+    // good, as a member down through a delete does: OM's reconciliation purges it, as here.
+    static void expect_deleted_here(volume_id_t const& id) {
+        auto const leaving = [&id] {
+            auto const rd = group(id);
+            return rd == nullptr || is_going_away(*rd);
+        };
+        auto const applied_by = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!leaving() && std::chrono::steady_clock::now() < applied_by) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!leaving()) {
+            auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
+            EXPECT_TRUE(purged) << purged.error().message();
+        }
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
+
+    // Resends a delete that timed out until it answers deleted, or not found (deleted already), as OM does.
+    static void resend_delete(volume_id_t const& id) {
+        status resent;
+        EXPECT_TRUE(wait_until([&id, &resent] {
+            resent = homeblocks::detail::sync_get(hb()->remove_volume(id));
+            return resent || resent.error() == make_error_condition(volume_error::UNKNOWN_VOLUME);
+        })) << resent.error().message();
+    }
 };
 
 TEST_F(CraftVolumeMultiTest, CreateReachesEveryMember) {
@@ -854,7 +882,7 @@ TEST_F(CraftVolumeMultiTest, AMemberThatMissedTheDeletePurgesItsCopy) {
 // A delete without a quorum times out, and nothing is deleted yet. Its entry stays in the leader's log and usually
 // commits once the quorum is back (a member elected leader before it caught up would drop it). OM resends a delete that
 // timed out: the resend answers not found (the first one committed) or deletes the partition itself. Either way every
-// member ends without the group and its replica.
+// member ends without the group and its replica (a member back too late for the delete is purged).
 TEST_F(CraftVolumeMultiTest, ADeleteWithoutAQuorumTimesOutAndAResendCompletesIt) {
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(19);
@@ -888,14 +916,57 @@ TEST_F(CraftVolumeMultiTest, ADeleteWithoutAQuorumTimesOutAndAResendCompletesIt)
 
     if (me() != 0) { g_helper->start(); }
     ASSERT_TRUE(sync());
+    if (me() == 0) { resend_delete(id); }
+    ASSERT_TRUE(sync());
+    expect_deleted_here(id);
+    ASSERT_TRUE(sync());
+}
+
+// A shutdown doesn't wait on a delete, even one without a deadline (craft_raft_propose_timeout_ms 0) waiting on a
+// quorum that isn't there: the delete ends with timed_out (its entry may still commit). Resent once the members are
+// back, it completes.
+TEST_F(CraftVolumeMultiTest, ShutdownEndsADeleteWithoutADeadline) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(20);
     if (me() == 0) {
-        status resent;
-        EXPECT_TRUE(wait_until([&id, &resent] {
-            resent = homeblocks::detail::sync_get(hb()->remove_volume(id));
-            return resent || resent.error() == make_error_condition(volume_error::UNKNOWN_VOLUME);
-        })) << resent.error().message();
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(20)));
+        ASSERT_TRUE(vol) << vol.error().message();
     }
-    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+
+    if (me() != 0) { g_helper->stop(); }
+    ASSERT_TRUE(sync());
+
+    if (me() == 0) {
+        ASSERT_TRUE(group(id)->is_leader());
+        auto const timeout_ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
+        HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 0; });
+        auto deleting =
+            std::async(std::launch::async, [&id] { return homeblocks::detail::sync_get(hb()->remove_volume(id)); });
+        std::this_thread::sleep_for(std::chrono::seconds{1}); // it waits on its proposal by now
+        auto stopped = std::async(std::launch::async, [] { g_helper->stop(); });
+        EXPECT_EQ(stopped.wait_for(std::chrono::seconds{30}), std::future_status::ready)
+            << "the shutdown waited on a delete without a deadline";
+        stopped.wait();
+        auto const deleted = deleting.get();
+        HB_SETTINGS_FACTORY().modifiable_settings(
+            [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
+        g_helper->start(); // first: the cases after this one need it
+        ASSERT_FALSE(deleted);
+        EXPECT_EQ(deleted.error(), std::make_error_condition(std::errc::timed_out)) << deleted.error().message();
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() != 0) { g_helper->start(); }
+    ASSERT_TRUE(sync());
+    if (me() == 0) { resend_delete(id); }
+    ASSERT_TRUE(sync());
+    expect_deleted_here(id);
     ASSERT_TRUE(sync());
 }
 
