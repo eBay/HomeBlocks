@@ -1508,8 +1508,9 @@ private:
     std::atomic< uint64_t > unfinished_login_requested_{0};
     std::atomic< uint64_t > unfinished_login_done_{0};
     // Guarded by state_mu_: a cleanup is running; stop() refuses new ones and waits for the running one
-    // (unfinished_login_idle_); the next retry isn't before unfinished_login_retry_at_ (a voter didn't reply: backed
-    // off, as each retry polls every member).
+    // (unfinished_login_idle_), because a cleanup outliving the device would use its peer fetcher freed. The next
+    // retry isn't before unfinished_login_retry_at_ once a voter didn't reply, because each retry polls every member
+    // and lasts its whole timeout while one is down.
     bool unfinished_login_running_{false};
     bool unfinished_login_stopped_{false};
     shared< sisl::async::value_awaitable< bool > > unfinished_login_idle_;
@@ -1522,7 +1523,8 @@ private:
     static constexpr std::chrono::seconds k_unfinished_login_backoff{30};
     // Runs the pending cleanup, if this member leads and can serve, and none is running.
     void try_unfinished_login_cleanup();
-    // While a login holds watermark_mu_: its deadline, which bounds its proposals too (propose_entry()).
+    // While a login holds watermark_mu_: its deadline, which bounds its proposals too (propose_entry()), because the
+    // login's Canceller ends only its waits, not a proposal waiting for a quorum.
     std::optional< std::chrono::steady_clock::time_point > login_proposal_deadline_;
     // The running login's deadline (craft_login_timeout_ms) and how to end its waits, swept by expire_overdue().
     struct LoginDeadline {

@@ -130,8 +130,10 @@ inline std::pair< sisl::blob, sisl::blob > split_craft_message(sisl::blob const&
 // Fixed prefix. Immediately followed by num_empty_slots × int64_t. `version` comes first, as in InternalLoginPayload.
 // term is the session the entry was proposed in: one that commits behind a newer InternalLogin is rejected.
 #pragma pack(push, 1)
-// Version 2 adds a trailer after the Empty slots: the login attempt's term (uint64_t), for a login's Sync, so one that
-// commits behind its login's LoginAborted is rejected. A Sync that isn't a login's is written as version 1.
+// Version 2 adds a trailer after the Empty slots: the login attempt's term (uint64_t), for a login's Sync. It's needed
+// because a login's Sync can be forwarded or delayed and commit behind that login's LoginAborted, which re-admitted the
+// old session: its Empty verdicts would then void writes acked after the abort, and the session term it also carries
+// (the old one's) can't tell. A Sync that isn't a login's is written as version 1, because it has no login to check.
 struct SyncRSCommitLSNPayload {
     static constexpr uint8_t VERSION{1};
     static constexpr uint8_t VERSION_LOGIN{2};
