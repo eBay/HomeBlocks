@@ -1267,7 +1267,7 @@ TEST_F(CraftVolumeTest, ADeleteWaitsForACreateRunningHere) {
     std::promise< bool > created;
     auto creating = std::thread([this, &info, &created] { created.set_value(bool(create(clone(info)))); });
     // Held between forming the group and proposing CreateVolume.
-    ASSERT_TRUE(wait_until([&id] { return group(id) != nullptr; }));
+    EXPECT_TRUE(wait_until([&id] { return group(id) != nullptr; })); // not ASSERT: the thread must be joined
     auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
     g_helper->remove_flip("craft_create_volume_delay_ms");
     creating.join();
@@ -1285,7 +1285,7 @@ TEST_F(CraftVolumeTest, APurgeDuringACreateRunningHereIsRefused) {
     std::promise< bool > created;
     auto creating = std::thread([this, &info, &created] { created.set_value(bool(create(clone(info)))); });
     // Held between forming the group and proposing CreateVolume.
-    ASSERT_TRUE(wait_until([&id] { return group(id) != nullptr; }));
+    EXPECT_TRUE(wait_until([&id] { return group(id) != nullptr; })); // not ASSERT: the thread must be joined
     auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
     g_helper->remove_flip("craft_create_volume_delay_ms");
     creating.join();
@@ -1302,7 +1302,7 @@ TEST_F(CraftVolumeTest, ADeleteGivesUpOnACreateThatOutlastsItsWait) {
     g_helper->set_retval_flip("craft_create_volume_delay_ms", 3000 /* ms */);
     auto creating = std::thread([this, &info] { (void)create(clone(info)); });
     // Held between forming the group and proposing CreateVolume.
-    ASSERT_TRUE(wait_until([&id] { return group(id) != nullptr; }));
+    EXPECT_TRUE(wait_until([&id] { return group(id) != nullptr; })); // not ASSERT: the thread must be joined
     auto const timeout_ms = HB_DYNAMIC_CONFIG(craft_create_volume_timeout_ms);
     HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_create_volume_timeout_ms = 500; });
     auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
@@ -1327,7 +1327,7 @@ TEST_F(CraftVolumeTest, ADeleteWaitingForACreateThatRollsBackAnswersNotFound) {
     std::promise< bool > created;
     auto creating = std::thread([this, &info, &created] { created.set_value(bool(create(clone(info)))); });
     // Held between forming the group and proposing CreateVolume.
-    ASSERT_TRUE(wait_until([&id] { return group(id) != nullptr; }));
+    EXPECT_TRUE(wait_until([&id] { return group(id) != nullptr; })); // not ASSERT: the thread must be joined
     auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
     g_helper->remove_flip("craft_create_volume_delay_ms");
     g_helper->remove_flip("craft_create_volume_apply_error");
@@ -1340,14 +1340,15 @@ TEST_F(CraftVolumeTest, ADeleteWaitingForACreateThatRollsBackAnswersNotFound) {
 }
 
 // Two deletes of one partition at once. One is held between its check and its proposal; the other commits and applies
-// meanwhile. The held one then proposes to a group on its way out, which HomeStore refuses: it answers not found, not
-// an error, and the partition is deleted once.
+// meanwhile. By the time the held one wakes, the group is leaving, or reaped already (the reaper runs every second
+// here): it asks the group nothing more (a reaped one's RAFT server is gone) and answers not found, not an error; the
+// partition is deleted once.
 TEST_F(CraftVolumeTest, TwoDeletesAtOnceAnswerDeletedAndNotFound) {
     auto info = craft_vol_info("craft_vol_delete_twice");
     auto const id = info.id;
     ASSERT_TRUE(create(std::move(info)));
     auto const deletes = g_helper->partitions_deleted();
-    g_helper->set_retval_flip("craft_delete_volume_delay_ms", 1000 /* ms */); // whichever delete gets there first
+    g_helper->set_retval_flip("craft_delete_volume_delay_ms", 3000 /* ms */); // whichever delete gets there first
     std::promise< status > other;
     auto deleting =
         std::thread([this, &id, &other] { other.set_value(homeblocks::detail::sync_get(hb()->remove_volume(id))); });

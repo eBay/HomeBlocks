@@ -633,12 +633,15 @@ static status propose_delete(shared< homestore::repl_dev > const& group, volume_
     auto const timed_out = std::unexpected(std::make_error_condition(std::errc::timed_out));
     // A proposal reaches the leader from any member, but there must be one: a group still electing (just formed, or
     // just restarted) refuses it NOT_LEADER at once. Wait for one; the election and the commit share one deadline.
-    // None in time, nothing is proposed: as a create whose group elects no leader in time, it times out.
-    while (group->get_leader_id().is_nil() && !is_going_away(*group) && waiting()) {
+    // None in time, nothing is proposed: as a create whose group elects no leader in time, it times out. A group on its
+    // way out (deleted meanwhile) is asked nothing more: once reaped, its RAFT server is gone. Its stage is checked
+    // first, and the group can't be reaped within a reaper interval of that check.
+    while (!is_going_away(*group) && group->get_leader_id().is_nil() && waiting()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     if (stopping()) { return std::unexpected(std::errc::operation_not_supported); }
-    if (group->get_leader_id().is_nil() && !is_going_away(*group)) { return timed_out; }
+    if (is_going_away(*group)) { return std::unexpected(volume_error::OFFLINE); }
+    if (group->get_leader_id().is_nil()) { return timed_out; }
 
     auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
     auto applied = ctx->done_.get_future();
