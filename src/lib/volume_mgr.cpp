@@ -1199,7 +1199,10 @@ void HomeBlocksImpl::on_craft_group_destroyed(volume_id_t const& id, volume_hand
         return;
     }
     LOGINFO("vol={}: its RAFT group was destroyed, removing the local replica", craft_vol_str(*(*vol)->info()));
-    if (!start_volume_removal(id)) { COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1); }
+    // Refused while shutting down, the replica goes at the next boot (its group is gone): not a failure.
+    if (!start_volume_removal(id) && !is_shutting_down()) {
+        COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
+    }
 }
 
 // A member whose local create failed stays in the group without a replica, reported, until a partition move replaces
