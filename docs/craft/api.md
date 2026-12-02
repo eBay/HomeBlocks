@@ -152,7 +152,11 @@ As implemented (S7 PR 9, SDSTOR-22893; PR 10, SDSTOR-22910):
   follower answers with the `term = 0` redirect, not a `NOT_LEADER` error (C1, dropped). Logout is PR 11.
 - A poll isn't tied to its leader's RAFT term: a poll from a leader that has since crashed, delivered after the next
   leader's cleanup looked, fences its member with nobody left to abort it, until the next login. A login whose own
-  `LoginAborted` didn't commit keeps retrying it, as a follower too (the proposal is forwarded).
+  `LoginAborted` didn't commit keeps retrying it, as a follower too (the proposal is forwarded), until that abort
+  commits or a session at or above its term is installed.
+- Nor is an abort: a former leader proposes only its own login's abort, and a cleanup rechecks leadership right before
+  proposing, but leadership can still move between that check and the append, and `propose()` then forwards it. It
+  could end a login the new leader has just fenced; that login fails and the client retries.
 - Where this differs from the S7 handoff's PR 10 notes:
   - the fence is persisted (`CraftDurableState` v4), where the handoff left the quiesce in memory: §4.6 I8 needs a
     restart not to lift it;

@@ -1041,7 +1041,12 @@ private:
         // (VoterTally), not quiesced.size().
         std::vector< craft::peer_id_t > quiesced{};
     };
-    async_result< LoginPoll > login_poll(uint64_t term, uint64_t new_term);
+    // `expired`, if given, is the login's deadline test: checked once this member's fence is durable, before the
+    // broadcast, because a slow persist can outlast the deadline and the broadcast would fence every member for a login
+    // nobody waits for. `fenced`, if given, is set once this member's fence is raised, because only a login that
+    // raised a fence may abort its term: an abort for a term it never fenced could end another leader's login at it.
+    async_result< LoginPoll > login_poll(uint64_t term, uint64_t new_term, std::function< bool() > const& expired = {},
+                                         bool* fenced = nullptr);
 
     // Login step 2, leader-only: waits for this member's writes still in flight (the poll quiesced them, so each lands
     // published), then resolves every slot this member lacks up to rs_commit_lsn, holes below its own
@@ -1079,8 +1084,10 @@ private:
     }
     // Proposes LoginAborted{term} and waits for it to apply. Best effort: a login that gives up after its poll calls it
     // and returns its own error whatever this returns.
+    // `own`: the abort of a login this member led, which may be proposed from a follower too (forwarded), because only
+    // this member knows that login fenced members. Any other abort is the leader's alone (propose_entry()).
     async_status propose_login_aborted(AsyncMutex::Lock const& lock, uint64_t client_token, uint64_t session_term,
-                                       uint64_t aborted_term);
+                                       uint64_t aborted_term, bool own = false);
     // login()'s steps, once it is the one login running here; `cancel` is its deadline's.
     async_result< craft::LoginResult > run_login(uint64_t client_token, Canceller& cancel,
                                                  std::optional< std::chrono::steady_clock::time_point > deadline);
@@ -1098,8 +1105,9 @@ private:
     // Proposes an entry of `type` with `key` and waits for it to commit and apply, re-checking leadership and session
     // `term` first: fails NOT_LEADER or STALE_TERM without proposing, or with the proposal's error (the apply's, once
     // it has applied). The caller holds watermark_mu_ (`lock`) and logs a failure.
+    // `forward`: proposed on a follower too (propose() forwards it), for a login's own abort only.
     async_status propose_entry(AsyncMutex::Lock const& lock, CraftEntryType type, std::vector< uint8_t >& key,
-                               uint64_t term);
+                               uint64_t term, bool forward = false);
 
     // Watchdog trigger body: polls the quorum's LSNs and append()s up to min(max(last_append),
     // client_commit_lsn_) if that's past what was last proposed. Leader-only; detached from
@@ -1516,10 +1524,12 @@ private:
     shared< sisl::async::value_awaitable< bool > > unfinished_login_idle_;
     std::chrono::steady_clock::time_point unfinished_login_retry_at_{};
     std::shared_ptr< Canceller > unfinished_login_cancel_; // the running cleanup's; stop() cancels it
-    // Guarded by state_mu_: the term of a login of this member's own whose LoginAborted didn't commit, 0 if none.
-    // Retried by the cleanup even once this member no longer leads (propose() forwards it): an old leader's poll still
-    // in flight can fence a member after a new leader's cleanup looked, and only this abort (or a later login) ends it.
-    uint64_t own_abort_pending_{0};
+    // Guarded by state_mu_: the terms of logins this member led whose LoginAborted didn't commit. Retried by the
+    // cleanup even once this member no longer leads (propose() forwards it), because an old leader's poll still in
+    // flight can fence a member after a new leader's cleanup looked, and only this abort (or a later login) ends it.
+    // Each is kept until its own abort commits or a session at or above it is installed, not until aborted_upto passes
+    // it, because a higher term's abort doesn't lift a fence at this one.
+    std::set< uint64_t > own_aborts_pending_;
     static constexpr std::chrono::seconds k_unfinished_login_backoff{30};
     // Runs the pending cleanup, if this member leads and can serve, and none is running.
     void try_unfinished_login_cleanup();
