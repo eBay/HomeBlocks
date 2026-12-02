@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <functional>
 #include <istream>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -162,6 +163,15 @@ struct exposure_endpoint {
     std::string username;
     std::string password;
     bool operator==(exposure_endpoint const&) const = default;
+};
+
+// A CRAFT partition's exposure, as its RAFT group replicated it.
+struct exposure_state {
+    uint64_t epoch{0}; // the RAFT index of the AddExposure that exposed it to `client`; 0: not exposed
+    exposure_client client;
+    std::map< peer_id_t, exposure_endpoint > endpoints; // by member
+    bool exposed() const { return epoch != 0; }
+    bool operator==(exposure_state const&) const = default;
 };
 
 // ---- volume_error <-> std::error_condition registration ----

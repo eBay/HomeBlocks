@@ -1,0 +1,133 @@
+/*********************************************************************************
+ * Modifications Copyright 2026 eBay Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *    https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software distributed
+ * under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+ * CONDITIONS OF ANY KIND, either express or implied. See the License for the
+ * specific language governing permissions and limitations under the License.
+ *
+ *********************************************************************************/
+#include "craft_exposure.hpp"
+
+#include <cstring>
+#include <string_view>
+
+namespace homeblocks {
+
+namespace {
+constexpr uint8_t k_image_version = 1;
+
+// The image: this header, the client's name and address, then n_endpoints × (EndpointRecord, host, username,
+// password), members strictly ascending.
+#pragma pack(push, 1)
+struct ImageHeader {
+    uint8_t version;
+    uint64_t epoch;
+    uint16_t name_len;
+    uint16_t addr_len;
+    uint32_t n_endpoints;
+};
+struct EndpointRecord {
+    uint8_t member[sizeof(peer_id_t)];
+    uint16_t port;
+    uint16_t host_len;
+    uint16_t username_len;
+    uint16_t password_len;
+};
+#pragma pack(pop)
+
+class Writer {
+public:
+    template < typename T >
+    void put(T const& v) {
+        auto const* p = reinterpret_cast< uint8_t const* >(&v);
+        buf_.insert(buf_.end(), p, p + sizeof(v));
+    }
+    void put(std::string_view s) { buf_.insert(buf_.end(), s.begin(), s.end()); }
+    std::vector< uint8_t > take() { return std::move(buf_); }
+
+private:
+    std::vector< uint8_t > buf_;
+};
+
+class Reader {
+public:
+    Reader(uint8_t const* buf, size_t len) : pos_{buf}, end_{buf + len} {}
+    template < typename T >
+    bool get(T& v) {
+        if (static_cast< size_t >(end_ - pos_) < sizeof(v)) { return false; }
+        std::memcpy(&v, pos_, sizeof(v));
+        pos_ += sizeof(v);
+        return true;
+    }
+    bool get(std::string& s, size_t len) {
+        if (static_cast< size_t >(end_ - pos_) < len) { return false; }
+        s.assign(reinterpret_cast< char const* >(pos_), len);
+        pos_ += len;
+        return true;
+    }
+    bool done() const { return pos_ == end_; }
+
+private:
+    uint8_t const* pos_;
+    uint8_t const* end_;
+};
+} // namespace
+
+std::vector< uint8_t > encode_exposure_state(exposure_state const& s) {
+    Writer w;
+    w.put(ImageHeader{.version = k_image_version,
+                      .epoch = s.epoch,
+                      .name_len = static_cast< uint16_t >(s.client.name.size()),
+                      .addr_len = static_cast< uint16_t >(s.client.addr.size()),
+                      .n_endpoints = static_cast< uint32_t >(s.endpoints.size())});
+    w.put(std::string_view{s.client.name});
+    w.put(std::string_view{s.client.addr});
+    for (auto const& [member, ep] : s.endpoints) {
+        EndpointRecord r{.member = {},
+                         .port = ep.port,
+                         .host_len = static_cast< uint16_t >(ep.host.size()),
+                         .username_len = static_cast< uint16_t >(ep.username.size()),
+                         .password_len = static_cast< uint16_t >(ep.password.size())};
+        std::memcpy(r.member, &member, sizeof(r.member));
+        w.put(r);
+        w.put(std::string_view{ep.host});
+        w.put(std::string_view{ep.username});
+        w.put(std::string_view{ep.password});
+    }
+    return w.take();
+}
+
+std::optional< exposure_state > decode_exposure_state(uint8_t const* buf, size_t len) {
+    Reader r{buf, len};
+    ImageHeader h;
+    if (!r.get(h) || h.version != k_image_version) { return std::nullopt; }
+    exposure_state s;
+    s.epoch = h.epoch;
+    if (!r.get(s.client.name, h.name_len) || !r.get(s.client.addr, h.addr_len)) { return std::nullopt; }
+    for (uint32_t i = 0; i < h.n_endpoints; ++i) {
+        EndpointRecord e;
+        exposure_endpoint ep;
+        if (!r.get(e) || !r.get(ep.host, e.host_len) || !r.get(ep.username, e.username_len) ||
+            !r.get(ep.password, e.password_len) || ep.host.empty()) {
+            return std::nullopt;
+        }
+        ep.port = e.port;
+        peer_id_t member;
+        std::memcpy(&member, e.member, sizeof(member));
+        if (!s.endpoints.empty() && !(s.endpoints.rbegin()->first < member)) { return std::nullopt; }
+        s.endpoints.emplace_hint(s.endpoints.end(), member, std::move(ep));
+    }
+    if (!r.done()) { return std::nullopt; }
+    if (s.exposed() ? s.client.name.empty() : !(s.client == exposure_client{}) || !s.endpoints.empty()) {
+        return std::nullopt;
+    }
+    return s;
+}
+
+} // namespace homeblocks
