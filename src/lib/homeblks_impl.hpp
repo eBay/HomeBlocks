@@ -75,6 +75,13 @@ public:
                          "RAFT leaderships this node handed to another member, having no replica of the volume");
         REGISTER_COUNTER(craft_recoveries_failed,
                          "CRAFT partitions whose recovery at restart failed: faulted, they refuse I/O until replaced");
+        REGISTER_COUNTER(craft_partitions_deleted,
+                         "CRAFT partitions this node left as their DeleteVolume applied here; each replica goes as its "
+                         "group is reaped");
+        REGISTER_COUNTER(craft_partitions_purged, "CRAFT partitions purge_volume dropped here, without a RAFT round");
+        REGISTER_COUNTER(craft_partition_teardowns_failed,
+                         "CRAFT partitions this node failed to leave, or whose replica it couldn't start removing as "
+                         "their group went: purge_volume retries either");
         register_me_to_farm();
     }
     ~HomeBlocksMetrics() { deregister_me_from_farm(); }

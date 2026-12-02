@@ -311,6 +311,14 @@ public:
         using namespace sisl; // the metric's name literal
         return COUNTER_VALUE(gathered_metrics(), craft_leaderships_handed_off);
     }
+    int64_t partitions_deleted() {
+        using namespace sisl; // the metric's name literal
+        return COUNTER_VALUE(gathered_metrics(), craft_partitions_deleted);
+    }
+    int64_t partitions_purged() {
+        using namespace sisl; // the metric's name literal
+        return COUNTER_VALUE(gathered_metrics(), craft_partitions_purged);
+    }
 
     peer_id_t svc_id() { return svc_id_; }
     std::vector< std::string > const& dev_list() const { return dev_list_; }

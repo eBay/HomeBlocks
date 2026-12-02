@@ -1053,10 +1053,12 @@ void HomeBlocksImpl::on_delete_volume_commit(volume_id_t const& id, int64_t lsn,
     }
     if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
         LOGE("vol={} lsn={}: failed to leave its RAFT group: {}", id_str, lsn, left.error().message());
+        COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
         create_volume_ctx::complete(ctx, std::unexpected(left.error()));
         return;
     }
     LOGI("vol={} lsn={}: deleted, this member left its RAFT group", id_str, lsn);
+    COUNTER_INCREMENT(metrics_, craft_partitions_deleted, 1);
     create_volume_ctx::complete(ctx, ok());
 }
 
@@ -1153,7 +1155,7 @@ void HomeBlocksImpl::on_craft_group_destroyed(volume_id_t const& id, volume_hand
         return;
     }
     LOGINFO("vol={}: its RAFT group was destroyed, removing the local replica", craft_vol_str(*(*vol)->info()));
-    start_volume_removal(id);
+    if (!start_volume_removal(id)) { COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1); }
 }
 
 // A member whose local create failed stays in the group without a replica, reported, until a partition move replaces
@@ -1355,8 +1357,10 @@ async_status HomeBlocksImpl::purge_volume(volume_id_t const& id) {
         if (!is_going_away(**group)) {
             if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
                 LOGE("vol={}: failed to leave its RAFT group: {}", boost::uuids::to_string(id), left.error().message());
+                COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
                 co_return std::unexpected(left.error());
             }
+            COUNTER_INCREMENT(metrics_, craft_partitions_purged, 1);
         }
         LOGI("vol={}: purged here: this member left its RAFT group", boost::uuids::to_string(id));
         co_return ok();
@@ -1364,6 +1368,7 @@ async_status HomeBlocksImpl::purge_volume(volume_id_t const& id) {
     if (!get_volume(id)) { co_return std::unexpected(volume_error::UNKNOWN_VOLUME); }
     if (!start_volume_removal(id)) { co_return std::unexpected(std::errc::operation_not_supported); }
     LOGI("vol={}: purged here: its replica, without a RAFT group, is being removed", boost::uuids::to_string(id));
+    COUNTER_INCREMENT(metrics_, craft_partitions_purged, 1);
     co_return ok();
 }
 

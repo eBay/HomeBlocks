@@ -1079,8 +1079,10 @@ TEST_F(CraftVolumeTest, RemoveVolumeDeletesThePartition) {
     craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
     ASSERT_TRUE(homeblocks::detail::sync_get(homeblocks::keep_alive(*vol, hdr)));
 
+    auto const deletes = g_helper->partitions_deleted();
     auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
     ASSERT_TRUE(deleted) << deleted.error().message();
+    EXPECT_EQ(g_helper->partitions_deleted(), deletes + 1);
     if (auto const rd = group(id)) { EXPECT_TRUE(is_going_away(*rd)) << "left before the reaper runs"; }
     auto const early = homeblocks::detail::sync_get(homeblocks::keep_alive(*vol, hdr));
     ASSERT_FALSE(early);
@@ -1156,8 +1158,10 @@ TEST_F(CraftVolumeTest, PurgeDropsThePartitionHere) {
     };
     EXPECT_TRUE(listed());
 
+    auto const purges = g_helper->partitions_purged();
     auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
     ASSERT_TRUE(purged) << purged.error().message();
+    EXPECT_EQ(g_helper->partitions_purged(), purges + 1);
     EXPECT_FALSE(listed()) << "a partition being dropped";
     ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
     ASSERT_TRUE(wait_for_group_gone(id));

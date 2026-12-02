@@ -464,9 +464,23 @@ RAFT group, forwarded to the leader when this member doesn't lead, and returns o
 here. Every member leaves the group as it applies the entry, so the partition's CRAFT ops are refused from then on;
 HomeStore's reaper destroys the group a minute later (`repl_dev_cleanup_interval_sec`), and each member's replica and
 state record go with it. A partition this node doesn't know, or one already deleted here, answers
-`volume_error::UNKNOWN_VOLUME`. A delete that finds a create of the same volume running here waits for it first.
+`volume_error::UNKNOWN_VOLUME`. A delete that finds a create of the same volume running here waits for it first. Until
+the group has a leader (right after a restart, say), the delete answers `NOT_LEADER`, as any proposal does.
 
-A failed create's rollback destroys its group through HomeStore, with the same effect on the replicas.
+A failed create's rollback deletes its group the same way, from whichever member the create ran on.
+
+A member that was down while its partition was deleted, or moved away, comes back to a group its peers have left:
+nobody answers it, and it keeps the group and its replica. `partition_ids()` lists every partition the node holds, its
+groups without a replica here included, those being deleted excluded: what OM compares with the partitions it assigns
+to the node. `purge_volume(id)` drops one here only: the member leaves the group without a RAFT round, needing neither a
+quorum nor a leader, and its replica goes as the group is reaped. On a partition that is still alive it takes the member
+out of the group, so it is for OM to decide. A purge answers `volume_error::UNKNOWN_VOLUME` when the node holds neither
+the group nor a replica, and `operation_in_progress` while a create of the partition runs here.
+
+The counters `craft_partitions_deleted` and `craft_partitions_purged` count the partitions this node left through a
+`DeleteVolume` and through a purge; `craft_partition_teardowns_failed` those it failed to leave, or whose replica it
+couldn't start removing as their group went. A purge retries either; a restart also removes a replica whose group is
+gone.
 
 ### Snapshots and member changes
 
@@ -487,6 +501,12 @@ compaction isn't sent one: it stays behind until a partition move replaces it. `
 - The Empty verdicts and the login history are kept for the partition's lifetime.
 - A member behind the compaction keeps serving the session it knows: it can serve, and index, a slot a Sync past the
   compaction voided if it holds that slot.
+- A partition created again under the same ID gets a RAFT group of the same ID, which RAFT never expects to come back:
+  - While a member's reaper hasn't destroyed the old group yet, a create there answers `operation_in_progress`.
+  - A create run on the member that led the old group fails `NOT_LEADER` until that member's process restarts:
+    nuraft_mesg keeps its old leader flag for the group.
+  - A member that missed the delete still holds the old group and replica. Made a member again, it would take its old
+    replica for an earlier copy of this create, and its old RAFT log would meet the new group's.
 
 ---
 
