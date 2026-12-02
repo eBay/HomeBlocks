@@ -136,12 +136,14 @@ As implemented (S7 PR 9, SDSTOR-22893; PR 10, SDSTOR-22910):
 - Before the group is ready for traffic (right after an election) login fails `OFFLINE`, as on a restart that is
   still rebuilding; retry.
 - A login that fails after its poll proposes `LoginAborted` for its term, which lifts its fence everywhere: the old
-  session writes again. A new leader does the same for a login another leader left unfinished. The fence is
-  persisted, and lifts only through that or the login's `InternalLogin`.
+  session writes again. A new leader does the same for a login another leader left unfinished, after polling every
+  member (not just a majority). An abort that doesn't commit is retried by HomeBlocks' 1 s timer, every 30 s while a
+  voter doesn't reply. A login's `SyncRSCommitLSN` carries the login's term, so one that commits behind its abort is
+  rejected. The fence is persisted, and lifts only through that or the login's `InternalLogin`.
 - One login at a time on a leader: a second fails `std::errc::device_or_resource_busy` at once; retry.
 - `craft_login_timeout_ms` (default 30 s) bounds the waits that have no deadline of their own (the watermark lock,
-  the drain of the replaced session's writes, the wait for a committed login to apply); past it login fails
-  `timed_out`, aborting its term if it had polled.
+  the drain of the replaced session's writes, the wait for a committed login to apply) and the login's proposals,
+  even with `craft_raft_propose_timeout_ms` 0; past it login fails `timed_out`, aborting its term if it had polled.
 - While a login's fence is up, the old session's writes get `STALE_TERM`, which craft_client takes as "re-login".
   So a login attempt, even one that aborts, ends the owner's session; once `LoginAborted` has lifted the fence, the
   owner's own re-login succeeds.

@@ -492,6 +492,9 @@ TEST_F(CraftLoginClusterTest, ACleanupLooksAgainForAMemberThatDidntReply) {
 
     cluster_.up(2);
     EXPECT_EQ(cluster_.dev(2).fence_term(), 2u) << "the replayed abort was term 1's";
+    cluster_.dev(0).expire_overdue();
+    EXPECT_EQ(cluster_.dev(2).fence_term(), 2u) << "backed off: a member didn't reply";
+    cluster_.dev(0).end_unfinished_login_backoff();
     cluster_.dev(0).expire_overdue(); // the timer's retry
 
     EXPECT_EQ(cluster_.dev(2).fence_term(), 0u);

@@ -218,6 +218,14 @@ public:
     // replied. Used by the watchdog trigger (is_login=false, never quiesces) and by login_poll() (is_login=true).
     virtual async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t term, bool is_login,
                                                                               uint32_t timeout_ms) = 0;
+    // GetRSCommitLSN(term, is_login=false) to every OTHER member, waiting for every member up to timeout_ms as a login
+    // poll does, but fencing nothing: a new leader looking for unfinished logins must see every member's fence, which
+    // a majority's replies may not show. A transport must wait for all; the default (a watchdog poll) suits the
+    // in-process mocks, which answer for every member at once.
+    virtual async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns(uint64_t term,
+                                                                                    uint32_t timeout_ms) {
+        return poll_quorum_lsns(term, /*is_login=*/false, timeout_ms);
+    }
     virtual ~CraftPeerFetcher() = default;
 };
 
@@ -243,8 +251,10 @@ public:
     // The current RAFT leader's id, nil if none is known: login()'s redirect on a follower.
     virtual craft::peer_id_t leader_id() const { return {}; }
     // Proposes a key-only RAFT entry (no data payload). Completes with the entry's outcome once it has committed and
-    // applied on this member, or with an error if replication fails.
-    virtual async_status propose(sisl::blob header, sisl::blob key) = 0;
+    // applied on this member, or with an error if replication fails. `deadline`, if given, bounds the wait as
+    // craft_raft_propose_timeout_ms does (the earlier of the two wins): a login's proposals end with its deadline.
+    virtual async_status propose(sisl::blob header, sisl::blob key,
+                                 std::optional< std::chrono::steady_clock::time_point > deadline = std::nullopt) = 0;
     // Completes the proposals past their deadline (craft_raft_propose_timeout_ms) with timed_out: their entries may
     // still commit. HomeBlocks calls it every second for each partition's device, on one of its own timer's reactors.
     virtual void expire_overdue() {}
@@ -838,6 +848,12 @@ public:
     // The watermark mutex, so a test that isn't a friend can hold it the way a login does.
     AsyncMutex& watermark_mutex() { return watermark_mu_; }
 
+    // Ends the unfinished-login cleanup's backoff, as if it had passed: the timer's next call retries at once.
+    void end_unfinished_login_backoff() {
+        std::lock_guard lk{state_mu_};
+        unfinished_login_retry_at_ = {};
+    }
+
     // Highest watermark a committed append() proposed, or -1.
     int64_t last_proposed_sync_lsn() const {
         std::lock_guard lk{state_mu_};
@@ -1041,8 +1057,10 @@ private:
     // run. Fails NO_QUORUM if the leader isn't exactly at rs_commit_lsn afterwards (it holds a slot past it after a
     // late Sync, or a slot is still missing), STALE_TERM if a login replaced the session meanwhile, INTERNAL_ERROR if
     // the partition is or becomes faulted, and otherwise with propose_entry()'s error (NOT_LEADER, timed_out, ...).
+    // `login_term`, the login attempt's new term, rides the Sync, so it is rejected at commit if that attempt was
+    // aborted meanwhile (its verdicts rest on the fence the abort lifted).
     async_status login_sync(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
-                            std::vector< int64_t > empty_slots, uint64_t term);
+                            std::vector< int64_t > empty_slots, uint64_t term, uint64_t login_term = 0);
 
     // Login step 4, leader-only, under watermark_mu_: proposes InternalLogin{the new client's token, term + 1,
     // rs_commit_lsn} and waits for it to apply, which installs the new session. term is the session the login
@@ -1062,16 +1080,18 @@ private:
     async_status propose_login_aborted(AsyncMutex::Lock const& lock, uint64_t client_token, uint64_t session_term,
                                        uint64_t aborted_term);
     // login()'s steps, once it is the one login running here; `cancel` is its deadline's.
-    async_result< craft::LoginResult > run_login(uint64_t client_token, Canceller& cancel);
+    async_result< craft::LoginResult > run_login(uint64_t client_token, Canceller& cancel,
+                                                 std::optional< std::chrono::steady_clock::time_point > deadline);
     // on_become_leader()'s work: once this member can serve and is caught up, polls every member without fencing and
     // proposes LoginAborted for the highest fence above its session, unless a login of its own is running.
-    async_status abort_unfinished_login();
+    // `cancel` is stop()'s: it ends the waits.
+    async_status abort_unfinished_login(Canceller& cancel);
 
     // Proposes SyncRSCommitLSN{rs_commit_lsn, client_token, session term, empty_slots} through propose_entry() and
     // raises last_proposed_sync_lsn_ once it has applied. The caller holds watermark_mu_ (`lock`): append() and
     // login_sync().
     async_status propose_sync(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
-                              std::vector< int64_t > const& empty_slots, uint64_t term);
+                              std::vector< int64_t > const& empty_slots, uint64_t term, uint64_t login_term = 0);
 
     // Proposes an entry of `type` with `key` and waits for it to commit and apply, re-checking leadership and session
     // `term` first: fails NOT_LEADER or STALE_TERM without proposing, or with the proposal's error (the apply's, once
@@ -1106,6 +1126,7 @@ private:
         bool republish{false}; // InternalLogin: its truncation dropped overlay entries
         // InternalLogin: its new term. SyncRSCommitLSN: the session it was proposed in.
         uint64_t term{0};
+        uint64_t login_term{0}; // SyncRSCommitLSN: the login attempt's term, for a login's Sync (decided at commit)
         intrusive< homestore::repl_req_ctx > ctx{}; // this member's own proposal, if any; completed once applied
 
         // As the durable image holds it (CraftDurableState::pending).
@@ -1484,9 +1505,19 @@ private:
     // pending while requested > done, and HomeBlocks' timer retries it. One runs at a time.
     std::atomic< uint64_t > unfinished_login_requested_{0};
     std::atomic< uint64_t > unfinished_login_done_{0};
-    std::atomic< bool > unfinished_login_running_{false};
+    // Guarded by state_mu_: a cleanup is running; stop() refuses new ones and waits for the running one
+    // (unfinished_login_idle_); the next retry isn't before unfinished_login_retry_at_ (a voter didn't reply: backed
+    // off, as each retry polls every member).
+    bool unfinished_login_running_{false};
+    bool unfinished_login_stopped_{false};
+    shared< sisl::async::value_awaitable< bool > > unfinished_login_idle_;
+    std::chrono::steady_clock::time_point unfinished_login_retry_at_{};
+    std::shared_ptr< Canceller > unfinished_login_cancel_; // the running cleanup's; stop() cancels it
+    static constexpr std::chrono::seconds k_unfinished_login_backoff{30};
     // Runs the pending cleanup, if this member leads and can serve, and none is running.
     void try_unfinished_login_cleanup();
+    // While a login holds watermark_mu_: its deadline, which bounds its proposals too (propose_entry()).
+    std::optional< std::chrono::steady_clock::time_point > login_proposal_deadline_;
     // The running login's deadline (craft_login_timeout_ms) and how to end its waits, swept by expire_overdue().
     struct LoginDeadline {
         std::shared_ptr< Canceller > cancel;

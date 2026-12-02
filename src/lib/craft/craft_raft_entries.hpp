@@ -130,8 +130,11 @@ inline std::pair< sisl::blob, sisl::blob > split_craft_message(sisl::blob const&
 // Fixed prefix. Immediately followed by num_empty_slots × int64_t. `version` comes first, as in InternalLoginPayload.
 // term is the session the entry was proposed in: one that commits behind a newer InternalLogin is rejected.
 #pragma pack(push, 1)
+// Version 2 adds a trailer after the Empty slots: the login attempt's term (uint64_t), for a login's Sync, so one that
+// commits behind its login's LoginAborted is rejected. A Sync that isn't a login's is written as version 1.
 struct SyncRSCommitLSNPayload {
     static constexpr uint8_t VERSION{1};
+    static constexpr uint8_t VERSION_LOGIN{2};
     uint8_t version;
     int64_t rs_commit_lsn;
     uint64_t client_token;
@@ -204,26 +207,31 @@ static_assert(offsetof(CreateVolumeHeader, version) == 0 && offsetof(CreateVolum
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
-inline size_t sync_rs_commit_lsn_key_size(size_t num_empty) {
-    return sizeof(SyncRSCommitLSNPayload) + num_empty * sizeof(int64_t);
+inline size_t sync_rs_commit_lsn_key_size(size_t num_empty, bool login = false) {
+    return sizeof(SyncRSCommitLSNPayload) + num_empty * sizeof(int64_t) + (login ? sizeof(uint64_t) : 0);
 }
 
-// Writes the fixed payload followed by a packed int64_t array into buf. Caller must size buf via
-// sync_rs_commit_lsn_key_size(empty_slots.size()) first.
+// Writes the fixed payload followed by a packed int64_t array into buf, and for a login's Sync (login_term != 0) the
+// login's term after it. Caller must size buf via sync_rs_commit_lsn_key_size(empty_slots.size(), login_term != 0)
+// first.
 inline void serialize_sync_rs_commit_lsn(uint8_t* buf, int64_t rs_commit_lsn, uint64_t client_token, uint64_t term,
-                                         const std::vector< int64_t >& empty_slots) {
+                                         const std::vector< int64_t >& empty_slots, uint64_t login_term = 0) {
     // Zero the whole fixed prefix first so that any padding, which rides along as part of the persisted/replicated
     // entry, doesn't leak prior buffer contents or make equivalent entries byte-different.
     std::memset(buf, 0, sizeof(SyncRSCommitLSNPayload));
 
     auto* p = reinterpret_cast< SyncRSCommitLSNPayload* >(buf);
-    p->version = SyncRSCommitLSNPayload::VERSION;
+    p->version = login_term != 0 ? SyncRSCommitLSNPayload::VERSION_LOGIN : SyncRSCommitLSNPayload::VERSION;
     p->rs_commit_lsn = rs_commit_lsn;
     p->client_token = client_token;
     p->term = term;
     p->num_empty_slots = static_cast< uint32_t >(empty_slots.size());
     // empty_slots.data() may be null when empty; memcpy(dest, nullptr, 0) is UB regardless of count.
     if (!empty_slots.empty()) { std::memcpy(p + 1, empty_slots.data(), empty_slots.size() * sizeof(int64_t)); }
+    if (login_term != 0) {
+        std::memcpy(buf + sizeof(SyncRSCommitLSNPayload) + empty_slots.size() * sizeof(int64_t), &login_term,
+                    sizeof(login_term));
+    }
 }
 
 // A parsed SyncRSCommitLSN: the payload's fields, unpacked, and its Empty verdicts.
@@ -232,6 +240,7 @@ struct SyncRSCommitLSNEntry {
     uint64_t client_token;
     uint64_t term;
     std::vector< int64_t > empty_slots;
+    uint64_t login_term{0}; // the login attempt's term, for a login's Sync; 0 otherwise
 };
 
 // `key` is persisted RAFT log data replayed on apply -- a truncated or corrupt entry must not be trusted, so its
@@ -242,16 +251,22 @@ inline std::optional< SyncRSCommitLSNEntry > parse_sync_rs_commit_lsn(sisl::blob
     if (key.size() < sizeof(SyncRSCommitLSNPayload)) { return std::nullopt; }
     SyncRSCommitLSNPayload p;
     std::memcpy(&p, key.cbytes(), sizeof(p));
-    if (p.version != SyncRSCommitLSNPayload::VERSION || p.rs_commit_lsn < -1) { return std::nullopt; }
+    bool const login = p.version == SyncRSCommitLSNPayload::VERSION_LOGIN;
+    if ((p.version != SyncRSCommitLSNPayload::VERSION && !login) || p.rs_commit_lsn < -1) { return std::nullopt; }
     // The size needs to match exactly. This restriction can be lifted later
-    if (key.size() != sync_rs_commit_lsn_key_size(p.num_empty_slots)) { return std::nullopt; }
+    if (key.size() != sync_rs_commit_lsn_key_size(p.num_empty_slots, login)) { return std::nullopt; }
 
     // Copied rather than cast: the slots follow an odd-sized prefix, so they aren't int64_t-aligned.
     std::vector< int64_t > empty_slots(p.num_empty_slots);
     if (!empty_slots.empty()) {
         std::memcpy(empty_slots.data(), key.cbytes() + sizeof(p), empty_slots.size() * sizeof(int64_t));
     }
-    return SyncRSCommitLSNEntry{p.rs_commit_lsn, p.client_token, p.term, std::move(empty_slots)};
+    uint64_t login_term = 0;
+    if (login) {
+        std::memcpy(&login_term, key.cbytes() + sizeof(p) + empty_slots.size() * sizeof(int64_t), sizeof(login_term));
+        if (login_term == 0) { return std::nullopt; } // version 2 is a login's
+    }
+    return SyncRSCommitLSNEntry{p.rs_commit_lsn, p.client_token, p.term, std::move(empty_slots), login_term};
 }
 
 // Writes an InternalLogin key into buf, which must hold sizeof(InternalLoginPayload) bytes.
