@@ -23,7 +23,7 @@ namespace {
 constexpr uint8_t k_image_version = 1;
 
 // The image: this header, the client's name and address, then n_endpoints × (EndpointRecord, host, username,
-// password), members strictly ascending.
+// password).
 #pragma pack(push, 1)
 struct ImageHeader {
     uint8_t version;
@@ -120,7 +120,6 @@ std::optional< exposure_state > decode_exposure_state(uint8_t const* buf, size_t
         ep.port = e.port;
         peer_id_t member;
         std::memcpy(&member, e.member, sizeof(member));
-        if (!s.endpoints.empty() && !(s.endpoints.rbegin()->first < member)) { return std::nullopt; }
         s.endpoints.emplace_hint(s.endpoints.end(), member, std::move(ep));
     }
     if (!r.done()) { return std::nullopt; }

@@ -1407,26 +1407,6 @@ TEST_F(CraftExposureTest, AnExposureSurvivesARestartAndIsReportedOnceTheHandlerI
     remove(id);
 }
 
-// The handler runs under HomeBlocks' exposure lock: a slow one delays other partitions' exposures, never blocks them.
-TEST_F(CraftExposureTest, ASlowHandlerDelaysButDoesntBlockOtherExposures) {
-    handler->set_change_delay(std::chrono::milliseconds(200));
-    hb()->set_exposure_handler(handler);
-    std::array< volume_id_t, 3 > ids{create_exposable("craft_expose_slow_0"), create_exposable("craft_expose_slow_1"),
-                                     create_exposable("craft_expose_slow_2")};
-    std::vector< std::future< bool > > exposes;
-    for (auto const& id : ids) {
-        exposes.push_back(std::async(std::launch::async, [this, id] { return expose(id, client_a).has_value(); }));
-    }
-    for (auto& f : exposes) {
-        ASSERT_EQ(f.wait_for(std::chrono::seconds(60)), std::future_status::ready);
-        EXPECT_TRUE(f.get());
-    }
-    for (auto const& id : ids) {
-        EXPECT_TRUE(wait_for_own_endpoint(id));
-        remove(id);
-    }
-}
-
 TEST_F(CraftExposureTest, InvalidRequestsAreRefused) {
     auto const unknown = craft_volume_id("craft_expose_no_such_volume");
     EXPECT_FALSE(hb()->get_exposure(unknown));

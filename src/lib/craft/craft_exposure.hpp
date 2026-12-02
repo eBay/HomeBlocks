@@ -48,8 +48,8 @@ struct craft_exposure_sb_t {
 inline const std::string craft_exposure_meta_name{"CraftExposure"};
 
 // decode returns std::nullopt for anything malformed: another version, a length that disagrees with the counts, an
-// unexposed state holding a client or endpoints, an exposed one without a client name, an endpoint without a host, or
-// members out of order.
+// unexposed state holding a client or endpoints, an exposed one without a client name, or an endpoint without a
+// host.
 std::vector< uint8_t > encode_exposure_state(exposure_state const& s);
 std::optional< exposure_state > decode_exposure_state(uint8_t const* buf, size_t len);
 

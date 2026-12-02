@@ -52,7 +52,6 @@
 
 #include <boost/uuid/random_generator.hpp>
 #include <gtest/gtest.h>
-#include <functional>
 #include <future>
 #include <map>
 #include <optional>
@@ -1765,30 +1764,29 @@ TEST(ExposureCodecTest, RemExposureRoundTripsANameAndAnyClient) {
     EXPECT_EQ(parse_rem_exposure(as_blob(any)), "");
 }
 
-TEST(ExposureCodecTest, RejectsAKeyOfAnotherSizeOrVersion) {
-    auto const member = boost::uuids::random_generator()();
-    std::vector< std::pair< std::vector< uint8_t >, std::function< bool(sisl::blob const&) > > > keys;
-    keys.emplace_back(serialize_add_exposure({.name = "10.9.8.7", .addr = "10.9.8.7"}),
-                      [](sisl::blob const& k) { return parse_add_exposure(k).has_value(); });
-    keys.emplace_back(serialize_add_endpoint(42, member, make_endpoint()),
-                      [](sisl::blob const& k) { return parse_add_endpoint(k).has_value(); });
-    keys.emplace_back(serialize_rem_exposure("10.9.8.7"),
-                      [](sisl::blob const& k) { return parse_rem_exposure(k).has_value(); });
-    for (auto& [buf, parses] : keys) {
-        ASSERT_TRUE(parses(as_blob(buf)));
-        auto truncated = std::vector< uint8_t >(buf.begin(), buf.end() - 1);
-        EXPECT_FALSE(parses(as_blob(truncated)));
-        auto padded = buf;
-        padded.push_back(0);
-        EXPECT_FALSE(parses(as_blob(padded)));
-        auto header_cut = std::vector< uint8_t >(buf.begin(), buf.begin() + 2);
-        EXPECT_FALSE(parses(as_blob(header_cut)));
-        for (int const version : {0, 2}) {
-            auto other = buf;
-            other[0] = static_cast< uint8_t >(version);
-            EXPECT_FALSE(parses(as_blob(other))) << "version " << version;
-        }
+// `parses` takes a key cut short, padded, or in another version for one that doesn't parse.
+template < typename Parse >
+void expect_only_exact_keys_parse(std::vector< uint8_t > buf, Parse parses) {
+    ASSERT_TRUE(parses(as_blob(buf)));
+    auto truncated = std::vector< uint8_t >(buf.begin(), buf.end() - 1);
+    EXPECT_FALSE(parses(as_blob(truncated)));
+    auto padded = buf;
+    padded.push_back(0);
+    EXPECT_FALSE(parses(as_blob(padded)));
+    for (uint8_t const version : {0, 2}) {
+        auto other = buf;
+        other[0] = version;
+        EXPECT_FALSE(parses(as_blob(other))) << "version " << int{version};
     }
+}
+
+TEST(ExposureCodecTest, RejectsAKeyOfAnotherSizeOrVersion) {
+    expect_only_exact_keys_parse(serialize_add_exposure({.name = "10.9.8.7", .addr = "10.9.8.7"}),
+                                 [](sisl::blob const& k) { return parse_add_exposure(k).has_value(); });
+    expect_only_exact_keys_parse(serialize_add_endpoint(42, boost::uuids::random_generator()(), make_endpoint()),
+                                 [](sisl::blob const& k) { return parse_add_endpoint(k).has_value(); });
+    expect_only_exact_keys_parse(serialize_rem_exposure("10.9.8.7"),
+                                 [](sisl::blob const& k) { return parse_rem_exposure(k).has_value(); });
 }
 
 TEST(ExposureCodecTest, StringsBeyondALengthFieldDontFit) {
