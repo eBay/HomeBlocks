@@ -779,7 +779,11 @@ void HomeBlocksImpl::hand_off_craft_leadership(volume_id_t const& id) {
         if (creating_vols_.contains(id)) { return forget(); }
         if (auto const it = vol_map_.find(id); it != vol_map_.end()) { vol = it->second; }
     }
-    if (vol && vol->serves_craft() && !is_restricted()) { return forget(); }
+    if (vol && vol->serves_craft() && !is_restricted()) {
+        // A login the previous leader left unfinished would keep the old session fenced: this leader ends it.
+        if (auto const dev = vol->craft_dev_ref()) { dev->on_become_leader(); }
+        return forget();
+    }
     auto const rd = homestore::hs()->repl_service().get_repl_dev(id);
     // Its stage before its RAFT server: once a destroyed group's reaper has run, the server is freed, and is_leader()
     // would read freed memory.

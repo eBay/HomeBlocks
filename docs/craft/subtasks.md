@@ -192,10 +192,13 @@ term across the replica set.
 
 **Status:** steps 1–6 are assembled in `CraftReplDev::login()` (PR 9, SDSTOR-22893), with the integration test in
 `test_craft_login_cluster.cpp`. T in step 1 is the latest committed `InternalLogin`'s term, which the leader waits to
-apply before polling, rather than its applied session term. Not done yet: the quiesce release and login deadline,
-`NOT_LEADER` in place of the redirect, and the one-login-per-partition rule across leaders (PR 10, with
-`LoginAborted`), and the unfenced pre-sync phase of [resync.md](resync.md) §4.6 (in #198), a follow-up. Until PR 10 a failed
-login leaves its quiesce until the next login applies or the member restarts, and the client retries.
+apply before polling, rather than its applied session term. PR 10 (SDSTOR-22910) replaced the quiesce release and
+its replica-side timeout with §4.6's committed outcome: a failed login proposes `LoginAborted`, a new leader aborts a
+login another leader left unfinished, and the fence (persisted, with `aborted_upto`) lifts only through that or the
+login's `InternalLogin`. It also added the login deadline (`craft_login_timeout_ms`), one login at a time on a leader
+(busy), and a drain that waits for the replaced session's writes only. Across leaders, RAFT orders the outcomes. A
+follower keeps the `term = 0` redirect (the `NOT_LEADER` error of C1 was dropped). Not done: the unfenced pre-sync
+phase of [resync.md](resync.md) §4.6 (in #198), a follow-up.
 
 ---
 

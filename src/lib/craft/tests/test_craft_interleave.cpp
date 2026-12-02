@@ -864,7 +864,7 @@ private:
         bool const p2_responds = !self_polled || chance(0.35);
         int64_t rs = -1;
         if (self_polled) {
-            auto polled = start< result< RsCommitLsnReply > >(dev_->get_rs_commit_lsn(term_, /*is_login=*/true));
+            auto polled = start< result< RsCommitLsnReply > >(dev_->get_rs_commit_lsn(term_ + 1, /*is_login=*/true));
             if (!polled->has_value() || !**polled) return violation("this member's login poll failed");
             rs = (**polled)->lsns.last_append_lsn;
         }

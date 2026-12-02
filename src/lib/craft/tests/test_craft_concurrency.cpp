@@ -760,6 +760,80 @@ sisl::async::task< void > take_and_release(AsyncMutex& mu, std::vector< std::uin
 // Waiters that release as soon as they get the mutex resume one after another, not each inside the last one's
 // release(): a long queue of them (every queued Resolve failing its recheck when leadership goes) mustn't run the
 // releasing thread out of stack.
+// lock(Canceller&): a cancel ends a queued wait (nullopt), and the mutex passes on as if it never queued.
+TEST(AsyncMutexTest, ACancelEndsAQueuedWait) {
+    AsyncMutex mu;
+    auto first = mu.try_lock();
+    ASSERT_TRUE(first.has_value());
+    Canceller cancel;
+    std::optional< std::optional< AsyncMutex::Lock > > got;
+    homeblocks::detail::detach(
+        [](AsyncMutex& mu, Canceller& cancel,
+           std::optional< std::optional< AsyncMutex::Lock > >& got) -> sisl::async::task< void > {
+            got = co_await mu.lock(cancel);
+        }(mu, cancel, got));
+    EXPECT_FALSE(got.has_value());
+
+    cancel.cancel();
+    ASSERT_TRUE(got.has_value());
+    EXPECT_FALSE(got->has_value()) << "cancelled: no lock";
+
+    first.reset();
+    EXPECT_FALSE(mu.locked()) << "nobody left in the queue";
+}
+
+// A hand-off that comes first wins: the waiter holds the mutex, and a later cancel changes nothing.
+TEST(AsyncMutexTest, AHandOffBeatsALaterCancel) {
+    AsyncMutex mu;
+    auto first = mu.try_lock();
+    ASSERT_TRUE(first.has_value());
+    Canceller cancel;
+    std::optional< std::optional< AsyncMutex::Lock > > got;
+    homeblocks::detail::detach(
+        [](AsyncMutex& mu, Canceller& cancel,
+           std::optional< std::optional< AsyncMutex::Lock > >& got) -> sisl::async::task< void > {
+            got = co_await mu.lock(cancel);
+        }(mu, cancel, got));
+
+    first.reset();
+    ASSERT_TRUE(got.has_value());
+    ASSERT_TRUE(got->has_value());
+    cancel.cancel();
+    EXPECT_TRUE(mu.locked());
+    got->reset();
+    EXPECT_FALSE(mu.locked());
+}
+
+// A cancellable wait whose frame is destroyed while queued forgets its cancel steps: a later cancel resumes nothing
+// (under ASan, resuming the destroyed frame would be a use-after-free), and the mutex still passes on.
+TEST(AsyncMutexTest, ADestroyedCancellableWaitIsForgotten) {
+    AsyncMutex mu;
+    auto first = mu.try_lock();
+    ASSERT_TRUE(first.has_value());
+    Canceller cancel;
+    {
+        auto abandoned = stdexec::connect(
+            stdexec::write_env(mu.lock(cancel), stdexec::prop{stdexec::get_scheduler, exec::inline_scheduler{}}),
+            DropReceiver{});
+        stdexec::start(abandoned);
+    } // destroyed while queued behind `first`
+    cancel.cancel();
+    first.reset();
+    EXPECT_FALSE(mu.locked());
+}
+
+// A wait that starts after the cancel gives up at once, without queueing.
+TEST(AsyncMutexTest, AWaitAfterACancelGivesUpAtOnce) {
+    AsyncMutex mu;
+    auto first = mu.try_lock();
+    Canceller cancel;
+    cancel.cancel();
+    auto const got = homeblocks::detail::sync_get(mu.lock(cancel));
+    EXPECT_FALSE(got.has_value());
+    first.reset();
+    EXPECT_FALSE(mu.locked());
+}
+
 TEST(AsyncMutexTest, WaitersThatReleaseAtOnceDontNest) {
     AsyncMutex mu;
     auto first = mu.try_lock();

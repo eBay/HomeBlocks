@@ -190,12 +190,15 @@ async_status async_unmap(volume_handle const& vol, uint64_t addr, uint64_t len);
 // craft::craft_error (e.g. STALE_TERM, NOT_LEADER). See docs/craft/api.md and the CRAFT-Design wiki.
 // Note: login() returns a craft::LoginResult redirect (term==0) on NOT_LEADER, not a craft::craft_error.
 
-// Establishes the session; returns members, starting dLSN, term and the volume geometry. The new term is the latest
-// committed login's + 1; dLSN is the last durable dLSN (the client's next write takes dLSN + 1); members are the RAFT
-// voters' ids with an empty addr, for the caller to fill in. A follower returns a redirect craft::LoginResult
-// (term==0, leader_hint set) -- not an error -- so the client can retry the right replica. Other failures (NO_QUORUM,
-// STALE_TERM, OFFLINE before the group is ready for traffic) are returned as errors, and the client retries. See
-// docs/craft/api.md for where this still differs from docs/craft/resync.md §4.6 (HomeBlocks #198).
+// Establishes the session; returns members, starting dLSN, term and the volume geometry. The new term is above every
+// session, fence and aborted login (the latest committed login's + 1 unless one was aborted); dLSN is the last durable
+// dLSN (the client's next write takes dLSN + 1); members are the RAFT voters' ids with an empty addr, for the caller
+// to fill in. A follower returns a redirect craft::LoginResult (term==0, leader_hint set) -- not an error -- so the
+// client can retry the right replica. Other failures are returned as errors, and the client retries: NO_QUORUM,
+// STALE_TERM, OFFLINE before the group is ready for traffic, device_or_resource_busy while another login runs there,
+// timed_out past craft_login_timeout_ms. A login that fails after fencing the members ends with LoginAborted, which
+// re-admits the old session. See docs/craft/api.md for where this still differs from docs/craft/resync.md §4.6
+// (HomeBlocks #198).
 [[nodiscard]] async_result< craft::LoginResult > login(volume_handle const& vol, uint64_t client_token);
 
 // Explicit session teardown. Term-fenced; leader propagates InternalLogout to all live replicas so

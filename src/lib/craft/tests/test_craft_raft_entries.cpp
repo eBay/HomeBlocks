@@ -2448,7 +2448,120 @@ status replace_on_delete(lba_t, lba_t, std::vector< homestore::blk_id >& freed) 
     return ok();
 }
 
+// ── LoginAborted (SDSTOR-22910) ──────────────────────────────────────────────
+
+std::vector< uint8_t > make_login_aborted_key(uint64_t client_token, uint64_t term) {
+    std::vector< uint8_t > buf(sizeof(LoginAbortedPayload));
+    serialize_login_aborted(buf.data(), client_token, term);
+    return buf;
+}
+
+TEST(LoginAbortedCodecTest, RoundTrip) {
+    auto buf = make_login_aborted_key(/*client_token=*/42, /*term=*/5);
+    EXPECT_EQ(buf[0], LoginAbortedPayload::VERSION);
+    auto const out = parse_login_aborted(as_blob(buf));
+    ASSERT_TRUE(out);
+    EXPECT_EQ(out->client_token, 42u);
+    EXPECT_EQ(out->term, 5u);
+}
+
+TEST(LoginAbortedCodecTest, RejectsAnotherSizeVersionOrTermZero) {
+    auto buf = make_login_aborted_key(/*client_token=*/42, /*term=*/5);
+    auto truncated = std::vector< uint8_t >(buf.begin(), buf.end() - 1);
+    EXPECT_FALSE(parse_login_aborted(as_blob(truncated)));
+    auto padded = buf;
+    padded.push_back(0);
+    EXPECT_FALSE(parse_login_aborted(as_blob(padded)));
+    auto other = buf;
+    other[0] = LoginAbortedPayload::VERSION + 1;
+    EXPECT_FALSE(parse_login_aborted(as_blob(other)));
+    auto zero = make_login_aborted_key(42, /*term=*/0);
+    EXPECT_FALSE(parse_login_aborted(as_blob(zero)));
+}
+
+// Committed, it ends its login: the term is final, and the fence that login raised here lifts. A newer login's fence
+// is left alone.
+TEST_F(CraftRaftEntriesTest, LoginAbortedLiftsOnlyItsOwnLoginsFence) {
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/2, /*is_login=*/true)).has_value());
+    commit(1, make_header(CraftEntryType::LoginAborted), make_login_aborted_key(7, /*term=*/1)); // an older login's
+    EXPECT_EQ(dev_->fence_term(), 2u);
+    EXPECT_EQ(dev_->aborted_upto(), 1u);
+
+    commit(2, make_header(CraftEntryType::LoginAborted), make_login_aborted_key(7, /*term=*/2));
+    EXPECT_EQ(dev_->fence_term(), 0u) << "back to the session";
+    EXPECT_EQ(dev_->aborted_upto(), 2u);
+
+    // D6: a delayed poll for the aborted login doesn't fence again.
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/2, /*is_login=*/true)).has_value());
+    EXPECT_EQ(dev_->fence_term(), 0u);
+}
+
+// An abort that commits behind its login's InternalLogin loses: the session is installed, and stays.
+TEST_F(CraftRaftEntriesTest, LoginAbortedBehindItsInternalLoginIsIgnored) {
+    commit(1, make_header(CraftEntryType::InternalLogin), make_internal_login_key(7, /*term=*/1, /*rs=*/-1));
+    commit(2, make_header(CraftEntryType::LoginAborted), make_login_aborted_key(7, /*term=*/1));
+    EXPECT_EQ(dev_->term(), 1u);
+    EXPECT_EQ(dev_->aborted_upto(), 0u);
+}
+
+// A repeated poll for the same login waits for the fence to be durable too: when the first poll's persist failed, it
+// fails the same way rather than counting as fenced.
+TEST_F(CraftRaftEntriesTest, ARepeatedPollWaitsForADurableFence) {
+    auto* store = with_store();
+    store->fail_persist = true;
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/3, /*is_login=*/true)).has_value());
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/3, /*is_login=*/true)).has_value())
+        << "the fence isn't durable yet";
+    store->fail_persist = false;
+    auto const r = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/3, /*is_login=*/true));
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(r->fence_term, 3u);
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->fence_term, 3u);
+}
+
+// The fence and aborted_upto survive a restart: a restart must not lift a fence, nor let a login reuse an aborted term.
+TEST_F(CraftRaftEntriesTest, TheFenceAndAbortsSurviveARestart) {
+    auto* store = with_store();
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/3, /*is_login=*/true)).has_value());
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->fence_term, 3u) << "persisted before the poll's reply";
+    commit(1, make_header(CraftEntryType::LoginAborted), make_login_aborted_key(7, /*term=*/2));
+    ASSERT_TRUE(store->saved);
+    auto image = *store->saved;
+    EXPECT_EQ(image.aborted_upto, 2u);
+
+    restart(image, {});
+
+    EXPECT_EQ(dev_->fence_term(), 3u);
+    EXPECT_EQ(dev_->aborted_upto(), 2u);
+}
+
 // ── codec ──
+
+// v4 carries the fence and aborted_upto; a v3 image (without them) still decodes, with both 0.
+TEST(CraftDurableStateCodec, CarriesTheFenceAndDecodesAV3Image) {
+    auto s = sample_state();
+    s.fence_term = 4;
+    s.aborted_upto = 3;
+    auto const v4 = encode_durable_state(s);
+    auto const d4 = decode_durable_state(v4.data(), v4.size());
+    ASSERT_TRUE(d4);
+    EXPECT_EQ(*d4, s);
+
+    // v3: the header without its last two fields, version 3.
+    constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
+    std::vector< uint8_t > v3(v4.begin(), v4.begin() + k_v3_header);
+    v3.insert(v3.end(), v4.begin() + k_v3_header + 2 * sizeof(uint64_t), v4.end());
+    uint32_t const three = 3;
+    std::memcpy(v3.data() + 8, &three, sizeof(three));
+    auto const d3 = decode_durable_state(v3.data(), v3.size());
+    ASSERT_TRUE(d3);
+    auto expected = s;
+    expected.fence_term = 0;
+    expected.aborted_upto = 0;
+    EXPECT_EQ(*d3, expected);
+}
 
 TEST(CraftDurableStateCodec, RoundTrips) {
     for (auto const& s : {sample_state(), CraftDurableState{}}) {

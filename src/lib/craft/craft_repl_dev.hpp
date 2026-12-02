@@ -23,6 +23,7 @@
 #include <sisl/async/shared_awaitable.hpp> // persist_state()'s callers wait for the round that covers them
 #include <sisl/async/value_awaitable.hpp>  // stop_apply() waits for the apply queue to go idle
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -107,6 +108,9 @@ struct QuorumSlotResponse {
 struct RsCommitLsnReply {
     craft::lsn_pair lsns{};
     uint64_t term{0};
+    // The member's login fence after this poll: the term of the latest login that fenced it (0 if none). Above `term`,
+    // a login is unfinished there: it neither installed nor aborted yet.
+    uint64_t fence_term{0};
 };
 
 // One member's reply to a GetRSCommitLSN broadcast (poll_quorum_lsns), tagged the same way.
@@ -407,6 +411,10 @@ struct CraftDurableState {
     // Every login that took effect, term -> watermark, as login_rs_: a restart tells a journal record a login dropped
     // by it (the first login after the record's term has a watermark below the record's slot).
     std::map< uint64_t, int64_t > logins{};
+    // The login fence (CraftReplDev::fence_term_) and the highest aborted login term (aborted_upto_). Persisted: a
+    // restart must not lift a fence, and an aborted term must never be reused.
+    uint64_t fence_term{0};
+    uint64_t aborted_upto{0};
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -536,16 +544,18 @@ public:
     // op (craft_error::STALE_TERM on mismatch); commit_lsn is the piggybacked commit that advances the frontier.
     // There is no standalone commit verb on the wire: every IO is its carrier.
 
-    // Full login sequence (leader-only, S7 / SDSTOR-22744): the RAFT leader assigns the session term -- the latest
-    // committed login's term + 1 -- and returns it here; a server forwards LOGIN, it does not mint terms. Waits for
-    // that login to apply here, then runs the poll, pre-resolution, the login's SyncRSCommitLSN and its InternalLogin
-    // under watermark_mu_ (one login at a time on this member). Returns {members (ids only), dLSN = the watermark, the
+    // Full login sequence (leader-only, S7 / SDSTOR-22744): the RAFT leader assigns the session term -- above every
+    // session, fence and aborted login it knows of (next_login_term_locked()) -- and returns it here; a server forwards
+    // LOGIN, it does not mint terms. Waits for the latest committed login to apply here, then runs the poll,
+    // pre-resolution, the login's SyncRSCommitLSN and its InternalLogin under watermark_mu_. One login at a time on
+    // this member (device_or_resource_busy), bounded by craft_login_timeout_ms (timed_out). A login that fails after
+    // its poll proposes LoginAborted, which lifts its fence. Returns {members (ids only), dLSN = the watermark, the
     // last durable dLSN (the client's next write is dLSN + 1), term}; homeblocks::login() adds the volume's geometry. A
     // follower returns craft::LoginResult{term=0, leader_hint} (a redirect, NOT an error) so the client can retry;
-    // OFFLINE while the group isn't ready for traffic or the overlay is being rebuilt. Departures from
-    // docs/craft/resync.md §4.6 (no pre-sync phase, no LoginAborted, no deadline yet) are listed at its definition.
+    // OFFLINE while the group isn't ready for traffic or the overlay is being rebuilt. How it follows
+    // docs/craft/resync.md §4.6, and where it still differs (no pre-sync phase), is listed at its definition.
     // Not abandonable: its caller lets it run to completion (homeblocks::login() does), since a proposal it awaits
-    // completes into its frame. Its waits end by themselves: proposals and peer calls have deadlines.
+    // completes into its frame. Its waits end by themselves or through its deadline, which completes them.
     async_result< craft::LoginResult > login(uint64_t client_token);
 
     // Explicit end of session. Term-fenced; the leader propagates InternalLogout so subsequent IO at the old term
@@ -668,6 +678,15 @@ public:
         std::lock_guard lk{state_mu_};
         return persisted_durable_commit_;
     }
+    // The login fence (fence_term_) and the highest aborted login term (aborted_upto_).
+    uint64_t fence_term() const {
+        std::lock_guard lk{state_mu_};
+        return fence_term_;
+    }
+    uint64_t aborted_upto() const {
+        std::lock_guard lk{state_mu_};
+        return aborted_upto_;
+    }
     uint64_t client_token() const {
         std::lock_guard lk{state_mu_};
         return state_.client_token;
@@ -690,11 +709,17 @@ public:
 
     // Test seam: a proposer the device doesn't own (a mock the test keeps), in place of create()'s.
     void set_raft_proposer(CraftRaftProposer* p) { raft_proposer_ = p; }
-    // HomeBlocks' timer, every second: the proposals (CraftRaftProposer::expire_overdue()) and the journal writes
+    // This member became the RAFT leader (the volume's listener): ends a login another leader left unfinished, whose
+    // fence would otherwise keep the old session out until the next login (resync.md Case 5). Runs detached.
+    void on_become_leader();
+    // HomeBlocks' timer, every second: a login past craft_login_timeout_ms has its waits ended, the proposals
+    // (CraftRaftProposer::expire_overdue()) and the journal writes
     // (CraftJournalBackend::expire_overdue()) past their deadline fail, and a checkpoint trigger that didn't checkpoint
     // is tried again (retry_checkpoint()), and the journal is reclaimed up to a floor that moved (request_reclaim()):
     // neither of these two once the partition faulted (see faulted_).
     void expire_overdue() {
+        expire_login_deadline(std::chrono::steady_clock::now());
+        try_unfinished_login_cleanup(); // a pending cleanup, until it succeeds
         if (raft_proposer_) raft_proposer_->expire_overdue();
         journal_->expire_overdue();
         if (is_faulted()) return; // its journal and index stay as the fault left them
@@ -998,15 +1023,17 @@ private:
         // (VoterTally), not quiesced.size().
         std::vector< craft::peer_id_t > quiesced{};
     };
-    async_result< LoginPoll > login_poll(uint64_t term);
+    async_result< LoginPoll > login_poll(uint64_t term, uint64_t new_term);
 
     // Login step 2, leader-only: waits for this member's writes still in flight (the poll quiesced them, so each lands
     // published), then resolves every slot this member lacks up to rs_commit_lsn, holes below its own
     // last_append_lsn included, counting only the quiesced members' lacks. All or nothing: the watermark is fixed by
     // the poll, so any slot left unresolved fails NO_QUORUM before anything is proposed; a partition that is or becomes
     // faulted fails INTERNAL_ERROR. Returns the Empty verdicts the login's SyncRSCommitLSN carries.
+    // `cancel`, if given, is the login deadline's: it ends the wait for the writes in flight (timed_out).
     async_result< std::vector< int64_t > > login_resolve(int64_t rs_commit_lsn, uint64_t term,
-                                                         std::vector< craft::peer_id_t > quiesced);
+                                                         std::vector< craft::peer_id_t > quiesced,
+                                                         Canceller* cancel = nullptr);
 
     // Login step 3, leader-only, under watermark_mu_ (`lock` is the proof): proposes SyncRSCommitLSN{rs_commit_lsn,
     // the new client's token, the step-2 verdicts} and waits for the leader to apply it, then checks the leader is
@@ -1024,7 +1051,21 @@ private:
     // rs_commit_lsn (another leader's, after a leadership change), INTERNAL_ERROR if the partition is or becomes
     // faulted, and otherwise with propose_entry()'s error (NOT_LEADER, timed_out: the entry may still commit, ...).
     async_status login_install(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
-                               uint64_t term);
+                               uint64_t term, uint64_t new_term);
+    // The term a login replacing session `term` takes: above every session, fence and aborted login this member knows
+    // of (resync.md §4.6 phase 0), and above any fence a poll found on another member.
+    uint64_t next_login_term_locked(uint64_t term) const {
+        return std::max({term, login_fence_term_, fence_term_, aborted_upto_, seen_fence_term_}) + 1;
+    }
+    // Proposes LoginAborted{term} and waits for it to apply. Best effort: a login that gives up after its poll calls it
+    // and returns its own error whatever this returns.
+    async_status propose_login_aborted(AsyncMutex::Lock const& lock, uint64_t client_token, uint64_t session_term,
+                                       uint64_t aborted_term);
+    // login()'s steps, once it is the one login running here; `cancel` is its deadline's.
+    async_result< craft::LoginResult > run_login(uint64_t client_token, Canceller& cancel);
+    // on_become_leader()'s work: once this member can serve and is caught up, polls every member without fencing and
+    // proposes LoginAborted for the highest fence above its session, unless a login of its own is running.
+    async_status abort_unfinished_login();
 
     // Proposes SyncRSCommitLSN{rs_commit_lsn, client_token, session term, empty_slots} through propose_entry() and
     // raises last_proposed_sync_lsn_ once it has applied. The caller holds watermark_mu_ (`lock`): append() and
@@ -1083,10 +1124,10 @@ private:
     // once stop_apply() has run, nothing changes.
     void enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots = {});
     std::optional< PendingApply > next_apply();
-    // login(): resumes once an InternalLogin at `term` or newer has applied here (state_.term >= term). Fails
-    // INTERNAL_ERROR on a faulted partition and operation_canceled once the queue is stopped. No deadline of its own:
-    // a caller that gives up destroys its frame, and the waiter leaves the list (see drain_writes()).
-    async_status wait_login_applied(uint64_t term);
+    // login(): resumes once a login at `term` or newer has applied here (state_.term >= term), or a LoginAborted for
+    // it has (aborted_upto_ >= term). Fails INTERNAL_ERROR on a faulted partition, operation_canceled once the queue is
+    // stopped, and timed_out if `cancel` ends the wait (the login deadline).
+    async_status wait_login_applied(uint64_t term, Canceller& cancel);
     // Resumes the login waiters to re-check (after an InternalLogin applies, the queue goes idle, or it stops). Call it
     // without apply_mu_. Each waiter comes off the list just before it resumes, and one pass runs at a time, as in
     // release_slot_write(): a login resumed first may destroy another still waiting, whose guard then takes it off the
@@ -1302,12 +1343,17 @@ private:
     // login still holds, and logs them under `who`. Takes state_mu_.
     void erase_login_dropped(std::vector< JournalSlot >& slots, std::string_view who);
     // True if a login poll has quiesced writes at term. Caller holds state_mu_.
-    bool write_quiesced_locked(uint64_t term) const { return quiesce_term_ && term <= *quiesce_term_; }
+    bool write_quiesced_locked(uint64_t term) const { return term < fence_term_; }
     // Releases lsn's write claim. The release that empties in_flight_write_dlsns_ resumes the drain_writes() callers on
     // this thread, one at a time; a release made while it does leaves them to it.
     void release_slot_write(int64_t lsn);
     // Waits until no journal write is in flight. The caller fences new writes first, or the wait may not end.
     sisl::async::task< void > drain_writes();
+    // Waits until no write of a session at or below `upto_term` is in flight (fills count as every session's): a newer
+    // session's writes don't hold it. False if `cancel` ended the wait first (the login deadline).
+    sisl::async::task< bool > drain_writes(uint64_t upto_term, Canceller& cancel);
+    // A write of a session at or below upto_term (or any write, without one) is in flight. Caller holds state_mu_.
+    bool writes_in_flight_locked(std::optional< uint64_t > upto_term) const;
     struct SlotWriteClaim {
         CraftReplDev* dev;
         int64_t lsn;
@@ -1365,9 +1411,17 @@ private:
     // In-flight writes above a committed login's watermark: the login dropped their slots, so each discards itself
     // when it lands. Erased with the claim.
     std::set< int64_t > truncated_in_flight_;
-    std::vector< std::shared_ptr< sisl::async::value_awaitable< bool > > > drain_waiters_; // drain_writes() callers
-    bool resuming_drains_{false}; // a release_slot_write() is resuming drain_waiters_
-    mutable std::mutex state_mu_; // guards state_, missing_lsns_, empty_lsns_, in_flight_write_dlsns_,
+    // The session term of each client write in in_flight_write_dlsns_ (a fill has none: it counts as every session's),
+    // for drain_writes(upto_term). Erased with the claim.
+    std::map< int64_t, uint64_t > in_flight_write_terms_;
+    // A drain_writes() caller: resumed with true once no write it waits for is in flight, false if cancelled.
+    struct DrainWaiter {
+        std::shared_ptr< sisl::async::value_awaitable< bool > > drained;
+        std::optional< uint64_t > upto_term; // nullopt: every write
+    };
+    std::vector< DrainWaiter > drain_waiters_; // drain_writes() callers
+    bool resuming_drains_{false};              // a release_slot_write() is resuming drain_waiters_
+    mutable std::mutex state_mu_;              // guards state_, missing_lsns_, empty_lsns_, in_flight_write_dlsns_,
                                   // truncated_in_flight_, drain_waiters_, resuming_drains_, last_checkpoint_lsn_,
                                   // client_commit_lsn_, and the durable-state members (durable_ and its bookkeeping)
 
@@ -1424,6 +1478,24 @@ private:
     // and wait their turn.
     AsyncMutex watermark_mu_;
     std::atomic< bool > watchdog_round_in_flight_{false}; // single-flight gate for a whole watchdog_sync() round
+    // One login at a time on this member: a second gets device_or_resource_busy (S7 / C2).
+    std::atomic< bool > login_running_{false};
+    // Unfinished-login cleanups requested (on_become_leader()) and the last request a cleanup succeeded for: one is
+    // pending while requested > done, and HomeBlocks' timer retries it. One runs at a time.
+    std::atomic< uint64_t > unfinished_login_requested_{0};
+    std::atomic< uint64_t > unfinished_login_done_{0};
+    std::atomic< bool > unfinished_login_running_{false};
+    // Runs the pending cleanup, if this member leads and can serve, and none is running.
+    void try_unfinished_login_cleanup();
+    // The running login's deadline (craft_login_timeout_ms) and how to end its waits, swept by expire_overdue().
+    struct LoginDeadline {
+        std::shared_ptr< Canceller > cancel;
+        std::chrono::steady_clock::time_point at;
+    };
+    std::mutex login_deadline_mu_;
+    std::optional< LoginDeadline > login_deadline_; // guarded by login_deadline_mu_
+    // Cancels the running login's waits once its deadline has passed.
+    void expire_login_deadline(std::chrono::steady_clock::time_point now);
     int64_t last_proposed_sync_lsn_{-1}; // highest SyncRSCommitLSN this leader committed: append()'s or a login's
                                          // (guarded by state_mu_)
     int64_t applied_sync_lsn_{-1};       // highest SyncRSCommitLSN watermark applied here (guarded by state_mu_)
@@ -1440,10 +1512,17 @@ private:
     // logins aren't. dropped_by_login_locked() reads it. The image keeps it too (durable_.logins), with the Empty
     // verdicts: recovery tells a dead journal record by both. Never pruned. Guarded by state_mu_.
     std::map< uint64_t, int64_t > login_rs_;
-    // Writes at or below this term are quiesced by a login poll (STALE_TERM); unset until the first poll. Only rises.
-    // Fences writes only: reads, keep_alive and leader rounds go on. In memory only: a member that restarts before the
-    // login finishes comes back unquiesced, a case left undefined. Guarded by state_mu_.
-    std::optional< uint64_t > quiesce_term_;
+    // The login fence (resync.md §4.6 "Terms"): the new session's term of the latest login poll here. Writes below it
+    // are quiesced (STALE_TERM); reads, keep_alive and leader rounds go on. It lifts only through a committed outcome:
+    // the login's InternalLogin (the session reaches it) or its LoginAborted (lowered back to the session). Persisted
+    // (durable_.fence_term), so a restart doesn't lift it. Guarded by state_mu_.
+    uint64_t fence_term_{0};
+    // The highest term a committed LoginAborted ended: final, so an InternalLogin at or below it is rejected, and no
+    // login takes it again. Persisted (durable_.aborted_upto). Guarded by state_mu_.
+    uint64_t aborted_upto_{0};
+    // The highest fence a login poll found on another member (an unfinished login there): the next login's term goes
+    // above it. In memory. Guarded by state_mu_.
+    uint64_t seen_fence_term_{0};
     int64_t sync_lsn_interval_{128}; // periodic trigger cadence; from sync_rs_commit_lsn_interval
 
     // Set by CraftRaftListener::on_restart() before detaching recover(), cleared by recover()

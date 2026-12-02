@@ -24,6 +24,8 @@
 #include <sisl/async/task.hpp>
 #include <sisl/async/value_awaitable.hpp>
 
+#include "canceller.hpp"
+
 namespace homeblocks {
 
 // A mutex a coroutine can wait on without blocking its thread. One holder at a time: try_lock() gives up if it's held,
@@ -84,6 +86,45 @@ public:
         // mutex on if it was already handed here: else the mutex would stay locked with no holder.
         AbandonGuard guard{this, waiter};
         co_await waiter->turn; // handed over: locked_ stayed true, and the mutex is now ours
+        guard.waiter.reset();
+        co_return Lock{this};
+    }
+
+    // lock(), or nullopt if `cancel` ends the wait first (a deadline): the waiter leaves the queue under the mutex's
+    // lock, so a hand-off and a cancel never both resume it. One already handed the mutex holds it.
+    sisl::async::task< std::optional< Lock > > lock(Canceller& cancel) {
+        auto waiter = std::make_shared< Waiter >();
+        {
+            std::lock_guard lk{mu_};
+            if (!locked_) {
+                locked_ = true;
+                co_return Lock{this};
+            }
+            waiters_.push_back(waiter);
+        }
+        AbandonGuard guard{this, waiter};
+        // Declared after the abandon guard, so destroyed first: a frame destroyed while it waits forgets its cancel
+        // steps before it leaves the queue, and a later cancel can't resume it.
+        struct Disarm {
+            Canceller& cancel;
+            ~Disarm() { cancel.disarm(); }
+        } const disarm{cancel};
+        bool const armed = cancel.arm(
+            [this, waiter] {
+                std::lock_guard lk{mu_};
+                if (waiter->handed) return false;
+                std::erase(waiters_, waiter);
+                return true;
+            },
+            [waiter] { waiter->turn.complete(false); });
+        if (!armed) { // already cancelled: leave the queue (the guard passes the mutex on if it was handed meanwhile)
+            co_return std::nullopt;
+        }
+        bool const handed = co_await waiter->turn;
+        if (!handed) {
+            guard.waiter.reset(); // off the queue already
+            co_return std::nullopt;
+        }
         guard.waiter.reset();
         co_return Lock{this};
     }
