@@ -171,8 +171,7 @@ void HomeBlocksImpl::on_craft_exposure_meta_blk_found(sisl::byte_view const& buf
                    "CRAFT exposure record of {} bytes, magic {:#x} version {}: unknown format", rec.sb.size(),
                    rec.sb->magic, rec.sb->version);
     volume_id_t const id = rec.sb->group_id;
-    auto state =
-        decode_exposure_state(rec.sb.raw_buf()->cbytes() + sizeof(craft_exposure_sb_t), rec.sb->image_len);
+    auto state = decode_exposure_state(rec.sb.raw_buf()->cbytes() + sizeof(craft_exposure_sb_t), rec.sb->image_len);
     RELEASE_ASSERT(state, "CRAFT exposure record of group {} doesn't decode", boost::uuids::to_string(id));
     rec.state = std::move(*state);
     std::lock_guard lk{craft_exposure_mu_};
@@ -206,8 +205,8 @@ void HomeBlocksImpl::on_craft_exposure_commit(volume_id_t const& group_id, int64
         auto const applied = apply_exposure_entry(rec.state, lsn, *entry);
         if (applied.changed) {
             write_craft_exposure(group_id, rec);
-            LOGI("group={} lsn={}: {} applied, epoch={} client={} endpoints={}", boost::uuids::to_string(group_id),
-                 lsn, enum_name(type), rec.state.epoch, rec.state.client.name, rec.state.endpoints.size());
+            LOGI("group={} lsn={}: {} applied, epoch={} client={} endpoints={}", boost::uuids::to_string(group_id), lsn,
+                 enum_name(type), rec.state.epoch, rec.state.client.name, rec.state.endpoints.size());
             if (!replaying && exposure_handler_) { exposure_handler_->on_exposure_changed(group_id, rec.state); }
         }
         reconcile = applied.reconcile && !replaying;
@@ -342,8 +341,8 @@ sisl::async::task< void > HomeBlocksImpl::reconcile_craft_exposure(volume_id_t g
         LOGE("group={}: this member's endpoint {}:{} doesn't fit an AddEndpoint", group_str, ep->host, ep->port);
         co_return;
     }
-    auto const r = co_await dev->propose_exposure(CraftEntryType::AddEndpoint,
-                                                  serialize_add_endpoint(s.epoch, our_uuid(), *ep));
+    auto const r =
+        co_await dev->propose_exposure(CraftEntryType::AddEndpoint, serialize_add_endpoint(s.epoch, our_uuid(), *ep));
     if (!r) {
         LOGW("group={} epoch={}: this member's endpoint {}:{} wasn't published: {}; the next trigger retries",
              group_str, s.epoch, ep->host, ep->port, r.error().message());

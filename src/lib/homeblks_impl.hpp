@@ -142,7 +142,7 @@ private:
     };
     mutable std::mutex craft_exposure_mu_;
     std::unordered_map< volume_id_t, craft_exposure_rec > craft_exposures_; // guarded by craft_exposure_mu_
-    shared< exposure_handler > exposure_handler_;                          // guarded by craft_exposure_mu_
+    shared< exposure_handler > exposure_handler_;                           // guarded by craft_exposure_mu_
     // Groups still replaying their logs at boot: their state may be behind or ahead of the log until done.
     std::unordered_set< volume_id_t > craft_exposure_replaying_; // guarded by craft_exposure_mu_
     ExposureReconciler craft_reconciler_{[this](volume_id_t id) { return reconcile_craft_exposure(id); }};

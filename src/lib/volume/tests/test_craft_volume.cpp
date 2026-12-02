@@ -1250,7 +1250,8 @@ class CraftExposureTest : public CraftVolumeTest {
 public:
     exposure_client const client_a{.name = "10.9.8.7", .addr = "10.9.8.7"};
     exposure_client const client_b{.name = "10.9.8.6", .addr = "10.9.8.6"};
-    std::shared_ptr< test_common::FakeExposureHandler > handler = std::make_shared< test_common::FakeExposureHandler >();
+    std::shared_ptr< test_common::FakeExposureHandler > handler =
+        std::make_shared< test_common::FakeExposureHandler >();
 
     void TearDown() override { hb()->set_exposure_handler(nullptr); }
 
@@ -1267,9 +1268,9 @@ public:
         return homeblocks::detail::sync_get(hb()->conceal_volume(id, name));
     }
     // Waits for this member's endpoint to be in the partition's exposure, and returns it.
-    std::optional< exposure_endpoint > wait_for_own_endpoint(volume_id_t const& id,
-                                                             std::function< bool(exposure_endpoint const&) > pred =
-                                                                 [](auto const&) { return true; }) {
+    std::optional< exposure_endpoint > wait_for_own_endpoint(
+        volume_id_t const& id,
+        std::function< bool(exposure_endpoint const&) > pred = [](auto const&) { return true; }) {
         std::optional< exposure_endpoint > found;
         wait_until([&] {
             auto const s = hb()->get_exposure(id);
@@ -1324,8 +1325,9 @@ TEST_F(CraftExposureTest, AnotherClientTakesOverWithAFreshCredential) {
     ASSERT_TRUE(ep);
     EXPECT_EQ(hb()->get_exposure(id)->epoch, second->epoch);
     auto const changes = handler->changes(id);
-    EXPECT_TRUE(std::ranges::any_of(changes, [&](auto const& c) { return c.client == client_b && c.endpoints.empty(); }))
-        << "the handler heard of the takeover before the new endpoint";
+    EXPECT_TRUE(std::ranges::any_of(changes, [&](auto const& c) {
+        return c.client == client_b && c.endpoints.empty();
+    })) << "the handler heard of the takeover before the new endpoint";
     remove(id);
 }
 

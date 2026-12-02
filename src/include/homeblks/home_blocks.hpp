@@ -175,8 +175,8 @@ struct exposure_state {
     bool operator==(exposure_state const&) const = default;
 };
 
-// The CRAFT frontend's side of exposures. on_exposure_changed() is called under HomeBlocks' exposure lock, in log order:
-// it changes memory only and never calls into HomeBlocks.
+// The CRAFT frontend's side of exposures. on_exposure_changed() is called under HomeBlocks' exposure lock, in log
+// order: it changes memory only and never calls into HomeBlocks.
 class exposure_handler {
 public:
     virtual ~exposure_handler() = default;
@@ -387,7 +387,8 @@ public:
     // asked.
     //
     // Exposes the partition to `client` and returns its exposure once applied on this member: the endpoints published
-    // so far, which may not be every member's yet. Another client exposed meanwhile fails it with device_or_resource_busy.
+    // so far, which may not be every member's yet. Another client exposed meanwhile fails it with
+    // device_or_resource_busy.
     [[nodiscard]] virtual async_result< exposure_state > expose_volume(volume_id_t const& id,
                                                                        exposure_client client) = 0;
     // Conceals the partition from `client_name`, or from any client if empty; returns once applied on this member.

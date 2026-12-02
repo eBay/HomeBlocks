@@ -73,8 +73,8 @@ struct ExposureApplied {
 };
 
 // Applies the entry at RAFT index `lsn` to `s`. A client other than the exposed one, by name or address, takes the
-// partition over with no endpoints; an AddEndpoint counts only for the current exposure. Applying the log again from any
-// earlier entry ends in the same state.
+// partition over with no endpoints; an AddEndpoint counts only for the current exposure. Applying the log again from
+// any earlier entry ends in the same state.
 ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEntry const& e);
 
 using credential_fn = std::function< std::optional< std::pair< std::string, std::string > >() >;

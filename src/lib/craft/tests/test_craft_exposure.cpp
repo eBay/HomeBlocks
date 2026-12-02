@@ -318,9 +318,10 @@ TEST_F(EndpointToPublishTest, NothingIfItsEndpointIsInTheStateAtThisAddress) {
 
 TEST_F(EndpointToPublishTest, AMovedAddressIsPublishedAgainWithTheSameCredential) {
     apply(10, k_client);
-    apply(11, AddEndpointEntry{.epoch = 10,
-                               .member = me,
-                               .endpoint = {.host = "10.0.0.49", .port = 4500, .username = "u", .password = "p"}});
+    apply(11,
+          AddEndpointEntry{.epoch = 10,
+                           .member = me,
+                           .endpoint = {.host = "10.0.0.49", .port = 4500, .username = "u", .password = "p"}});
     auto const ep = endpoint_to_publish(s, me, here, mint);
     ASSERT_TRUE(ep);
     EXPECT_EQ(mints, 0);
