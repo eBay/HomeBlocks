@@ -733,6 +733,44 @@ TEST_F(CraftVolumeMultiTest, ALoginThatLostItsTermFailsStaleTerm) {
     ASSERT_TRUE(sync());
 }
 
+// A member that isn't the leader deletes the partition: its DeleteVolume is forwarded to the leader and commits, every
+// member leaves the group as it applies it, and each member's replica goes when HomeStore's reaper destroys the group.
+// The delete answers once the entry applied on the member it was sent to: a repeat there finds the partition deleted.
+TEST_F(CraftVolumeMultiTest, AFollowerDeletesThePartitionOnEveryMember) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(16);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(16)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+
+    // Member 0's view decides which follower deletes, so that exactly one does.
+    if (me() == 0) {
+        uint32_t follower = 0;
+        while (member_id(follower) == group(id)->get_leader_id()) {
+            ++follower;
+        }
+        g_barrier->publish(follower);
+    }
+    ASSERT_TRUE(sync());
+    if (me() == static_cast< uint32_t >(g_barrier->published())) {
+        ASSERT_FALSE(group(id)->is_leader());
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+        auto const again = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_FALSE(again);
+        EXPECT_EQ(again.error(), make_error_condition(volume_error::UNKNOWN_VOLUME));
+    }
+    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    ASSERT_TRUE(sync());
+}
+
 #ifdef _PRERELEASE
 // A restarting member holds what its group commits until its device has recovered, then applies it in log order: here
 // a login committed while it was down, which it gets when it rejoins, during a reattach held for 10 seconds.

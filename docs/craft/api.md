@@ -341,6 +341,7 @@ reject one a login it has committed dropped (see [rpcs.md](rpcs.md) #8).
 `InternalLogin { version, client_token, term, rs_commit_lsn }` — see [rpcs.md](rpcs.md) and the wiki for apply semantics
 (unchanged by the client-surface reshaping above). `CreateVolume { version, id, size, page_size, members[], name }`
 is a partition's first entry, applied by the volume layer (below); an entry of another `version` is rejected.
+`DeleteVolume { version }` deletes the partition, also applied by the volume layer (Deleting a partition, below).
 
 ---
 
@@ -399,8 +400,8 @@ into, or destroys, a group of the volume that it didn't form, and fails with `op
 concurrent create on another member installs here, or one that outlived an earlier create without a replica on this
 member (the member crashed before the rollback, or its own create failed), which stays until it is destroyed.
 
-The legacy `async_read` / `async_write` / `async_unmap` and `remove_volume` return `operation_not_supported` on a CRAFT
-volume. What follows a create, a restart included, is next.
+The legacy `async_read` / `async_write` / `async_unmap` return `operation_not_supported` on a CRAFT volume;
+`remove_volume` deletes it (Deleting a partition, below). What follows a create, a restart included, is next.
 
 ---
 
@@ -456,10 +457,16 @@ can't serve (faulted, offline, or the node restricted), hands RAFT leadership to
 at most once per `craft_leadership_handoff_backoff_ms` (default 10 s): while it led, every login for the partition
 would fail. The gauge `craft_groups_without_replica` counts the groups without one on the node.
 
-### Destroying a group
+### Deleting a partition
 
-A group destroy (a failed create's rollback, for now) removes every member's replica when HomeStore's reaper runs, a
-minute after the destroy commits, with the replica's state record. Its CRAFT ops are refused from the destroy on.
+`remove_volume(id)` deletes a CRAFT partition from any member. It proposes a `DeleteVolume` entry to the partition's
+RAFT group, forwarded to the leader when this member doesn't lead, and returns once the entry committed and applied
+here. Every member leaves the group as it applies the entry, so the partition's CRAFT ops are refused from then on;
+HomeStore's reaper destroys the group a minute later (`repl_dev_cleanup_interval_sec`), and each member's replica and
+state record go with it. A partition this node doesn't know, or one already deleted here, answers
+`volume_error::UNKNOWN_VOLUME`. A delete that finds a create of the same volume running here waits for it first.
+
+A failed create's rollback destroys its group through HomeStore, with the same effect on the replicas.
 
 ### Snapshots and member changes
 
@@ -473,7 +480,6 @@ compaction isn't sent one: it stays behind until a partition move replaces it. `
   gives up on one it can't reach, and the receiver then rolls the create back. The partition contract wants the create
   to succeed once two of three members have it, the third joining when it is back (tracked with S8 in
   [subtasks.md](subtasks.md)).
-- `remove_volume` doesn't delete a CRAFT volume yet (SDSTOR-26581).
 - No journal retention cap: a member that stops committing holds `all_committed_lsn`, and with it every member's
   journal (S10).
 - A crash leaks blocks, never frees one twice: those superseded since the last checkpoint, and those it catches

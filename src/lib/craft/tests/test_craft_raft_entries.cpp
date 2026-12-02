@@ -1767,6 +1767,21 @@ TEST(CreateVolumeCodecTest, RejectsAnotherVersion) {
     }
 }
 
+// ── DeleteVolume codec (SDSTOR-26581) ─────────────────────────────────────────
+
+TEST(DeleteVolumeCodecTest, AcceptsItsOwnLayoutOnly) {
+    std::vector< uint8_t > key{DeleteVolumePayload::VERSION};
+    EXPECT_TRUE(is_delete_volume_key(as_blob(key)));
+    for (int const version : {0, DeleteVolumePayload::VERSION + 1}) {
+        key[0] = static_cast< uint8_t >(version);
+        EXPECT_FALSE(is_delete_volume_key(as_blob(key))) << "version " << version;
+    }
+    key = {DeleteVolumePayload::VERSION, 0};
+    EXPECT_FALSE(is_delete_volume_key(as_blob(key))) << "a key of another size";
+    key.clear();
+    EXPECT_FALSE(is_delete_volume_key(as_blob(key))) << "an empty key";
+}
+
 // ── InternalLogin codec (SDSTOR-22892) ────────────────────────────────────────
 
 TEST(InternalLoginCodecTest, RoundTrip) {

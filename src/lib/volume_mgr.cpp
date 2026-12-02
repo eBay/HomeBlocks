@@ -610,8 +610,8 @@ static std::vector< uint8_t > create_volume_key(volume_info const& info) {
     return key;
 }
 
-// Fails the create waiting under `request_id` with the proposal's final error (final_proposal_error()). Success needs
-// nothing more: the entry's commit here completes the create.
+// Fails the create or delete waiting under `request_id` with the proposal's final error (final_proposal_error()).
+// Success needs nothing more: the entry's commit here completes the request.
 static sisl::async::task< void > fail_create_on_propose_error(homestore::async_status proposed, volume_id_t id,
                                                               uint64_t request_id) {
     auto const r = co_await std::move(proposed);
@@ -671,6 +671,12 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
+#ifdef _PRERELEASE
+    // Holds the create between forming its group and proposing CreateVolume, for a test to act meanwhile.
+    if (auto const ms = iomgr_flip::instance()->get_test_flip< long >("craft_create_volume_delay_ms")) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{*ms});
+    }
+#endif
     // 2. Replicate the volume itself: every member creates its replica when this entry commits.
     auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
     auto applied = ctx->done_.get_future();
@@ -945,6 +951,7 @@ async_status HomeBlocksImpl::remove_volume(const volume_id_t& id) {
         LOGE("Can't serve volume remove, System is in restricted mode.");
         co_return std::unexpected(std::errc::operation_not_supported);
     }
+    if (is_craft()) { co_return co_await remove_craft_volume(id); }
 
     auto vol = get_volume(id);
     if (!vol) {
@@ -953,16 +960,103 @@ async_status HomeBlocksImpl::remove_volume(const volume_id_t& id) {
     } else if ((*vol)->is_offline()) {
         LOGE("volume {} is offline, cannot remove", (*vol)->id_str());
         co_return std::unexpected(volume_error::OFFLINE);
-    } else if ((*vol)->is_craft()) {
-        // A CRAFT volume goes through its RAFT group, which every member's replica follows; removing a single replica
-        // would leave the group behind. That removal is not exposed yet.
-        LOGE("volume {} is a CRAFT volume, remove_volume does not support it yet", (*vol)->id_str());
-        co_return std::unexpected(std::errc::operation_not_supported);
     }
 
     LOGINFO("remove_volume with input id: {}", boost::uuids::to_string(id));
     if (!start_volume_removal(id)) { co_return std::unexpected(std::errc::operation_not_supported); }
     co_return ok();
+}
+
+// CRAFT delete, on any member: replicates DeleteVolume through the partition's RAFT group, which forwards it to its
+// leader when this member doesn't lead. Every member leaves the group as it applies the entry; HomeStore's reaper
+// destroys the group a minute later, and each member's replica with it (on_destroy). Returns once the entry committed
+// and applied here. A partition unknown here, or already deleted here, answers UNKNOWN_VOLUME: OM's "not found".
+async_status HomeBlocksImpl::remove_craft_volume(volume_id_t id) {
+    // Counted like a create: a shutdown either waits for this delete or is seen by it, before it touches HomeStore.
+    struct DeleteRef {
+        HomeBlocksImpl& hb;
+        ~DeleteRef() { hb.dec_ref(); }
+    };
+    inc_ref();
+    DeleteRef const ref{*this};
+    if (is_shutting_down()) {
+        LOGE("vol={}: can't delete, system is shutting down", boost::uuids::to_string(id));
+        co_return std::unexpected(std::errc::operation_not_supported);
+    }
+    auto done = std::make_shared< sisl::async::value_awaitable< status > >();
+    std::thread([self = shared_from_this(), id, done]() { done->complete(self->delete_craft_volume(id)); }).detach();
+    co_return co_await *done;
+}
+
+status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
+    auto const id_str = boost::uuids::to_string(id);
+    auto const creating = [this, &id] {
+        auto lg = std::scoped_lock(vol_lock_);
+        return creating_vols_.contains(id);
+    };
+    // A create of this volume running here goes first, as it may still roll its group back: the delete then finds what
+    // it left, a partition to delete or nothing. Bounded by the create's own deadline.
+    auto const create_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(HB_DYNAMIC_CONFIG(craft_create_volume_timeout_ms));
+    while (creating() && std::chrono::steady_clock::now() < create_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (creating()) {
+        LOGE("vol={}: a create of this volume is still running here", id_str);
+        return std::unexpected(std::errc::operation_in_progress);
+    }
+
+    // Unknown here, or deleted already: its group gone, or on its way out (a replica without one goes with it).
+    auto const group = homestore::hs()->repl_service().get_repl_dev(id);
+    if (!group || is_going_away(**group)) {
+        LOGI("vol={}: not here, or already deleted", id_str);
+        return std::unexpected(volume_error::UNKNOWN_VOLUME);
+    }
+
+    auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
+    auto applied = ctx->done_.get_future();
+    auto const request_id = proposal_waiters().add(id, ctx);
+    DeleteVolumePayload key{DeleteVolumePayload::VERSION};
+    auto const msg = make_craft_message(CraftEntryType::DeleteVolume, request_id,
+                                        sisl::blob{reinterpret_cast< uint8_t* >(&key), sizeof(key)});
+    detail::detach(fail_create_on_propose_error(
+        (*group)->propose(sisl::blob{const_cast< uint8_t* >(msg.data()), static_cast< uint32_t >(msg.size())}), id,
+        request_id));
+
+    status st = std::unexpected(std::make_error_condition(std::errc::timed_out));
+    if (auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms); ms == 0) {
+        st = applied.get();
+    } else if (applied.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
+        st = applied.get();
+    }
+    proposal_waiters().take(id, request_id);
+    if (st) {
+        LOGI("vol={}: deleted: committed in its RAFT group, each member's replica goes as the group is reaped", id_str);
+    } else {
+        LOGE("vol={}: DeleteVolume did not commit and apply here: {}", id_str, st.error().message());
+    }
+    return st;
+}
+
+// Every member, as DeleteVolume commits (also replayed at a restart): it leaves the group, as HomeStore's own destroy
+// entry makes it at the same point of the commit. From here the group is DESTROYED and its CRAFT ops are refused;
+// HomeStore's reaper destroys it repl_dev_cleanup_interval_sec later (a minute), and on_destroy() removes the replica.
+// Leaving again is a no-op: a duplicate or replayed DeleteVolume changes nothing.
+void HomeBlocksImpl::on_delete_volume_commit(volume_id_t const& id, int64_t lsn, sisl::blob const& key,
+                                             cintrusive< homestore::repl_req_ctx > const& ctx) {
+    auto const id_str = boost::uuids::to_string(id);
+    if (!is_delete_volume_key(key)) {
+        LOGE("vol={} lsn={}: malformed DeleteVolume entry ({} bytes), ignored", id_str, lsn, key.size());
+        create_volume_ctx::complete(ctx, std::unexpected(volume_error::INVALID_ENTRY));
+        return;
+    }
+    if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
+        LOGE("vol={} lsn={}: failed to leave its RAFT group: {}", id_str, lsn, left.error().message());
+        create_volume_ctx::complete(ctx, std::unexpected(left.error()));
+        return;
+    }
+    LOGI("vol={} lsn={}: deleted, this member left its RAFT group", id_str, lsn);
+    create_volume_ctx::complete(ctx, ok());
 }
 
 // Reconfiguration (S10) replaces this stub behind the same signature.

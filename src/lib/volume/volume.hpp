@@ -435,8 +435,8 @@ struct repl_result_ctx : public vol_repl_ctx {
     repl_result_ctx(uint32_t hdr_extn_size, uint32_t key_size = 0) : vol_repl_ctx{hdr_extn_size, key_size} {}
 };
 
-// The CRAFT CreateVolume proposal: carries its outcome (commit plus local apply, or a rollback / error) back to the
-// proposing create_volume.
+// The CRAFT CreateVolume or DeleteVolume proposal: carries its outcome (commit plus local apply, or a rollback / error)
+// back to the proposing create_volume or remove_volume.
 struct create_volume_ctx : public homestore::repl_req_ctx {
     std::promise< status > done_;
     std::atomic_flag completed_{};
@@ -444,7 +444,7 @@ struct create_volume_ctx : public homestore::repl_req_ctx {
     void complete(status s) {
         if (!completed_.test_and_set()) { done_.set_value(std::move(s)); }
     }
-    // Completes ctx if it is this node's CreateVolume proposal; a no-op for a follower's or a replayed request.
+    // Completes ctx if it is this node's proposal; a no-op for a follower's or a replayed request.
     static void complete(cintrusive< homestore::repl_req_ctx > const& ctx, status s) {
         if (auto* c = dynamic_cast< create_volume_ctx* >(ctx.get())) { c->complete(std::move(s)); }
     }

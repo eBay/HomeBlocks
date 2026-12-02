@@ -58,6 +58,10 @@ static bool is_create_volume(sisl::blob const& header) {
     return craft_entry_type(header) == CraftEntryType::CreateVolume;
 }
 
+static bool is_delete_volume(sisl::blob const& header) {
+    return craft_entry_type(header) == CraftEntryType::DeleteVolume;
+}
+
 // HomeStore calls it on every member as the entry is appended, ahead of its commit, and again for each entry its log
 // replay replays: those are skipped, the volume's create having run then.
 bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header, sisl::blob const& msg_key,
@@ -89,6 +93,8 @@ void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, si
         hb_->on_create_volume_commit(lsn, key, ctx, replaying_.load());
     } else if (auto const type = craft_entry_type(header); is_exposure_entry(type)) {
         hb_->on_craft_exposure_commit(group_id_, lsn, *type, key, ctx, replaying_.load());
+    } else if (is_delete_volume(header)) {
+        hb_->on_delete_volume_commit(group_id_, lsn, key, ctx);
     } else if (auto vol = hb_->get_volume(group_id_);
                !vol || !(*vol)->deliver_craft_entry(lsn, header, key, blkids, ctx)) {
         // No replica here, and none coming (its local create failed, or it is being destroyed): reported once.
@@ -102,7 +108,7 @@ void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, si
 void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, sisl::blob const& msg_key,
                                      cintrusive< homestore::repl_req_ctx >& hs_ctx) {
     auto const [header, key] = split_craft_message(msg_header, msg_key);
-    if (is_create_volume(header)) {
+    if (is_create_volume(header) || is_delete_volume(header)) {
         create_volume_ctx::complete(take_request(header, hs_ctx), std::unexpected(std::errc::operation_canceled));
     } else if (is_exposure_entry(craft_entry_type(header))) {
         complete_proposal(take_request(header, hs_ctx), std::unexpected(std::errc::operation_canceled));

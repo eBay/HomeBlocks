@@ -445,10 +445,10 @@ TEST_F(CraftVolumeTest, LegacyOpsRejected) {
     ASSERT_FALSE(r);
     EXPECT_EQ(r.error(), std::errc::operation_not_supported);
 
-    auto removed = homeblocks::detail::sync_get(hb()->remove_volume((*vol)->id()));
-    ASSERT_FALSE(removed);
-    EXPECT_EQ(removed.error(), std::errc::operation_not_supported);
-    EXPECT_TRUE(hb()->get_volume((*vol)->id()));
+    // remove_volume isn't one of them: it deletes the partition.
+    auto const id = (*vol)->id();
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb()->remove_volume(id)));
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
 }
 
 // A CRAFT write or read must lie within the volume, also where addr + len wraps around.
@@ -1065,6 +1065,147 @@ TEST_F(CraftVolumeTest, CreateRetryWhileGroupIsDestroyedIsInProgress) {
     ASSERT_TRUE(wait_for_group_gone(id));
     ASSERT_TRUE(create(clone(info)));
 }
+
+// remove_volume deletes the partition: its DeleteVolume commits in the group and every member leaves the group as it
+// applies it, so the replica refuses CRAFT ops at once; the replica, its state record and the group go when HomeStore's
+// reaper runs (a second here). From then on it is not found, as is a volume this node never had.
+TEST_F(CraftVolumeTest, RemoveVolumeDeletesThePartition) {
+    auto info = craft_vol_info("craft_vol_delete");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    commit_login(*vol, 42 /* client_token */, 7 /* term */, 1000 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; }));
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    ASSERT_TRUE(homeblocks::detail::sync_get(homeblocks::keep_alive(*vol, hdr)));
+
+    auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+    ASSERT_TRUE(deleted) << deleted.error().message();
+    if (auto const rd = group(id)) { EXPECT_TRUE(is_going_away(*rd)) << "left before the reaper runs"; }
+    auto const early = homeblocks::detail::sync_get(homeblocks::keep_alive(*vol, hdr));
+    ASSERT_FALSE(early);
+    EXPECT_EQ(early.error(), std::errc::operation_not_supported);
+    auto const again = homeblocks::detail::sync_get(hb()->remove_volume(id));
+    ASSERT_FALSE(again);
+    EXPECT_EQ(again.error(), make_error_condition(volume_error::UNKNOWN_VOLUME));
+
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+    ASSERT_TRUE(wait_for_group_gone(id));
+#ifdef _PRERELEASE
+    EXPECT_FALSE(state_records().contains(id));
+#endif
+    auto const after = homeblocks::detail::sync_get(hb()->remove_volume(id));
+    ASSERT_FALSE(after);
+    EXPECT_EQ(after.error(), make_error_condition(volume_error::UNKNOWN_VOLUME));
+    auto const unknown = homeblocks::detail::sync_get(hb()->remove_volume(craft_vol_info("craft_vol_never").id));
+    ASSERT_FALSE(unknown);
+    EXPECT_EQ(unknown.error(), make_error_condition(volume_error::UNKNOWN_VOLUME));
+}
+
+// The node restarts right after a delete: the replica is removed at boot, whether the reaper ran before the shutdown or
+// HomeStore dropped the destroy-pending group at load.
+TEST_F(CraftVolumeTest, ADeletedPartitionIsRemovedAcrossARestart) {
+    auto info = craft_vol_info("craft_vol_delete_restart");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    commit_login(*vol, 42 /* client_token */, 7 /* term */, 1000 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; }));
+
+    auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+    ASSERT_TRUE(deleted) << deleted.error().message();
+    g_helper->restart();
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+    ASSERT_TRUE(wait_for_group_gone(id));
+#ifdef _PRERELEASE
+    EXPECT_FALSE(state_records().contains(id));
+#endif
+}
+
+// A malformed DeleteVolume entry (here a key of another size) deletes nothing: the group and its replica stay.
+TEST_F(CraftVolumeTest, AMalformedDeleteVolumeEntryIsIgnored) {
+    auto info = craft_vol_info("craft_vol_delete_malformed");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    std::vector< uint8_t > key{DeleteVolumePayload::VERSION, 0};
+    auto msg = make_craft_message(CraftEntryType::DeleteVolume, 0 /* no request */,
+                                  sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
+    ASSERT_TRUE(
+        homeblocks::detail::sync_get(group(id)->propose(sisl::blob{msg.data(), static_cast< uint32_t >(msg.size())})));
+    // Applied in log order: once the login after it applied, so did the malformed entry.
+    auto const login = propose_login(id, 42 /* client_token */, 7 /* term */);
+    ASSERT_TRUE(login) << login.error().message();
+    auto const rd = group(id);
+    ASSERT_NE(rd, nullptr);
+    EXPECT_FALSE(is_going_away(*rd));
+    EXPECT_NE((*vol)->craft_dev(), nullptr);
+    remove(id);
+}
+
+#ifdef _PRERELEASE
+// A delete that finds a create of the same volume running here waits for it, then deletes what it made: the create
+// succeeds, and the partition is deleted after it.
+TEST_F(CraftVolumeTest, ADeleteWaitsForACreateRunningHere) {
+    auto const info = craft_vol_info("craft_vol_delete_creating");
+    auto const id = info.id;
+    g_helper->set_retval_flip("craft_create_volume_delay_ms", 2000 /* ms */);
+    std::promise< bool > created;
+    auto creating = std::thread([this, &info, &created] { created.set_value(bool(create(clone(info)))); });
+    // Held between forming the group and proposing CreateVolume.
+    ASSERT_TRUE(wait_until([&id] { return group(id) != nullptr; }));
+    auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+    g_helper->remove_flip("craft_create_volume_delay_ms");
+    creating.join();
+    EXPECT_TRUE(created.get_future().get()) << "the delete didn't wait for the create";
+    ASSERT_TRUE(deleted) << deleted.error().message();
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+    ASSERT_TRUE(wait_for_group_gone(id));
+}
+
+// A partition faulted for good (its journal never replayed at a restart) can still be deleted.
+TEST_F(CraftVolumeTest, AFaultedPartitionCanBeDeleted) {
+    auto info = craft_vol_info("craft_vol_delete_faulted");
+    auto const id = info.id;
+    ASSERT_TRUE(create(std::move(info)));
+    lose_journal_replay(id);
+    g_helper->restart();
+    auto again = hb()->get_volume(id);
+    ASSERT_TRUE(again);
+    ASSERT_EQ((*again)->craft_dev(), nullptr);
+    ASSERT_TRUE(wait_until([&id] {
+        auto const rd = group(id);
+        return rd != nullptr && rd->is_leader();
+    }));
+    auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+    ASSERT_TRUE(deleted) << deleted.error().message();
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+    ASSERT_TRUE(wait_for_group_gone(id));
+}
+
+// A group without a replica here (its create failed here and was never rolled back) is deleted like any partition.
+TEST_F(CraftVolumeTest, AGroupWithoutAReplicaCanBeDeleted) {
+    auto const info = craft_vol_info("craft_vol_delete_no_replica");
+    auto const id = info.id;
+    auto const without_replica = groups_without_replica();
+    g_helper->set_flip_point("craft_create_volume_apply_error", 1);
+    g_helper->set_flip_point("craft_create_volume_no_rollback", 1);
+    ASSERT_FALSE(create(clone(info)));
+    g_helper->remove_flip("craft_create_volume_apply_error");
+    g_helper->remove_flip("craft_create_volume_no_rollback");
+    ASSERT_FALSE(hb()->get_volume(id));
+    ASSERT_EQ(groups_without_replica(), without_replica + 1);
+    ASSERT_TRUE(wait_until([&id] {
+        auto const rd = group(id);
+        return rd != nullptr && rd->is_leader();
+    }));
+
+    auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+    ASSERT_TRUE(deleted) << deleted.error().message();
+    ASSERT_TRUE(wait_for_group_gone(id));
+    EXPECT_EQ(groups_without_replica(), without_replica);
+}
+#endif
 
 #ifdef _PRERELEASE
 // A failed create rolls back: the group is destroyed and nothing remains, so the same volume can be created again.

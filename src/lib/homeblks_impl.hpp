@@ -239,6 +239,10 @@ public:
     // CRAFT: a CreateVolume entry about to commit here. Warns if this node may lack the space for the replica's data
     // and index; it changes nothing (see the .cpp).
     void warn_if_create_wont_fit(int64_t lsn, sisl::blob const& key);
+    // CRAFT: applies a committed DeleteVolume entry of volume `id`'s group on this member: it leaves the group. Runs on
+    // the RAFT commit thread, also for a log replay at restart.
+    void on_delete_volume_commit(volume_id_t const& id, int64_t lsn, sisl::blob const& key,
+                                 cintrusive< homestore::repl_req_ctx > const& ctx);
     // CRAFT: a volume's RAFT group was destroyed (rollback of its create, or the partition's removal): removes this
     // node's replica, if it has one. Called from HomeStore's reaper reactor: the teardown runs on a worker.
     // Removes `replica`, the destroyed group's replica of volume `id`, unless a newer replica has replaced it.
@@ -369,6 +373,10 @@ private:
     status validate_craft_volume(volume_info const& info) const;
     result< volume_handle > form_craft_volume(volume_info info);
     void remove_craft_group(volume_id_t const& id);
+    // CRAFT remove_volume on any member. delete_craft_volume blocks (proposing waits for a log flush on the leader,
+    // then for the apply here), so it runs on a thread of its own, never on a reactor.
+    async_status remove_craft_volume(volume_id_t id);
+    status delete_craft_volume(volume_id_t const& id);
     // The group this thread's create_repl_dev forms, and whether that call made it rather than was handed one a peer's
     // join installed: nuraft_mesg instantiates a group once, on the thread whose create or join won.
     struct craft_group_forming {
