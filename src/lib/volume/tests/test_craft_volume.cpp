@@ -270,6 +270,14 @@ public:
     }
 };
 
+// Removes the volume when the test returns, a failed ASSERT included: a test that returns early leaves no volume
+// behind for the next one.
+template < typename Fixture >
+struct RemoveAtExit {
+    volume_id_t id;
+    ~RemoveAtExit() { Fixture::remove(id); }
+};
+
 // A follower's view of the group, for the redirect.
 class FollowerView : public CraftRaftProposer {
 public:
@@ -294,6 +302,7 @@ TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
     auto const id = info.id;
     auto vol = create(std::move(info));
     ASSERT_TRUE(vol) << vol.error().message();
+    RemoveAtExit< CraftVolumeTest > const cleanup{id};
     NoPeers peers;
     (*vol)->craft_dev()->set_peer_fetcher(&peers);
 
@@ -311,7 +320,6 @@ TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
     ASSERT_EQ(r->members.size(), 1u);
     EXPECT_EQ(r->members[0].id, g_helper->svc_id());
     EXPECT_EQ((*vol)->craft_dev()->term(), 1u);
-    remove(id);
 }
 
 // A follower's redirect carries the leader and no geometry: the client logs in again there.
@@ -320,6 +328,7 @@ TEST_F(CraftVolumeTest, LoginOnAFollowerRedirectsWithoutGeometry) {
     auto const id = info.id;
     auto vol = create(std::move(info));
     ASSERT_TRUE(vol) << vol.error().message();
+    RemoveAtExit< CraftVolumeTest > const cleanup{id};
     NoPeers peers;
     auto* const dev = (*vol)->craft_dev();
     dev->set_peer_fetcher(&peers);
@@ -339,7 +348,6 @@ TEST_F(CraftVolumeTest, LoginOnAFollowerRedirectsWithoutGeometry) {
     EXPECT_EQ(r->capacity, 0u);
     EXPECT_EQ(r->max_tx, 0u);
     EXPECT_TRUE(r->members.empty());
-    remove(id);
 }
 
 TEST_F(CraftVolumeTest, CreateRetryReturnsTheVolume) {

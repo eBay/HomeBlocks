@@ -55,6 +55,7 @@
 #include <future>
 #include <map>
 #include <optional>
+#include <set>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
 
@@ -1090,8 +1091,8 @@ TEST_F(CraftRaftEntriesTest, OnCommitRejectsInternalLoginWrongSize) {
 // must be rejected just as much as one that's too small.
 TEST_F(CraftRaftEntriesTest, OnCommitRejectsInternalLoginKeyTooLarge) {
     auto header_buf = make_header(CraftEntryType::InternalLogin);
-    auto long_key = make_internal_login_key(/*client_token=*/42, /*term=*/5);
-    long_key.push_back(0);
+    std::vector< uint8_t > long_key(sizeof(InternalLoginPayload) + 1, 0);
+    serialize_internal_login(long_key.data(), /*client_token=*/42, /*term=*/5, /*rs_commit_lsn=*/-1);
     cintrusive< homestore::repl_req_ctx > ctx{};
 
     dev_->raft_listener().on_commit(1, as_blob(header_buf), as_blob(long_key), {}, ctx);
@@ -1642,6 +1643,127 @@ TEST(InternalLoginCodecTest, RejectsAWatermarkBelowMinusOne) {
     EXPECT_FALSE(parse_internal_login(as_blob(buf)));
 }
 
+// ── the message repl_dev::propose() replicates ───────────────────────────────
+
+TEST(CraftMessageTest, SplitsBackIntoTheHeaderAndKeyItWasMadeOf) {
+    auto key = make_internal_login_key(/*client_token=*/42, /*term=*/5);
+    auto msg = make_craft_message(CraftEntryType::InternalLogin, /*request_id=*/77, as_blob(key));
+    std::vector< uint8_t > no_key;
+
+    auto const [header, split_key] = split_craft_message(as_blob(msg), as_blob(no_key));
+
+    EXPECT_EQ(craft_entry_type(header), CraftEntryType::InternalLogin);
+    EXPECT_EQ(craft_request_id(header), 77u);
+    EXPECT_EQ(std::vector< uint8_t >(split_key.cbytes(), split_key.cbytes() + split_key.size()), key);
+}
+
+TEST(CraftMessageTest, LeavesAnEntryWithAKeyOfItsOwnAsItCame) {
+    auto header = make_header(CraftEntryType::SyncRSCommitLSN);
+    auto key = make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/3, /*client_token=*/0, {});
+
+    auto const [h, k] = split_craft_message(as_blob(header), as_blob(key));
+
+    EXPECT_EQ(h.cbytes(), header.data());
+    EXPECT_EQ(h.size(), header.size());
+    EXPECT_EQ(k.cbytes(), key.data());
+    EXPECT_EQ(k.size(), key.size());
+}
+
+TEST(CraftMessageTest, LeavesAMessageTooShortForAHeaderAsItCame) {
+    std::vector< uint8_t > short_msg(sizeof(CraftEntryHeader) - 1);
+    std::vector< uint8_t > no_key;
+
+    auto const [h, k] = split_craft_message(as_blob(short_msg), as_blob(no_key));
+
+    EXPECT_EQ(h.size(), short_msg.size());
+    EXPECT_EQ(k.size(), 0u);
+}
+
+TEST(CraftMessageTest, ReadsAHeaderWrittenWithoutARequestId) {
+    std::vector< uint8_t > type_only{static_cast< uint8_t >(CraftEntryType::CreateVolume)};
+    EXPECT_EQ(craft_entry_type(as_blob(type_only)), CraftEntryType::CreateVolume);
+    EXPECT_EQ(craft_request_id(as_blob(type_only)), 0u);
+}
+
+TEST(CraftMessageTest, RejectsAHeaderOfAnyOtherSize) {
+    for (size_t const size : {size_t{0}, size_t{2}, sizeof(CraftEntryHeader) + 1}) {
+        std::vector< uint8_t > header(size);
+        EXPECT_FALSE(craft_entry_type(as_blob(header))) << size << " bytes";
+        EXPECT_EQ(craft_request_id(as_blob(header)), 0u) << size << " bytes";
+    }
+}
+
+TEST_F(CraftRaftEntriesTest, AppliesAnEntryWhoseHeaderHasNoRequestId) {
+    std::vector< uint8_t > type_only{static_cast< uint8_t >(CraftEntryType::InternalLogin)};
+    auto key = make_internal_login_key(/*client_token=*/42, /*term=*/5);
+
+    dev_->raft_listener().on_commit(1, as_blob(type_only), as_blob(key), {}, {});
+
+    EXPECT_EQ(dev_->term(), 5u);
+    EXPECT_EQ(dev_->client_token(), 42u);
+}
+
+// ── ProposalWaiters ──────────────────────────────────────────────────────────
+
+TEST(ProposalWaitersTest, HandsARequestBackOnce) {
+    ProposalWaiters waiters;
+    auto const group = boost::uuids::random_generator()();
+    auto const ctx = make_test_proposal_ctx();
+
+    auto const id = waiters.add(group, ctx);
+
+    EXPECT_NE(id, 0u);
+    EXPECT_EQ(waiters.take(group, id), ctx);
+    EXPECT_EQ(waiters.take(group, id), nullptr);
+    EXPECT_EQ(waiters.pending(), 0u);
+}
+
+TEST(ProposalWaitersTest, FindsARequestOnlyUnderItsOwnGroup) {
+    ProposalWaiters waiters;
+    auto const group = boost::uuids::random_generator()();
+    auto const id = waiters.add(group, make_test_proposal_ctx());
+
+    EXPECT_EQ(waiters.take(boost::uuids::random_generator()(), id), nullptr);
+    EXPECT_EQ(waiters.take(group, 0), nullptr);
+    EXPECT_EQ(waiters.pending(), 1u);
+}
+
+TEST(ProposalWaitersTest, GivesEveryRequestItsOwnId) {
+    ProposalWaiters waiters;
+    auto const group = boost::uuids::random_generator()();
+    std::set< uint64_t > ids;
+    for (int i = 0; i < 100; ++i)
+        ids.insert(waiters.add(group, make_test_proposal_ctx()));
+    EXPECT_EQ(ids.size(), 100u);
+    EXPECT_FALSE(ids.contains(0));
+}
+
+TEST(ProposalErrorTest, MapsHomeStoresFailures) {
+    using homestore::ReplServiceError;
+    EXPECT_EQ(proposal_error(ReplServiceError::NOT_LEADER),
+              craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    for (auto const err : {ReplServiceError::SERVER_IS_JOINING, ReplServiceError::UNREADY_STATE,
+                           ReplServiceError::SERVER_IS_LEAVING, ReplServiceError::STOPPING})
+        EXPECT_EQ(proposal_error(err), make_error_condition(volume_error::OFFLINE)) << enum_name(err);
+    EXPECT_EQ(proposal_error(ReplServiceError::TIMEOUT), make_error_condition(volume_error::INTERNAL_ERROR));
+}
+
+// A failure before the append ends the request; one after it may still commit, so the request waits for the entry.
+TEST(ProposalErrorTest, FinalOnlyWhenNothingWasAppended) {
+    using homestore::ReplServiceError;
+    EXPECT_EQ(final_proposal_error(make_error_condition(ReplServiceError::NOT_LEADER)),
+              craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    for (auto const err : {ReplServiceError::SERVER_IS_JOINING, ReplServiceError::UNREADY_STATE,
+                           ReplServiceError::SERVER_IS_LEAVING, ReplServiceError::STOPPING})
+        EXPECT_EQ(final_proposal_error(make_error_condition(err)), make_error_condition(volume_error::OFFLINE))
+            << enum_name(err);
+    for (auto const err : {ReplServiceError::CANCELLED, ReplServiceError::TIMEOUT, ReplServiceError::FAILED,
+                           ReplServiceError::TERM_MISMATCH})
+        EXPECT_FALSE(final_proposal_error(make_error_condition(err)).has_value()) << enum_name(err);
+    EXPECT_EQ(final_proposal_error(std::make_error_condition(std::errc::io_error)),
+              std::make_error_condition(std::errc::io_error));
+}
+
 // ── proposal completion (make_homestore_raft_proposer's ctx) ──────────────────
 
 TEST_F(CraftRaftEntriesTest, OnCommitCompletesOwnProposalOk) {
@@ -1737,42 +1859,12 @@ TEST_F(CraftRaftEntriesTest, ApplyThatThrowsFailsProposalAndFaultsWithoutWedging
     EXPECT_TRUE(stopped) << "the apply that threw left the queue running";
 }
 
-TEST_F(CraftRaftEntriesTest, OnErrorNotLeaderFailsProposalWithNotLeader) {
+TEST_F(CraftRaftEntriesTest, OnErrorLeavesTheProposalPending) {
     auto const ctx = make_test_proposal_ctx();
 
     dev_->raft_listener().on_error(homestore::ReplServiceError::NOT_LEADER, {}, {}, ctx);
 
-    auto const outcome = take_test_proposal_outcome(ctx);
-    ASSERT_TRUE(outcome.has_value());
-    ASSERT_FALSE(outcome->has_value());
-    EXPECT_EQ(outcome->error(), craft::make_error_condition(craft::craft_error::NOT_LEADER));
-}
-
-TEST_F(CraftRaftEntriesTest, OnErrorOtherFailsProposalWithInternalError) {
-    auto const ctx = make_test_proposal_ctx();
-
-    dev_->raft_listener().on_error(homestore::ReplServiceError::TIMEOUT, {}, {}, ctx);
-
-    auto const outcome = take_test_proposal_outcome(ctx);
-    ASSERT_TRUE(outcome.has_value());
-    ASSERT_FALSE(outcome->has_value());
-    EXPECT_EQ(outcome->error(), make_error_condition(volume_error::INTERNAL_ERROR));
-}
-
-// A group that isn't active, starting or being destroyed, fails a proposal as the replica not serving, which a client
-// may retry, not as an internal error.
-TEST_F(CraftRaftEntriesTest, OnErrorOfAGroupNotActiveFailsProposalAsOffline) {
-    for (auto const err : {homestore::ReplServiceError::SERVER_IS_JOINING, homestore::ReplServiceError::UNREADY_STATE,
-                           homestore::ReplServiceError::SERVER_IS_LEAVING}) {
-        auto const ctx = make_test_proposal_ctx();
-
-        dev_->raft_listener().on_error(err, {}, {}, ctx);
-
-        auto const outcome = take_test_proposal_outcome(ctx);
-        ASSERT_TRUE(outcome.has_value());
-        ASSERT_FALSE(outcome->has_value());
-        EXPECT_EQ(outcome->error(), make_error_condition(volume_error::OFFLINE)) << enum_name(err);
-    }
+    EXPECT_FALSE(take_test_proposal_outcome(ctx).has_value());
 }
 
 TEST_F(CraftRaftEntriesTest, OnRollbackFailsProposalWithNotLeader) {

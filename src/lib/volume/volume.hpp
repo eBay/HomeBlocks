@@ -433,11 +433,9 @@ struct repl_result_ctx : public vol_repl_ctx {
     repl_result_ctx(uint32_t hdr_extn_size, uint32_t key_size = 0) : vol_repl_ctx{hdr_extn_size, key_size} {}
 };
 
-// The CRAFT CreateVolume proposal: owns the entry's header and key for the life of the request, and carries its
-// outcome (commit plus local apply, or a rollback / error) back to the proposing create_volume.
+// The CRAFT CreateVolume proposal: carries its outcome (commit plus local apply, or a rollback / error) back to the
+// proposing create_volume.
 struct create_volume_ctx : public homestore::repl_req_ctx {
-    sisl::io_blob_safe hdr_buf_;
-    sisl::io_blob_safe key_buf_;
     std::promise< status > done_;
     std::atomic_flag completed_{};
 
