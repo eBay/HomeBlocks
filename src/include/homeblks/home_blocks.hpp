@@ -403,7 +403,7 @@ public:
     // that is still alive, it takes this member out of the group for good: the group goes on one member short, and a
     // partition whose other members are gone is lost. Act only on an answer you trust.
     // volume_error::UNKNOWN_VOLUME if this node holds neither the group nor a replica; std::errc::operation_in_progress
-    // while a create of the partition runs here.
+    // while a create, or another purge, of the partition runs here (and a create sent here while it runs answers it).
     [[nodiscard]] virtual async_status purge_volume(volume_id_t const& id) = 0;
 
     // CRAFT partition move: replaces member `out` of volume `id`'s RAFT group with `in`. Not supported yet: returns

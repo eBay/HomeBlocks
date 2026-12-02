@@ -394,9 +394,12 @@ created its replica removes it when the group is destroyed. The page
 size must be 4096, the node's data block size, the volume size a positive multiple of it, the name at most 99 bytes
 without NUL, and the id `craft_volume_id(name)`; otherwise the create fails with `invalid_argument`. Retrying a create
 that succeeded (same id, size, page size and name, and the members its RAFT group has, in any order) returns the
-volume; any other create with that id fails with `invalid_argument`. A concurrent create of the same volume fails with `operation_in_progress`, and so does one made
-while an earlier RAFT group of the volume is still being destroyed: HomeStore reaps a destroyed group, and the replicas
-follow it, `repl_dev_cleanup_interval_sec` (a minute by default) after its destroy commits. A create never proposes
+volume; any other create with that id fails with `invalid_argument`. A concurrent create of the same volume fails with
+`operation_in_progress`, and so does one made while a purge of it runs here, or while an earlier RAFT group of the
+volume is still being destroyed: HomeStore reaps a destroyed group, and the replicas follow it,
+`repl_dev_cleanup_interval_sec` (a minute by default) after its destroy commits. So does a retry on the member where a
+create failed with its rollback unfinished (its `DeleteVolume` timed out, and may still commit), until the group is
+destroyed, even once a late `CreateVolume` made the replica there. A create never proposes
 into, or destroys, a group of the volume that it didn't form, and fails with `operation_in_progress` instead: one that a
 concurrent create on another member installs here, or one that outlived an earlier create without a replica on this
 member (the member crashed before the rollback, or its own create failed), which stays until it is destroyed.
@@ -485,8 +488,9 @@ partitions as lost. `purge_volume(id)` drops one here only: the member leaves th
 neither a quorum nor a leader, and its replica goes as the group is reaped. On a partition that is still alive it takes
 the member out of the group for good (the group goes on one member short; a partition whose other members are gone is
 lost), so it is for OM to decide. A purge answers `volume_error::UNKNOWN_VOLUME` when the node holds neither the group
-nor a replica, `operation_in_progress` while a create of the partition runs here, and `operation_not_supported` in
-legacy mode, in restricted mode, or once the node shuts down.
+nor a replica, `operation_in_progress` while a create, or another purge, of the partition runs here, and
+`operation_not_supported` in legacy mode, in restricted mode, or once the node shuts down. A purge and a `DeleteVolume`
+applying here at once leave the group once: the later finds it leaving.
 
 The counters `craft_partitions_deleted` and `craft_partitions_purged` count the partitions this node left through a
 `DeleteVolume` (deletes, and failed creates' rollbacks) and through a purge; `craft_partition_teardowns_failed` those it
@@ -522,6 +526,10 @@ compaction isn't sent one: it stays behind until a partition move replaces it. `
     old group never gets the rollback. It keeps the old group, and the replica if the CreateVolume applied there first:
     a replica that never served, as the create failed. A retry that makes it a member again would meet its old RAFT
     log and term under the new group's ID. `partition_ids()` lists the leftover, and `purge_volume()` drops it.
+- A create that times out and whose rollback times out too leaves the outcome open: its `CreateVolume` and the
+  rollback's `DeleteVolume` may both still commit, one after the other. The member that ran the create refuses a retry
+  until the group is destroyed, but forgets that at a restart; another member answers a retry with the replica
+  between the two applies, and that replica then goes with the group.
 
 ---
 

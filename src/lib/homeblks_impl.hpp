@@ -128,6 +128,9 @@ private:
     // CRAFT creates, and CreateVolume applies, in flight on this node: an entry each, so one that ends never clears
     // another's (guarded by vol_lock_)
     std::unordered_multiset< volume_id_t > creating_vols_;
+    // CRAFT creates that failed here and whose rollback didn't finish: its DeleteVolume may still commit, so a retry
+    // here doesn't hand back a replica their CreateVolume made late, until the group goes (guarded by vol_lock_)
+    std::unordered_set< volume_id_t > unfinished_rollbacks_;
 
     // Index tables recovered and not yet installed in a volume: volume id -> {table, its ordinal}. A volume takes its
     // table at load; one left by a create that crashed stays, holding its ordinal, until that volume's next create
@@ -185,6 +188,9 @@ private:
     // CRAFT: when this member last handed off each group's leadership, while it leads it without a replica.
     std::mutex craft_handoff_mu_;
     std::unordered_map< volume_id_t, std::chrono::steady_clock::time_point > craft_handed_off_at_;
+    // CRAFT: held by a DeleteVolume's apply and a purge across their check that the group isn't leaving already and
+    // their leave: HomeStore's leave() assumes one caller at a time.
+    std::mutex craft_leave_mu_;
 
     HomeBlocksMetrics metrics_;
 
@@ -268,8 +274,8 @@ public:
     std::mutex craft_destroyed_mu_;
     std::set< volume_id_t > craft_destroyed_; // guarded by craft_destroyed_mu_
     // CRAFT: rolls a failed create back, deleting the partition through its group (see the .cpp). Blocks: never on a
-    // reactor.
-    void remove_craft_group(volume_id_t const& id);
+    // reactor. Returns whether the group is gone or going; false when it stays, its DeleteVolume may still commit.
+    bool remove_craft_group(volume_id_t const& id);
     // CRAFT: a RAFT group's last snapshot, in its own record: nuraft takes one every snapshot_freq_distance entries and
     // compacts the log on it, and needs it back after a restart. Empty if the group has none.
     sisl::io_blob_safe craft_snapshot(volume_id_t const& group_id);

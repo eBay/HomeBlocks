@@ -531,8 +531,10 @@ async_result< volume_handle > HomeBlocksImpl::create_craft_volume(volume_info in
         if (creating_vols_.contains(id)) { co_return std::unexpected(std::errc::operation_in_progress); }
         if (auto it = vol_map_.find(id); it != vol_map_.end()) {
             // A replica whose group is gone or going is removed with it: e.g. a failed create whose CreateVolume still
-            // committed before its rollback's destroy. Not a volume to hand back, whatever its parameters.
-            if (it->second->is_destroying() || (it->second->is_craft() && (!group || is_going_away(**group)))) {
+            // committed before its rollback's destroy. So may one whose create failed here with its rollback unfinished
+            // (its DeleteVolume may still commit). Not a volume to hand back, whatever its parameters.
+            if (it->second->is_destroying() || (it->second->is_craft() && (!group || is_going_away(**group))) ||
+                unfinished_rollbacks_.contains(id)) {
                 LOGE("vol={}: its previous replica is still being removed", vol_str);
                 co_return std::unexpected(std::errc::operation_in_progress);
             }
@@ -647,9 +649,8 @@ static status propose_delete(shared< homestore::repl_dev > const& group, volume_
     while (!is_going_away(*group) && group->get_leader_id().is_nil() && waiting()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    if (stopping()) { return std::unexpected(std::errc::operation_not_supported); }
     if (is_going_away(*group)) { return std::unexpected(volume_error::OFFLINE); }
-    if (group->get_leader_id().is_nil()) { return timed_out; }
+    if (stopping() || group->get_leader_id().is_nil()) { return timed_out; }
 
     auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
     auto applied = ctx->done_.get_future();
@@ -765,7 +766,13 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
         // Stands for a receiver that crashed before its rollback: the group outlives the create.
         if (iomgr_flip::instance()->test_flip("craft_create_volume_no_rollback")) { rollback = false; }
 #endif
-        if (rollback) { remove_craft_group(id); }
+        // Unfinished, the rollback's DeleteVolume may still commit, after a CreateVolume that applies here late: until
+        // the group goes (on_craft_group_destroyed), a retry here doesn't hand that replica back. Still in flight here,
+        // this create keeps retries out until then.
+        if (rollback && !remove_craft_group(id)) {
+            auto lg = std::scoped_lock(vol_lock_);
+            unfinished_rollbacks_.insert(id);
+        }
         return std::unexpected(st.error());
     }
     LOGI("vol={}: created, RAFT group formed with {} members", vol_str, info.members.size());
@@ -775,16 +782,17 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
 // Rolls a failed create back: deletes the partition through its group (DeleteVolume), so every member that joined the
 // group leaves it, whichever member the create ran on: with forwarding, a create proposes from a member that doesn't
 // lead too, where HomeStore's own destroy would fail NOT_LEADER. A member that already created its replica removes it
-// as the group is reaped (on_destroy). Bounded: without a quorum the entry can't commit, and the group stays.
-void HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
+// as the group is reaped (on_destroy). Bounded: without a quorum the entry can't commit, and the group stays. Returns
+// whether the group is gone or going.
+bool HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
-    if (!group || is_going_away(**group)) { return; } // gone, or already on its way out
+    if (!group || is_going_away(**group)) { return true; } // gone, or already on its way out
     // Failed while another delete of the group applied here: it goes all the same.
-    if (auto const st = propose_delete(*group, id, [this] { return is_shutting_down(); });
-        !st && !is_going_away(**group)) {
-        LOGE("vol={}: failed to delete its RAFT group: {}", boost::uuids::to_string(id), st.error().message());
-        COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
-    }
+    auto const st = propose_delete(*group, id, [this] { return is_shutting_down(); });
+    if (st || is_going_away(**group)) { return true; }
+    LOGE("vol={}: failed to delete its RAFT group: {}", boost::uuids::to_string(id), st.error().message());
+    COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
+    return false;
 }
 
 // OM places a volume by its own books, which miss what only this node knows, such as space a destroyed volume hasn't
@@ -855,6 +863,12 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
             auto lg = std::scoped_lock(vol_lock_);
             creating_vols_.insert(id);
         }
+#ifdef _PRERELEASE
+        // Holds this apply before its local create: for a test, a CreateVolume that applies past its create's deadline.
+        if (auto const ms = iomgr_flip::instance()->get_test_flip< long >("craft_create_volume_apply_delay_ms")) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{*ms});
+        }
+#endif
         st = create_craft_volume_local(std::move(*entry));
         if (st) {
             if (auto const vol = get_volume(id)) { notify_craft_volume_created(*vol); }
@@ -1086,7 +1100,8 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
 // Every member, as DeleteVolume commits (also replayed at a restart): it leaves the group, as HomeStore's own destroy
 // entry makes it at the same point of the commit. From here the group is DESTROYED and its CRAFT ops are refused;
 // HomeStore's reaper destroys it repl_dev_cleanup_interval_sec later (a minute), and on_destroy() removes the replica.
-// Leaving again is a no-op: a duplicate or replayed DeleteVolume changes nothing.
+// Leaving again is a no-op: a duplicate or replayed DeleteVolume changes nothing (a duplicate answers its proposer
+// UNKNOWN_VOLUME, as a delete beaten to it before proposing does).
 void HomeBlocksImpl::on_delete_volume_commit(volume_id_t const& id, int64_t lsn, sisl::blob const& key,
                                              cintrusive< homestore::repl_req_ctx > const& ctx) {
     auto const id_str = boost::uuids::to_string(id);
@@ -1095,12 +1110,21 @@ void HomeBlocksImpl::on_delete_volume_commit(volume_id_t const& id, int64_t lsn,
         create_volume_ctx::complete(ctx, std::unexpected(volume_error::INVALID_ENTRY));
         return;
     }
-    // A second DeleteVolume of the group (two deletes appended before the first committed) finds it left already.
+    // Checked and left as one step, as a purge does (craft_leave_mu_).
+    std::lock_guard leaving{craft_leave_mu_};
+    // A second DeleteVolume of the group (two deletes appended before the first committed) finds it left already: its
+    // proposer's delete was beaten to it.
     if (auto const group = homestore::hs()->repl_service().get_repl_dev(id); group && is_going_away(**group)) {
         LOGI("vol={} lsn={}: deleted already, this member has left its RAFT group", id_str, lsn);
-        create_volume_ctx::complete(ctx, ok());
+        create_volume_ctx::complete(ctx, std::unexpected(volume_error::UNKNOWN_VOLUME));
         return;
     }
+#ifdef _PRERELEASE
+    // Holds this apply between its check and its leave, for a test to propose a delete, or purge, meanwhile.
+    if (auto const ms = iomgr_flip::instance()->get_test_flip< long >("craft_delete_volume_apply_delay_ms")) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{*ms});
+    }
+#endif
     // The delete committed whatever happens here: the other members leave. A member that fails to leave (HomeStore 8.4
     // never fails it) keeps the group, counted, until a purge: its proposer's delete still succeeded.
     if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
@@ -1149,6 +1173,11 @@ void HomeBlocksImpl::note_craft_group_destroyed(volume_id_t const& id) {
         // volume created again gets a new group under this id, whose leader mustn't wait out this one's backoff.
         std::lock_guard lk{craft_handoff_mu_};
         craft_handed_off_at_.erase(id);
+    }
+    {
+        // Gone, its unfinished rollback has nothing left to delete.
+        auto lg = std::scoped_lock(vol_lock_);
+        unfinished_rollbacks_.erase(id);
     }
     std::lock_guard lk{craft_destroyed_mu_};
     craft_destroyed_.insert(id);
@@ -1415,8 +1444,28 @@ status HomeBlocksImpl::purge_craft_volume(volume_id_t const& id) {
     {
         auto lg = std::scoped_lock(vol_lock_);
         if (creating_vols_.contains(id)) { return std::unexpected(std::errc::operation_in_progress); }
+        // In flight like a create until done: a create of the volume sent here meanwhile answers operation_in_progress,
+        // rather than form a group this purge would then leave.
+        creating_vols_.insert(id);
     }
+    struct InFlight {
+        HomeBlocksImpl& hb;
+        volume_id_t const id;
+        ~InFlight() {
+            auto lg = std::scoped_lock(hb.vol_lock_);
+            hb.creating_vols_.erase(hb.creating_vols_.find(id));
+        }
+    } const in_flight{*this, id};
+#ifdef _PRERELEASE
+    // Holds this purge after its check, for a test to send a create meanwhile.
+    if (auto const ms = iomgr_flip::instance()->get_test_flip< long >("craft_purge_volume_delay_ms")) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{*ms});
+    }
+#endif
     if (auto const group = homestore::hs()->repl_service().get_repl_dev(id)) {
+        // Checked and left as one step: HomeStore leaves a group for one caller at a time, and a DeleteVolume may be
+        // applying here too.
+        std::lock_guard leaving{craft_leave_mu_};
         if (is_going_away(**group)) {
             LOGI("vol={}: purged already: its RAFT group is on its way out", id_str);
             return ok();

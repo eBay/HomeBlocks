@@ -980,7 +980,8 @@ TEST_F(CraftVolumeMultiTest, ShutdownEndsADeleteWithoutADeadline) {
 }
 
 // A delete on a group that elects no leader within the deadline proposes nothing, and times out: here the one member up
-// restarted, and can't win an election alone. Back with its peers, the partition is whole until deleted again.
+// restarted, and can't win an election alone. Without a deadline, a shutdown ends its wait the same way. Back with
+// its peers, the partition is whole until deleted again.
 TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderTimesOutAndProposesNothing) {
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(27);
@@ -1000,20 +1001,36 @@ TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderTimesOutAndProposesNothing) {
 
     if (me() == 0) {
         g_helper->restart();
-        auto const rd = group(id);
-        ASSERT_NE(rd, nullptr);
-        auto const appended = rd->get_last_append_lsn();
         auto const timeout_ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
-        HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 1000; });
-        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        {
+            auto const rd = group(id);
+            ASSERT_NE(rd, nullptr);
+            auto const appended = rd->get_last_append_lsn();
+            HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 1000; });
+            auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+            HB_SETTINGS_FACTORY().modifiable_settings(
+                [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
+            ASSERT_FALSE(deleted);
+            EXPECT_EQ(deleted.error(), std::make_error_condition(std::errc::timed_out)) << deleted.error().message();
+            EXPECT_TRUE(rd->get_leader_id().is_nil());
+            EXPECT_EQ(rd->get_last_append_lsn(), appended) << "nothing proposed";
+            EXPECT_FALSE(is_going_away(*rd));
+            EXPECT_TRUE(hb()->get_volume(id));
+        }
+
+        // Without a deadline (0), it waits for a leader until a shutdown ends the wait, as the deadline would:
+        // timed_out. The group isn't held: it must not outlive the shutdown, which may free it.
+        HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 0; });
+        auto deleting =
+            std::async(std::launch::async, [&id] { return homeblocks::detail::sync_get(hb()->remove_volume(id)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(500)); // waiting for a leader by now
+        g_helper->stop();
+        auto const ended = deleting.get();
         HB_SETTINGS_FACTORY().modifiable_settings(
             [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
-        ASSERT_FALSE(deleted);
-        EXPECT_EQ(deleted.error(), std::make_error_condition(std::errc::timed_out)) << deleted.error().message();
-        EXPECT_TRUE(rd->get_leader_id().is_nil());
-        EXPECT_EQ(rd->get_last_append_lsn(), appended) << "nothing proposed";
-        EXPECT_FALSE(is_going_away(*rd));
-        EXPECT_TRUE(hb()->get_volume(id));
+        g_helper->start(); // first: the cases after this one need it
+        ASSERT_FALSE(ended);
+        EXPECT_EQ(ended.error(), std::make_error_condition(std::errc::timed_out)) << ended.error().message();
     }
     ASSERT_TRUE(sync());
 
