@@ -130,4 +130,51 @@ std::optional< exposure_state > decode_exposure_state(uint8_t const* buf, size_t
     return s;
 }
 
+std::optional< ExposureEntry > parse_exposure_entry(CraftEntryType type, sisl::blob const& key) {
+    switch (type) {
+    case CraftEntryType::AddExposure:
+        if (auto c = parse_add_exposure(key)) { return ExposureEntry{std::move(*c)}; }
+        break;
+    case CraftEntryType::AddEndpoint:
+        if (auto e = parse_add_endpoint(key)) { return ExposureEntry{std::move(*e)}; }
+        break;
+    case CraftEntryType::RemExposure:
+        if (auto n = parse_rem_exposure(key)) { return ExposureEntry{RemExposureEntry{std::move(*n)}}; }
+        break;
+    default:
+        break;
+    }
+    return std::nullopt;
+}
+
+ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEntry const& e) {
+    struct Visitor {
+        exposure_state& s;
+        int64_t lsn;
+
+        ExposureApplied operator()(exposure_client const& c) const {
+            if (s.exposed() && s.client == c) { return {.changed = false, .reconcile = true}; }
+            s = exposure_state{};
+            s.epoch = static_cast< uint64_t >(lsn);
+            s.client = c;
+            return {.changed = true, .reconcile = true};
+        }
+        ExposureApplied operator()(AddEndpointEntry const& e) const {
+            if (!s.exposed() || e.epoch != s.epoch) { return {}; }
+            auto const [it, added] = s.endpoints.try_emplace(e.member, e.endpoint);
+            if (!added) {
+                if (it->second == e.endpoint) { return {}; }
+                it->second = e.endpoint;
+            }
+            return {.changed = true};
+        }
+        ExposureApplied operator()(RemExposureEntry const& r) const {
+            if (!s.exposed() || (!r.client_name.empty() && r.client_name != s.client.name)) { return {}; }
+            s = exposure_state{};
+            return {.changed = true};
+        }
+    };
+    return std::visit(Visitor{s, lsn}, e);
+}
+
 } // namespace homeblocks

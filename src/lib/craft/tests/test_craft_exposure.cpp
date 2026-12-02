@@ -134,6 +134,170 @@ TEST(ExposureImageTest, RejectsMembersOutOfOrderOrRepeated) {
     EXPECT_FALSE(decode_exposure_state(repeated.data(), repeated.size()));
 }
 
+// ── applying the entries ──────────────────────────────────────────────────────
+
+exposure_client const k_client{.name = "10.9.8.7", .addr = "10.9.8.7"};
+exposure_client const k_other{.name = "10.9.8.6", .addr = "10.9.8.6"};
+
+struct ExposureApplyTest : public ::testing::Test {
+    std::vector< peer_id_t > members = sorted_members(3);
+    exposure_state s;
+
+    // Applies `e` at `lsn` twice: the second time changes nothing.
+    ExposureApplied apply(int64_t lsn, ExposureEntry const& e) {
+        auto const first = apply_exposure_entry(s, lsn, e);
+        auto const after = s;
+        auto const again = apply_exposure_entry(s, lsn, e);
+        EXPECT_FALSE(again.changed) << "applied again at lsn " << lsn;
+        EXPECT_EQ(again.reconcile, first.reconcile) << "applied again at lsn " << lsn;
+        EXPECT_EQ(s, after) << "applied again at lsn " << lsn;
+        return first;
+    }
+    AddEndpointEntry endpoint(uint64_t epoch, size_t member, int i) const {
+        return AddEndpointEntry{.epoch = epoch, .member = members[member], .endpoint = make_endpoint(i)};
+    }
+    void expose_with_endpoints(int64_t lsn = 10) {
+        apply(lsn, k_client);
+        apply(lsn + 1, endpoint(lsn, 0, 1));
+        apply(lsn + 2, endpoint(lsn, 1, 2));
+    }
+};
+
+TEST_F(ExposureApplyTest, AnExposureOfAnUnexposedPartitionStartsAnEpochWithNoEndpoints) {
+    auto const r = apply(10, k_client);
+    EXPECT_TRUE(r.changed);
+    EXPECT_TRUE(r.reconcile);
+    EXPECT_EQ(s.epoch, 10u);
+    EXPECT_EQ(s.client, k_client);
+    EXPECT_TRUE(s.endpoints.empty());
+}
+
+TEST_F(ExposureApplyTest, TheSameClientAgainChangesNothingButReconciles) {
+    expose_with_endpoints();
+    auto const before = s;
+    auto const r = apply(20, k_client);
+    EXPECT_FALSE(r.changed);
+    EXPECT_TRUE(r.reconcile);
+    EXPECT_EQ(s, before);
+}
+
+TEST_F(ExposureApplyTest, AnotherClientOrTheSameNameFromAnotherAddressTakesOver) {
+    for (auto const& next : {k_other, exposure_client{.name = k_client.name, .addr = "10.9.8.5"}}) {
+        s = {};
+        expose_with_endpoints();
+        auto const r = apply(20, next);
+        EXPECT_TRUE(r.changed);
+        EXPECT_TRUE(r.reconcile);
+        EXPECT_EQ(s.epoch, 20u);
+        EXPECT_EQ(s.client, next);
+        EXPECT_TRUE(s.endpoints.empty());
+    }
+}
+
+TEST_F(ExposureApplyTest, AnEndpointOfTheCurrentEpochIsAddedOrReplaced) {
+    apply(10, k_client);
+    auto r = apply(11, endpoint(10, 0, 1));
+    EXPECT_TRUE(r.changed);
+    EXPECT_FALSE(r.reconcile);
+    EXPECT_EQ(s.endpoints.at(members[0]), make_endpoint(1));
+
+    r = apply(12, endpoint(10, 0, 5));
+    EXPECT_TRUE(r.changed);
+    EXPECT_EQ(s.endpoints.size(), 1u);
+    EXPECT_EQ(s.endpoints.at(members[0]), make_endpoint(5));
+}
+
+TEST_F(ExposureApplyTest, AnEndpointOfAnotherEpochOrOfNoExposureIsIgnored) {
+    auto r = apply(5, endpoint(4, 0, 1));
+    EXPECT_FALSE(r.changed);
+    EXPECT_EQ(s, exposure_state{});
+
+    expose_with_endpoints(10);
+    apply(20, k_other);
+    auto const after_handover = s;
+    r = apply(21, endpoint(10, 2, 3));
+    EXPECT_FALSE(r.changed);
+    EXPECT_EQ(s, after_handover);
+}
+
+TEST_F(ExposureApplyTest, AConcealOfTheExposedClientOrOfAnyClientClearsTheExposure) {
+    for (auto const& name : {k_client.name, std::string{}}) {
+        s = {};
+        expose_with_endpoints();
+        auto const r = apply(20, RemExposureEntry{name});
+        EXPECT_TRUE(r.changed);
+        EXPECT_FALSE(r.reconcile);
+        EXPECT_EQ(s, exposure_state{}) << "name '" << name << "'";
+    }
+}
+
+TEST_F(ExposureApplyTest, AConcealOfAnotherClientOrOfNoExposureChangesNothing) {
+    auto r = apply(5, RemExposureEntry{k_client.name});
+    EXPECT_FALSE(r.changed);
+    EXPECT_EQ(s, exposure_state{});
+
+    expose_with_endpoints();
+    auto const before = s;
+    r = apply(20, RemExposureEntry{k_other.name});
+    EXPECT_FALSE(r.changed);
+    EXPECT_EQ(s, before);
+}
+
+TEST_F(ExposureApplyTest, OnlyExposureEntriesParseAsOne) {
+    auto key = serialize_add_exposure(k_client);
+    auto const blob = sisl::blob{key.data(), static_cast< uint32_t >(key.size())};
+    ASSERT_TRUE(parse_exposure_entry(CraftEntryType::AddExposure, blob));
+    EXPECT_EQ(std::get< exposure_client >(*parse_exposure_entry(CraftEntryType::AddExposure, blob)), k_client);
+    EXPECT_FALSE(parse_exposure_entry(CraftEntryType::AddEndpoint, blob));
+    EXPECT_FALSE(parse_exposure_entry(CraftEntryType::InternalLogin, blob));
+    EXPECT_TRUE(is_exposure_entry(CraftEntryType::RemExposure));
+    EXPECT_FALSE(is_exposure_entry(CraftEntryType::CreateVolume));
+    EXPECT_FALSE(is_exposure_entry(std::nullopt));
+}
+
+// A restart replays the log from HomeStore's last checkpoint onto a record that may already hold later entries: from
+// any entry on, the replay ends where the log did.
+TEST_F(ExposureApplyTest, ReplayingTheLogFromAnyEntryEndsInTheSameState) {
+    std::vector< std::pair< int64_t, ExposureEntry > > const log{
+        {10, k_client},
+        {11, endpoint(10, 0, 1)},
+        {12, endpoint(10, 1, 2)},
+        {13, k_client},
+        {14, k_other},
+        {15, endpoint(10, 2, 3)}, // late, for the replaced exposure
+        {16, endpoint(14, 0, 4)},
+        {17, k_client},           // back to the first client: a new epoch
+        {18, endpoint(10, 1, 2)}, // late, from the first client's first epoch
+        {19, endpoint(17, 2, 5)},
+        {20, RemExposureEntry{k_other.name}},
+        {21, endpoint(17, 0, 6)},
+        {22, RemExposureEntry{""}},
+        {23, k_other},
+        {24, endpoint(23, 1, 7)},
+    };
+    for (size_t end = 1; end <= log.size(); ++end) {
+        exposure_state expected;
+        for (size_t i = 0; i < end; ++i) {
+            apply_exposure_entry(expected, log[i].first, log[i].second);
+        }
+        for (size_t from = 0; from < end; ++from) {
+            auto replayed = expected;
+            for (size_t i = from; i < end; ++i) {
+                apply_exposure_entry(replayed, log[i].first, log[i].second);
+            }
+            EXPECT_EQ(replayed, expected) << "log up to " << end << ", replayed from " << from;
+        }
+    }
+    exposure_state final_state;
+    for (auto const& [lsn, e] : log) {
+        apply_exposure_entry(final_state, lsn, e);
+    }
+    EXPECT_EQ(final_state.epoch, 23u);
+    EXPECT_EQ(final_state.client, k_other);
+    ASSERT_EQ(final_state.endpoints.size(), 1u);
+    EXPECT_EQ(final_state.endpoints.at(members[1]), make_endpoint(7));
+}
+
 } // namespace
 } // namespace homeblocks
 

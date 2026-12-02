@@ -23,6 +23,7 @@
 #include <istream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -172,6 +173,20 @@ struct exposure_state {
     std::map< peer_id_t, exposure_endpoint > endpoints; // by member
     bool exposed() const { return epoch != 0; }
     bool operator==(exposure_state const&) const = default;
+};
+
+// The CRAFT frontend's side of exposures. on_exposure_changed() is called under HomeBlocks' exposure lock, in log order:
+// it changes memory only and never calls into HomeBlocks.
+class exposure_handler {
+public:
+    virtual ~exposure_handler() = default;
+    // The partition's exposure is now `s` (also once per partition when the handler is set): the partition's auth
+    // follows it, and its sessions close when the client changed or the exposure is gone.
+    virtual void on_exposure_changed(volume_id_t const& id, exposure_state const& s) = 0;
+    // This member's {host, port} for the partition, std::nullopt while its replica can't serve.
+    virtual std::optional< std::pair< std::string, uint16_t > > local_endpoint(volume_id_t const& id) = 0;
+    // A fresh {username, password}, std::nullopt if none can be made.
+    virtual std::optional< std::pair< std::string, std::string > > mint_credential() = 0;
 };
 
 // ---- volume_error <-> std::error_condition registration ----

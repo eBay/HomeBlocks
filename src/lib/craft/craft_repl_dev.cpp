@@ -511,14 +511,16 @@ struct craft_propose_ctx : public homestore::repl_req_ctx {
     sisl::async::value_awaitable< status > promise_;
     std::atomic< bool > completed_{false}; // value_awaitable must complete exactly once
 };
+} // namespace
 
-// No-op unless ctx is one of ours -- another node's entry and log replay come with none. First outcome wins: the
-// apply and the proposal's own failure can both report one.
+// First outcome wins: the apply and the proposal's own failure can both report one.
 void complete_proposal(cintrusive< homestore::repl_req_ctx >& ctx, status s) {
     auto* p = dynamic_cast< craft_propose_ctx* >(ctx.get());
     if (p == nullptr || p->completed_.exchange(true, std::memory_order_acq_rel)) return;
     p->promise_.complete(std::move(s));
 }
+
+namespace {
 
 // The proposal missed its deadline (craft_raft_propose_timeout_ms). The entry may still commit, so the caller learns
 // "outcome unknown", not a rejection; a later commit is still applied, but its completion is dropped.

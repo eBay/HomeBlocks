@@ -18,9 +18,11 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "hb_internal.hpp"
+#include "craft_raft_entries.hpp"
 
 namespace homeblocks {
 
@@ -44,5 +46,29 @@ inline const std::string craft_exposure_meta_name{"CraftExposure"};
 // members out of order.
 std::vector< uint8_t > encode_exposure_state(exposure_state const& s);
 std::optional< exposure_state > decode_exposure_state(uint8_t const* buf, size_t len);
+
+struct RemExposureEntry {
+    std::string client_name; // empty: any client
+};
+// AddExposure, AddEndpoint, RemExposure.
+using ExposureEntry = std::variant< exposure_client, AddEndpointEntry, RemExposureEntry >;
+
+inline bool is_exposure_entry(std::optional< CraftEntryType > type) {
+    return type == CraftEntryType::AddExposure || type == CraftEntryType::AddEndpoint ||
+        type == CraftEntryType::RemExposure;
+}
+
+// std::nullopt if `type` isn't an exposure entry or `key` doesn't parse as one.
+std::optional< ExposureEntry > parse_exposure_entry(CraftEntryType type, sisl::blob const& key);
+
+struct ExposureApplied {
+    bool changed{false};   // the state differs: persist it and tell the handler
+    bool reconcile{false}; // an AddExposure for the client now exposed: this member's endpoint may be due
+};
+
+// Applies the entry at RAFT index `lsn` to `s`. A client other than the exposed one, by name or address, takes the
+// partition over with no endpoints; an AddEndpoint counts only for the current exposure. Applying the log again from any
+// earlier entry ends in the same state.
+ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEntry const& e);
 
 } // namespace homeblocks
