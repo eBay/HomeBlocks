@@ -544,6 +544,8 @@ public:
     // follower returns craft::LoginResult{term=0, leader_hint} (a redirect, NOT an error) so the client can retry;
     // OFFLINE while the group isn't ready for traffic or the overlay is being rebuilt. Departures from
     // docs/craft/resync.md §4.6 (no pre-sync phase, no LoginAborted, no deadline yet) are listed at its definition.
+    // Not abandonable: its caller lets it run to completion (homeblocks::login() does), since a proposal it awaits
+    // completes into its frame. Its waits end by themselves: proposals and peer calls have deadlines.
     async_result< craft::LoginResult > login(uint64_t client_token);
 
     // Explicit end of session. Term-fenced; the leader propagates InternalLogout so subsequent IO at the old term
@@ -688,7 +690,6 @@ public:
 
     // Test seam: a proposer the device doesn't own (a mock the test keeps), in place of create()'s.
     void set_raft_proposer(CraftRaftProposer* p) { raft_proposer_ = p; }
-    CraftRaftProposer* raft_proposer() const { return raft_proposer_; }
     // HomeBlocks' timer, every second: the proposals (CraftRaftProposer::expire_overdue()) and the journal writes
     // (CraftJournalBackend::expire_overdue()) past their deadline fail, and a checkpoint trigger that didn't checkpoint
     // is tried again (retry_checkpoint()), and the journal is reclaimed up to a floor that moved (request_reclaim()):

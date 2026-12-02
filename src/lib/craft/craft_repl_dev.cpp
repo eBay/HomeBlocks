@@ -1239,8 +1239,8 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         LOGW("login rejected: overlay rebuild in progress after restart");
         co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     }
-    if (raft_proposer_ == nullptr || peer_fetcher_ == nullptr)
-        co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    if (raft_proposer_ == nullptr) co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    // A follower redirects before anything else: that needs no peer transport, only the group's view of its leader.
     if (!raft_proposer_->is_leader()) {
         auto const leader = raft_proposer_->leader_id();
         // Mid-election no leader is known: a redirect needs a non-nil leader_hint, so retry later instead.
@@ -1253,6 +1253,7 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         redirect.leader_hint = leader; // term 0: a redirect
         co_return redirect;
     }
+    if (peer_fetcher_ == nullptr) co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     // Right after an election the new leader's committed state may be behind its log: the old leader's last logins
     // and Syncs may not have applied here yet.
     if (!raft_proposer_->is_ready_for_traffic()) {

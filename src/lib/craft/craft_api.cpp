@@ -111,8 +111,10 @@ async_result< craft::LoginResult > login(volume_handle const& vol, uint64_t clie
     DEBUG_ASSERT_LE(vol->info()->page_size, std::numeric_limits< uint32_t >::max(), "page size overflows lba_size");
     result->lba_size = static_cast< uint32_t >(vol->info()->page_size);
     result->capacity = vol->info()->size_bytes;
-    result->max_tx =
-        static_cast< uint32_t >(std::min< uint64_t >(max_io_bytes, std::numeric_limits< uint32_t >::max()));
+    // Capped to the wire's 32 bits, then down to whole pages: the device refuses an IO that isn't page-aligned.
+    auto const page = static_cast< uint64_t >(vol->info()->page_size);
+    auto const capped = std::min< uint64_t >(max_io_bytes, std::numeric_limits< uint32_t >::max());
+    result->max_tx = static_cast< uint32_t >(capped / page * page);
     co_return result;
 }
 

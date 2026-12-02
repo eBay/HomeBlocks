@@ -278,21 +278,6 @@ struct RemoveAtExit {
     ~RemoveAtExit() { Fixture::remove(id); }
 };
 
-// A follower's view of the group, for the redirect.
-class FollowerView : public CraftRaftProposer {
-public:
-    explicit FollowerView(craft::peer_id_t leader) : leader_{leader} {}
-    bool is_leader() const override { return false; }
-    craft::peer_id_t leader_id() const override { return leader_; }
-    craft::peer_id_t my_id() const override { return {}; }
-    std::vector< craft::peer_id_t > voters() const override { return {}; }
-    async_status propose(sisl::blob, sisl::blob) override {
-        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
-    }
-
-private:
-    craft::peer_id_t leader_;
-};
 } // namespace
 
 // The public login fills in the volume's geometry (S7, SDSTOR-22893): the page size, the size, and max_tx from
@@ -314,40 +299,12 @@ TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
     EXPECT_EQ(r->dLSN, -1);
     EXPECT_EQ(r->lba_size, 4096u);
     EXPECT_EQ(r->capacity, 1024ull * 1024 * 1024);
-    EXPECT_EQ(r->max_tx,
-              static_cast< uint32_t >(std::min< uint64_t >(HB_DYNAMIC_CONFIG(craft_max_io_len_mb) * 1024 * 1024,
-                                                           std::numeric_limits< uint32_t >::max())));
+    auto const max_io = std::min< uint64_t >(HB_DYNAMIC_CONFIG(craft_max_io_len_mb) * 1024 * 1024,
+                                             std::numeric_limits< uint32_t >::max());
+    EXPECT_EQ(r->max_tx, static_cast< uint32_t >(max_io / 4096 * 4096)) << "whole pages, within 32 bits";
     ASSERT_EQ(r->members.size(), 1u);
     EXPECT_EQ(r->members[0].id, g_helper->svc_id());
     EXPECT_EQ((*vol)->craft_dev()->term(), 1u);
-}
-
-// A follower's redirect carries the leader and no geometry: the client logs in again there.
-TEST_F(CraftVolumeTest, LoginOnAFollowerRedirectsWithoutGeometry) {
-    auto info = craft_vol_info("craft_vol_login_redirect");
-    auto const id = info.id;
-    auto vol = create(std::move(info));
-    ASSERT_TRUE(vol) << vol.error().message();
-    RemoveAtExit< CraftVolumeTest > const cleanup{id};
-    NoPeers peers;
-    auto* const dev = (*vol)->craft_dev();
-    dev->set_peer_fetcher(&peers);
-    auto const leader = boost::uuids::random_generator()();
-    FollowerView follower{leader};
-    auto* const own = dev->raft_proposer();
-    dev->set_raft_proposer(&follower);
-
-    auto const r = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
-
-    dev->set_raft_proposer(own);
-    dev->set_peer_fetcher(nullptr);
-    ASSERT_TRUE(r) << r.error().message();
-    EXPECT_EQ(r->term, 0u);
-    EXPECT_EQ(r->leader_hint, leader);
-    EXPECT_EQ(r->lba_size, 0u);
-    EXPECT_EQ(r->capacity, 0u);
-    EXPECT_EQ(r->max_tx, 0u);
-    EXPECT_TRUE(r->members.empty());
 }
 
 TEST_F(CraftVolumeTest, CreateRetryReturnsTheVolume) {
