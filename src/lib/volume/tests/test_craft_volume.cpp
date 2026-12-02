@@ -1048,13 +1048,13 @@ TEST_F(CraftVolumeTest, TheGroupsSnapshotSurvivesARestart) {
     EXPECT_EQ(std::dynamic_pointer_cast< HomeBlocksImpl >(g_helper->inst())->craft_snapshot(id).size(), 0u);
 }
 
-// After the group's destroy commits, its replica stays until HomeStore's reaper runs on_destroy (a minute in
+// After the partition's delete commits, its replica stays until HomeStore's reaper runs on_destroy (a minute in
 // production, a second here). A create retry in that window must not return it as created.
 TEST_F(CraftVolumeTest, CreateRetryWhileGroupIsDestroyedIsInProgress) {
     auto const info = craft_vol_info("craft_vol_retry_destroyed");
     auto const id = info.id;
     ASSERT_TRUE(create(clone(info)));
-    ASSERT_TRUE(homeblocks::detail::sync_get(homestore::hs()->repl_service().remove_repl_dev(id)));
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb()->remove_volume(id)));
 
     ASSERT_TRUE(hb()->get_volume(id)); // still here, waiting for the reaper
     auto retry = create(clone(info));

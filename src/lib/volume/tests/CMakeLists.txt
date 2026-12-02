@@ -57,10 +57,11 @@ target_link_libraries(test_craft_volume_multi
 )
 
 add_test(NAME VolumeTest COMMAND test_volume --gc_timer_nsecs=3 --index_chunk_size_mb=128 --data_chunk_size_mb=128)
-# The same cases in CRAFT mode, every volume a one-member RAFT group: those that remove a volume skip until CRAFT volumes
-# can be removed.
+# The same cases in CRAFT mode, every volume a one-member RAFT group, but those whose IO is the legacy byte API.
+# HomeStore's repl dev reaper, which removes a deleted CRAFT volume, runs every second instead of every minute.
 add_test(NAME VolumeCraftTest COMMAND test_volume --craft=true --repl_port=47452 --index_chunk_size_mb=128
-         --data_chunk_size_mb=128)
+         --data_chunk_size_mb=128 --config_path=volume_craft_cfg
+         --override_config homestore_config.generic.repl_dev_cleanup_interval_sec:1)
 # HomeStore's repl dev reaper (which runs a destroyed group's on_destroy) every second instead of every minute. Small
 # index chunks: each volume takes at least one, and these tests keep most of the volumes they create. The crash case
 # runs the binary twice more, as child processes on devices of their own and RAFT port 47453.
