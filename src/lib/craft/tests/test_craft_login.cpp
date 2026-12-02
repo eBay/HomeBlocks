@@ -113,7 +113,7 @@ public:
         if (on_fetch) on_fetch();
         co_return fetched;
     }
-    int every_member_polls{0}; // of poll_calls, the ones that asked for every member's reply
+    int every_member_polls{0};              // of poll_calls, the ones that asked for every member's reply
     bool throw_on_every_member_poll{false}; // a transport that throws, as an allocation failure would
     async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns(uint64_t term, uint32_t t) override {
         ++every_member_polls;

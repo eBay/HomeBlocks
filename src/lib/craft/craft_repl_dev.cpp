@@ -852,7 +852,7 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
 // ─── login poll (S7 / SDSTOR-22889) ───────────────────────────────────────────
 
 async_result< CraftReplDev::LoginPoll > CraftReplDev::login_poll(uint64_t term, uint64_t new_term,
-                                                               std::function< bool() > const& expired, bool* fenced) {
+                                                                 std::function< bool() > const& expired, bool* fenced) {
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login_poll rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
