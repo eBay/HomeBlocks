@@ -766,9 +766,9 @@ TEST_F(CraftVolumeMultiTest, ALoginThatLostItsTermFailsStaleTerm) {
 // The delete answers once the entry applied on the member it was sent to: a repeat there finds the partition deleted.
 TEST_F(CraftVolumeMultiTest, AFollowerDeletesThePartitionOnEveryMember) {
     ASSERT_TRUE(sync());
-    auto const id = test_volume_id(16);
+    auto const id = test_volume_id(22);
     if (me() == 0) {
-        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(16)));
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(22)));
         ASSERT_TRUE(vol) << vol.error().message();
     }
     ASSERT_TRUE(wait_until([&id] {
@@ -805,9 +805,9 @@ TEST_F(CraftVolumeMultiTest, AFollowerDeletesThePartitionOnEveryMember) {
 // group behind). Run here as the rollback of a create that succeeded, on a follower.
 TEST_F(CraftVolumeMultiTest, ARollbackOnAFollowerDeletesTheGroup) {
     ASSERT_TRUE(sync());
-    auto const id = test_volume_id(17);
+    auto const id = test_volume_id(23);
     if (me() == 0) {
-        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(17)));
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(23)));
         ASSERT_TRUE(vol) << vol.error().message();
     }
     ASSERT_TRUE(wait_until([&id] {
@@ -838,9 +838,9 @@ TEST_F(CraftVolumeMultiTest, ARollbackOnAFollowerDeletesTheGroup) {
 // remains there, also after a restart.
 TEST_F(CraftVolumeMultiTest, AMemberThatMissedTheDeletePurgesItsCopy) {
     ASSERT_TRUE(sync());
-    auto const id = test_volume_id(18);
+    auto const id = test_volume_id(24);
     if (me() == 0) {
-        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(18)));
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(24)));
         ASSERT_TRUE(vol) << vol.error().message();
     }
     ASSERT_TRUE(wait_until([&id] {
@@ -885,9 +885,9 @@ TEST_F(CraftVolumeMultiTest, AMemberThatMissedTheDeletePurgesItsCopy) {
 // member ends without the group and its replica (a member back too late for the delete is purged).
 TEST_F(CraftVolumeMultiTest, ADeleteWithoutAQuorumTimesOutAndAResendCompletesIt) {
     ASSERT_TRUE(sync());
-    auto const id = test_volume_id(19);
+    auto const id = test_volume_id(25);
     if (me() == 0) {
-        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(19)));
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(25)));
         ASSERT_TRUE(vol) << vol.error().message();
     }
     ASSERT_TRUE(wait_until([&id] {
@@ -927,9 +927,9 @@ TEST_F(CraftVolumeMultiTest, ADeleteWithoutAQuorumTimesOutAndAResendCompletesIt)
 // back, it completes.
 TEST_F(CraftVolumeMultiTest, ShutdownEndsADeleteWithoutADeadline) {
     ASSERT_TRUE(sync());
-    auto const id = test_volume_id(20);
+    auto const id = test_volume_id(26);
     if (me() == 0) {
-        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(20)));
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(26)));
         ASSERT_TRUE(vol) << vol.error().message();
     }
     ASSERT_TRUE(wait_until([&id] {
@@ -980,9 +980,9 @@ TEST_F(CraftVolumeMultiTest, ShutdownEndsADeleteWithoutADeadline) {
 // restarted, and can't win an election alone. Back with its peers, the partition is whole until deleted again.
 TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderTimesOutAndProposesNothing) {
     ASSERT_TRUE(sync());
-    auto const id = test_volume_id(21);
+    auto const id = test_volume_id(27);
     if (me() == 0) {
-        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(21)));
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(27)));
         ASSERT_TRUE(vol) << vol.error().message();
     }
     ASSERT_TRUE(wait_until([&id] {
