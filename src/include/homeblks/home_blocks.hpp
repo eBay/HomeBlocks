@@ -148,6 +148,22 @@ struct volume_stats {
     volume_state state;
 };
 
+// The client a CRAFT partition is exposed to. In NuBlox the name is the client's IP.
+struct exposure_client {
+    std::string name;
+    std::string addr;
+    bool operator==(exposure_client const&) const = default;
+};
+
+// A member's CRAFT endpoint, and the credential it accepts from the exposed client.
+struct exposure_endpoint {
+    std::string host;
+    uint16_t port{0};
+    std::string username;
+    std::string password;
+    bool operator==(exposure_endpoint const&) const = default;
+};
+
 // ---- volume_error <-> std::error_condition registration ----
 class volume_error_category : public std::error_category {
 public:

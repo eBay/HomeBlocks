@@ -52,6 +52,7 @@
 
 #include <boost/uuid/random_generator.hpp>
 #include <gtest/gtest.h>
+#include <functional>
 #include <future>
 #include <map>
 #include <optional>
@@ -1717,6 +1718,82 @@ TEST(InternalLoginCodecTest, RejectsAnotherVersion) {
 TEST(InternalLoginCodecTest, RejectsAWatermarkBelowMinusOne) {
     auto buf = make_internal_login_key(/*client_token=*/42, /*term=*/5, /*rs_commit_lsn=*/-2);
     EXPECT_FALSE(parse_internal_login(as_blob(buf)));
+}
+
+// ── exposure entry codecs ─────────────────────────────────────────────────────
+
+exposure_endpoint make_endpoint() {
+    return exposure_endpoint{.host = "10.1.2.3", .port = 4420, .username = "user-7", .password = "secret-7"};
+}
+
+TEST(ExposureCodecTest, AddExposureRoundTrips) {
+    exposure_client const in{.name = "10.9.8.7", .addr = "10.9.8.7:51000"};
+    auto buf = serialize_add_exposure(in);
+    EXPECT_EQ(buf.size(), sizeof(AddExposureHeader) + in.name.size() + in.addr.size());
+    EXPECT_EQ(parse_add_exposure(as_blob(buf)), in);
+}
+
+TEST(ExposureCodecTest, AddExposureWithoutAClientNameIsRejected) {
+    auto buf = serialize_add_exposure(exposure_client{.name = "", .addr = "10.9.8.7"});
+    EXPECT_FALSE(parse_add_exposure(as_blob(buf)));
+}
+
+TEST(ExposureCodecTest, AddEndpointRoundTrips) {
+    auto const member = boost::uuids::random_generator()();
+    auto buf = serialize_add_endpoint(/*epoch=*/42, member, make_endpoint());
+    auto const out = parse_add_endpoint(as_blob(buf));
+    ASSERT_TRUE(out);
+    EXPECT_EQ(out->epoch, 42u);
+    EXPECT_EQ(out->member, member);
+    EXPECT_EQ(out->endpoint, make_endpoint());
+}
+
+TEST(ExposureCodecTest, AddEndpointForNoExposureOrWithoutAHostIsRejected) {
+    auto const member = boost::uuids::random_generator()();
+    auto no_epoch = serialize_add_endpoint(/*epoch=*/0, member, make_endpoint());
+    EXPECT_FALSE(parse_add_endpoint(as_blob(no_epoch)));
+    auto ep = make_endpoint();
+    ep.host.clear();
+    auto no_host = serialize_add_endpoint(/*epoch=*/42, member, ep);
+    EXPECT_FALSE(parse_add_endpoint(as_blob(no_host)));
+}
+
+TEST(ExposureCodecTest, RemExposureRoundTripsANameAndAnyClient) {
+    auto named = serialize_rem_exposure("10.9.8.7");
+    EXPECT_EQ(parse_rem_exposure(as_blob(named)), "10.9.8.7");
+    auto any = serialize_rem_exposure("");
+    EXPECT_EQ(parse_rem_exposure(as_blob(any)), "");
+}
+
+TEST(ExposureCodecTest, RejectsAKeyOfAnotherSizeOrVersion) {
+    auto const member = boost::uuids::random_generator()();
+    std::vector< std::pair< std::vector< uint8_t >, std::function< bool(sisl::blob const&) > > > keys;
+    keys.emplace_back(serialize_add_exposure({.name = "10.9.8.7", .addr = "10.9.8.7"}),
+                      [](sisl::blob const& k) { return parse_add_exposure(k).has_value(); });
+    keys.emplace_back(serialize_add_endpoint(42, member, make_endpoint()),
+                      [](sisl::blob const& k) { return parse_add_endpoint(k).has_value(); });
+    keys.emplace_back(serialize_rem_exposure("10.9.8.7"),
+                      [](sisl::blob const& k) { return parse_rem_exposure(k).has_value(); });
+    for (auto& [buf, parses] : keys) {
+        ASSERT_TRUE(parses(as_blob(buf)));
+        auto truncated = std::vector< uint8_t >(buf.begin(), buf.end() - 1);
+        EXPECT_FALSE(parses(as_blob(truncated)));
+        auto padded = buf;
+        padded.push_back(0);
+        EXPECT_FALSE(parses(as_blob(padded)));
+        auto header_cut = std::vector< uint8_t >(buf.begin(), buf.begin() + 2);
+        EXPECT_FALSE(parses(as_blob(header_cut)));
+        for (int const version : {0, 2}) {
+            auto other = buf;
+            other[0] = static_cast< uint8_t >(version);
+            EXPECT_FALSE(parses(as_blob(other))) << "version " << version;
+        }
+    }
+}
+
+TEST(ExposureCodecTest, StringsBeyondALengthFieldDontFit) {
+    EXPECT_TRUE(exposure_strings_fit({"a", std::string(UINT16_MAX, 'x')}));
+    EXPECT_FALSE(exposure_strings_fit({"a", std::string(UINT16_MAX + 1, 'x')}));
 }
 
 // ── the message repl_dev::propose() replicates ───────────────────────────────
