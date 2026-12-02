@@ -2554,6 +2554,29 @@ TEST_F(CraftLoginTest, ANewElectionEndsTheCleanupsBackoff) {
     EXPECT_EQ(cleanups_pending(), 0u);
 }
 
+// An election while an earlier cleanup still polls: that cleanup then fails for a voter that didn't reply, and must
+// not set the backoff again, because the election cleared it and its first try would wait 30 s behind this failure.
+TEST_F(CraftLoginTest, AnElectionDuringACleanupKeepsItsBackoffCleared) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1)}; // member 2 is down
+    bool elected = false;
+    poller_.on_poll = [&] {
+        if (std::exchange(elected, true)) return;
+        dev_->on_become_leader(); // the cleanup is running: this one is recorded, not started
+    };
+
+    dev_->on_become_leader();
+    ASSERT_FALSE(cleanup_running());
+    ASSERT_EQ(poller_.every_member_polls, 1);
+
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    dev_->expire_overdue(); // the timer's next tick
+
+    EXPECT_EQ(poller_.every_member_polls, 2) << "not deferred by the failed cleanup's backoff";
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
 // A cleanup whose poll throws counts as failed: it isn't left running, and the timer retries it.
 TEST_F(CraftLoginTest, ACleanupThatThrowsIsRetried) {
     loop_back_proposals();

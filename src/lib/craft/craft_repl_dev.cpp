@@ -1581,13 +1581,15 @@ void CraftReplDev::on_become_leader() {
     // A new election ends any backoff, because it is new information: the backoff only keeps the 1 s timer from
     // re-polling a voter that's down, and mustn't delay a new leader's first try, which would keep a fence up and
     // the old session out for the rest of it.
+    // The request is published together with the reset, under state_mu_, because a cleanup still running from before
+    // the election checks for a newer request under the same lock before it backs off (try_unfinished_login_cleanup()).
+    // Recorded even before the peer fetcher is wired, because it is set after construction and a leadership notice
+    // can come first: dropped here, the request would be lost. The timer runs it once the fetcher is wired.
     {
         std::lock_guard lk{state_mu_};
         unfinished_login_retry_at_ = {};
+        unfinished_login_requested_.fetch_add(1, std::memory_order_acq_rel);
     }
-    // Recorded even before the peer fetcher is wired, because it is set after construction and a leadership notice
-    // can come first: dropped here, the request would be lost. The timer runs it once the fetcher is wired.
-    unfinished_login_requested_.fetch_add(1, std::memory_order_acq_rel);
     try_unfinished_login_cleanup();
 }
 
@@ -1649,7 +1651,10 @@ void CraftReplDev::try_unfinished_login_cleanup() {
             std::lock_guard lk{dev->state_mu_};
             dev->unfinished_login_running_ = false;
             dev->unfinished_login_cancel_.reset();
-            if (!r && r.error() == std::errc::host_unreachable)
+            // Backed off only if no request came after the one this run served, because a newer one is an election
+            // that cleared the backoff (on_become_leader()), and its first try mustn't wait 30 s behind this failure.
+            if (!r && r.error() == std::errc::host_unreachable &&
+                dev->unfinished_login_requested_.load(std::memory_order_acquire) == requested)
                 dev->unfinished_login_retry_at_ = std::chrono::steady_clock::now() + k_unfinished_login_backoff;
             idle = std::exchange(dev->unfinished_login_idle_, nullptr);
         }
