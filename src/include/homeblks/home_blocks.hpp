@@ -103,7 +103,7 @@ struct volume_info {
     // CRAFT: the partition's replica set, each member given by its svc id (see home_blocks_config::on_svc_id); this
     // node must be one of them. Read only by create_volume, which forms the RAFT group from it and replicates it in the
     // CreateVolume entry. It isn't kept in the superblock, so a volume loaded at a restart has none: from the create
-    // on, the membership is the RAFT group's, which a reconfiguration may change.
+    // on, the membership is the RAFT group's, which a reconfiguration may change, and a retried create must name it.
     std::vector< peer_id_t > members{};
 
     volume_info() = default;

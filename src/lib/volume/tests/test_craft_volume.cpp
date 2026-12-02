@@ -328,6 +328,15 @@ TEST_F(CraftVolumeTest, CreateRetryReturnsTheVolume) {
     ASSERT_FALSE(clash);
     EXPECT_EQ(clash.error(), std::errc::invalid_argument);
     EXPECT_EQ(hb()->get_volume(id).value_or(nullptr), *first);
+
+    // Same parameters, another replica set: not a retry either. The group keeps its members.
+    auto more = clone(info);
+    more.members.push_back(boost::uuids::random_generator()());
+    auto moved = create(std::move(more));
+    ASSERT_FALSE(moved);
+    EXPECT_EQ(moved.error(), std::errc::invalid_argument);
+    EXPECT_EQ(group(id)->get_replication_quorum(), std::vector< homestore::replica_id_t >{g_helper->svc_id()});
+    EXPECT_EQ(hb()->get_volume(id).value_or(nullptr), *first);
 }
 
 // Membership changes are not supported yet: the call answers not_supported and the group keeps its members.

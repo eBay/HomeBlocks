@@ -393,8 +393,8 @@ deletes the group again (a `DeleteVolume`, see [Deleting a partition](#deleting-
 created its replica removes it when the group is destroyed. The page
 size must be 4096, the node's data block size, the volume size a positive multiple of it, the name at most 99 bytes
 without NUL, and the id `craft_volume_id(name)`; otherwise the create fails with `invalid_argument`. Retrying a create
-that succeeded (same id, size, page size and name) returns the volume; any other create with that id fails with
-`invalid_argument`. A concurrent create of the same volume fails with `operation_in_progress`, and so does one made
+that succeeded (same id, size, page size and name, and the members its RAFT group has, in any order) returns the
+volume; any other create with that id fails with `invalid_argument`. A concurrent create of the same volume fails with `operation_in_progress`, and so does one made
 while an earlier RAFT group of the volume is still being destroyed: HomeStore reaps a destroyed group, and the replicas
 follow it, `repl_dev_cleanup_interval_sec` (a minute by default) after its destroy commits. A create never proposes
 into, or destroys, a group of the volume that it didn't form, and fails with `operation_in_progress` instead: one that a

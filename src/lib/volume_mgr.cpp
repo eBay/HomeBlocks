@@ -518,8 +518,12 @@ async_result< volume_handle > HomeBlocksImpl::create_craft_volume(volume_info in
     if (auto const valid = validate_craft_volume(info); !valid) { co_return std::unexpected(valid.error()); }
     auto const id = info.id;
     auto const vol_str = craft_vol_str(info);
-    // Looked up before taking vol_lock_, so this never calls into HomeStore while holding it.
+    // Looked up before taking vol_lock_, so this never calls into HomeStore while holding it. So are the group's
+    // members, which a retry must name: asked only of a group not going away, whose RAFT server a reaped one has lost.
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
+    std::vector< peer_id_t > group_members;
+    if (group && !is_going_away(**group)) { group_members = (*group)->get_replication_quorum(); }
+    std::sort(group_members.begin(), group_members.end());
     {
         auto lg = std::scoped_lock(vol_lock_);
         // A create of this volume still in flight here decides it, even once its replica exists: it may yet time out
@@ -532,13 +536,17 @@ async_result< volume_handle > HomeBlocksImpl::create_craft_volume(volume_info in
                 LOGE("vol={}: its previous replica is still being removed", vol_str);
                 co_return std::unexpected(std::errc::operation_in_progress);
             }
-            // A retry of a create that already succeeded here.
+            // A retry of a create that already succeeded here, its members in any order: the volume doesn't keep them
+            // (one loaded at a restart has none), its group does.
             auto const& existing = *it->second->info();
+            auto members = info.members;
+            std::sort(members.begin(), members.end());
             if (it->second->is_craft() && existing.size_bytes == info.size_bytes &&
-                existing.page_size == info.page_size && existing.name == info.name) {
+                existing.page_size == info.page_size && existing.name == info.name && members == group_members) {
                 co_return it->second;
             }
-            LOGE("vol={}: already exists with different parameters: {}", vol_str, existing.to_string());
+            LOGE("vol={}: already exists with different parameters: {}, its group has {} members; asked {}", vol_str,
+                 existing.to_string(), group_members.size(), info.to_string());
             co_return std::unexpected(std::errc::invalid_argument);
         }
         creating_vols_.insert(id);

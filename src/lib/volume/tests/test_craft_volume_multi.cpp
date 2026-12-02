@@ -20,6 +20,7 @@
 // left without a replica must not take the group down, and one behind the RAFT log compaction gets no snapshot. Each
 // test creates its own volume.
 
+#include <algorithm>
 #include <filesystem>
 #include <thread>
 #include <spawn.h>
@@ -229,10 +230,12 @@ TEST_F(CraftVolumeMultiTest, CreateReachesEveryMember) {
     ASSERT_NE(rd, nullptr);
     EXPECT_EQ(rd->get_replication_quorum().size(), num_members());
     // A follower's apply is in flight, as a create is, only until it has published the replica: a create retried
-    // there then hands that replica back.
+    // there then hands that replica back, its members named in any order.
     if (me() != 0) {
         EXPECT_TRUE(wait_until([&id] {
-            auto const again = homeblocks::detail::sync_get(hb()->create_volume(vol_info(1)));
+            auto retried = vol_info(1);
+            std::reverse(retried.members.begin(), retried.members.end());
+            auto const again = homeblocks::detail::sync_get(hb()->create_volume(std::move(retried)));
             auto const vol = hb()->get_volume(id);
             return again && vol && *again == *vol;
         }));
