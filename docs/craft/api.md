@@ -468,12 +468,16 @@ state record go with it. A partition this node doesn't know, or one already dele
 `volume_error::UNKNOWN_VOLUME`; so does a delete that another delete of the partition beat to it. A delete that finds a
 create of the same volume running here waits for it first. A group still electing its leader (right after a restart,
 say) gets one before the delete proposes: the election and the commit share the deadline `craft_raft_propose_timeout_ms`
-(10 s), past which the delete answers `timed_out`. Its entry may still commit, and resending it is safe.
+(10 s), past which the delete answers `timed_out`. Its entry may still commit, and resending it is safe. A shutdown ends
+the wait the same way, even with no deadline (0); in restricted mode, or once the node shuts down, a delete answers
+`operation_not_supported`, as a create does.
 
 A failed create's rollback deletes its group the same way, from whichever member the create ran on.
 
-A member that was down while its partition was deleted, or moved away, comes back to a group its peers have left:
-nobody answers it, and it keeps the group and its replica. `partition_ids()` lists every partition the node holds, its
+A member down while its partition was deleted, or moved away, that comes back only after its peers' reaper destroyed
+the group (a minute after the delete) finds nobody to answer it: it keeps the group and its replica. (One back sooner
+still gets the delete from the group's leader, whose RAFT server runs until the reaper.) `partition_ids()` lists every
+partition the node holds, its
 groups without a replica here included, but those whose delete or purge already applied here (one still in flight is
 listed): what OM compares with the partitions it assigns to the node. It answers `operation_not_supported` rather than
 a list in legacy mode, and while the node shuts down, when it couldn't list the groups: a partial list would show
@@ -481,7 +485,8 @@ partitions as lost. `purge_volume(id)` drops one here only: the member leaves th
 neither a quorum nor a leader, and its replica goes as the group is reaped. On a partition that is still alive it takes
 the member out of the group for good (the group goes on one member short; a partition whose other members are gone is
 lost), so it is for OM to decide. A purge answers `volume_error::UNKNOWN_VOLUME` when the node holds neither the group
-nor a replica, and `operation_in_progress` while a create of the partition runs here.
+nor a replica, `operation_in_progress` while a create of the partition runs here, and `operation_not_supported` in
+legacy mode, in restricted mode, or once the node shuts down.
 
 The counters `craft_partitions_deleted` and `craft_partitions_purged` count the partitions this node left through a
 `DeleteVolume` (deletes, and failed creates' rollbacks) and through a purge; `craft_partition_teardowns_failed` those it
