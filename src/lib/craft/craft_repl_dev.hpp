@@ -717,6 +717,10 @@ public:
     // True once the partition is permanently faulted (see faulted_): never false again.
     bool is_faulted() const { return faulted_.load(std::memory_order_acquire); }
 
+    // Proposes an AddExposure, AddEndpoint or RemExposure from this member, leader or not, and completes once it has
+    // applied here, or with the proposal's error.
+    async_status propose_exposure(CraftEntryType type, std::vector< uint8_t > key);
+
     // Wires the server-to-server peer channel used by apply_sync_rs_commit_lsn catch-up.
     // Called by CraftConnector (S9) after construction; tests inject a mock.
     void set_peer_fetcher(CraftPeerFetcher* f) { peer_fetcher_ = f; }

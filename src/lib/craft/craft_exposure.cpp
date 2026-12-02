@@ -177,4 +177,42 @@ ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEnt
     return std::visit(Visitor{s, lsn}, e);
 }
 
+std::optional< exposure_endpoint > endpoint_to_publish(exposure_state const& s, peer_id_t const& me,
+                                                       std::optional< std::pair< std::string, uint16_t > > const& local,
+                                                       credential_fn const& mint) {
+    if (!s.exposed() || !local || local->first.empty()) { return std::nullopt; }
+    exposure_endpoint ep{.host = local->first, .port = local->second, .username = {}, .password = {}};
+    if (auto const it = s.endpoints.find(me); it != s.endpoints.end()) {
+        if (it->second.host == ep.host && it->second.port == ep.port) { return std::nullopt; }
+        ep.username = it->second.username;
+        ep.password = it->second.password;
+        return ep;
+    }
+    auto cred = mint();
+    if (!cred) { return std::nullopt; }
+    ep.username = std::move(cred->first);
+    ep.password = std::move(cred->second);
+    return ep;
+}
+
+bool ExposureReconciler::trigger(volume_id_t const& id) {
+    std::lock_guard lk{mu_};
+    auto const [it, added] = rerun_.try_emplace(id, false);
+    if (!added) { it->second = true; }
+    return added;
+}
+
+sisl::async::task< void > ExposureReconciler::drain(volume_id_t id) {
+    while (true) {
+        co_await run_(id);
+        std::lock_guard lk{mu_};
+        auto const it = rerun_.find(id);
+        if (!it->second) {
+            rerun_.erase(it);
+            co_return;
+        }
+        it->second = false;
+    }
+}
+
 } // namespace homeblocks

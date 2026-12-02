@@ -199,6 +199,7 @@ void HomeBlocksImpl::on_craft_exposure_commit(volume_id_t const& group_id, int64
         complete_proposal(ctx, std::unexpected(make_error_condition(volume_error::INVALID_ENTRY)));
         return;
     }
+    bool reconcile = false;
     {
         std::lock_guard lk{craft_exposure_mu_};
         auto& rec = craft_exposures_[group_id];
@@ -209,12 +210,83 @@ void HomeBlocksImpl::on_craft_exposure_commit(volume_id_t const& group_id, int64
                  lsn, enum_name(type), rec.state.epoch, rec.state.client.name, rec.state.endpoints.size());
             if (!replaying && exposure_handler_) { exposure_handler_->on_exposure_changed(group_id, rec.state); }
         }
+        reconcile = applied.reconcile && !replaying;
     }
+    if (reconcile) { trigger_craft_reconcile(group_id); }
     complete_proposal(ctx, ok());
+}
+
+void HomeBlocksImpl::on_craft_group_replaying(volume_id_t const& group_id) {
+    std::lock_guard lk{craft_exposure_mu_};
+    craft_exposure_replaying_.insert(group_id);
+}
+
+void HomeBlocksImpl::on_craft_group_replayed(volume_id_t const& group_id) {
+    bool reconcile = false;
+    {
+        std::lock_guard lk{craft_exposure_mu_};
+        craft_exposure_replaying_.erase(group_id);
+        auto const it = craft_exposures_.find(group_id);
+        if (it == craft_exposures_.end() || !exposure_handler_) { return; }
+        exposure_handler_->on_exposure_changed(group_id, it->second.state);
+        reconcile = it->second.state.exposed();
+    }
+    if (reconcile) { trigger_craft_reconcile(group_id); }
+}
+
+void HomeBlocksImpl::trigger_craft_reconcile(volume_id_t const& group_id) {
+    if (is_shutting_down() || !craft_reconciler_.trigger(group_id)) { return; }
+    iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                            [this, group_id]() { detail::detach(drain_craft_reconcile(group_id)); });
+}
+
+sisl::async::task< void > HomeBlocksImpl::drain_craft_reconcile(volume_id_t group_id) {
+    // A shutdown waits for this, as for a leadership hand-off.
+    struct ReconcileRef {
+        HomeBlocksImpl& hb;
+        ~ReconcileRef() { hb.dec_ref(); }
+    };
+    inc_ref();
+    ReconcileRef const ref{*this};
+    co_await craft_reconciler_.drain(group_id);
+}
+
+sisl::async::task< void > HomeBlocksImpl::reconcile_craft_exposure(volume_id_t group_id) {
+    if (is_shutting_down()) { co_return; }
+    shared< exposure_handler > handler;
+    exposure_state s;
+    {
+        std::lock_guard lk{craft_exposure_mu_};
+        auto const it = craft_exposures_.find(group_id);
+        if (!exposure_handler_ || craft_exposure_replaying_.contains(group_id) || it == craft_exposures_.end() ||
+            !it->second.state.exposed()) {
+            co_return;
+        }
+        handler = exposure_handler_;
+        s = it->second.state;
+    }
+    auto const vol = get_volume(group_id);
+    auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr;
+    if (!dev || dev->is_faulted()) { co_return; }
+    auto const ep = endpoint_to_publish(s, our_uuid(), handler->local_endpoint(group_id),
+                                        [&handler] { return handler->mint_credential(); });
+    if (!ep) { co_return; }
+    auto const group_str = boost::uuids::to_string(group_id);
+    if (!exposure_strings_fit({ep->host, ep->username, ep->password})) {
+        LOGE("group={}: this member's endpoint {}:{} doesn't fit an AddEndpoint", group_str, ep->host, ep->port);
+        co_return;
+    }
+    auto const r = co_await dev->propose_exposure(CraftEntryType::AddEndpoint,
+                                                  serialize_add_endpoint(s.epoch, our_uuid(), *ep));
+    if (!r) {
+        LOGW("group={} epoch={}: this member's endpoint {}:{} wasn't published: {}; the next trigger retries",
+             group_str, s.epoch, ep->host, ep->port, r.error().message());
+    }
 }
 
 void HomeBlocksImpl::remove_craft_exposure(volume_id_t const& group_id) {
     std::lock_guard lk{craft_exposure_mu_};
+    craft_exposure_replaying_.erase(group_id);
     if (auto const it = craft_exposures_.find(group_id); it != craft_exposures_.end()) {
         it->second.sb.destroy();
         craft_exposures_.erase(it);

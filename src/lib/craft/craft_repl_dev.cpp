@@ -3286,6 +3286,14 @@ async_result< craft::resolution_result > CraftReplDev::append(int64_t sync_to, u
     co_return result;
 }
 
+async_status CraftReplDev::propose_exposure(CraftEntryType type, std::vector< uint8_t > key) {
+    if (!raft_proposer_) co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    std::vector< uint8_t > header(sizeof(CraftEntryHeader));
+    reinterpret_cast< CraftEntryHeader* >(header.data())->type = type;
+    co_return co_await raft_proposer_->propose(sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
+                                               sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
+}
+
 async_status CraftReplDev::propose_sync(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
                                         std::vector< int64_t > const& empty_slots, uint64_t term, uint64_t login_term) {
     std::vector< uint8_t > key(sync_rs_commit_lsn_key_size(empty_slots.size(), login_term != 0));

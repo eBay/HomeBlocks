@@ -16,10 +16,16 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
+
+#include <boost/uuid/uuid_hash.hpp>
 
 #include "hb_internal.hpp"
 #include "craft_raft_entries.hpp"
@@ -70,5 +76,32 @@ struct ExposureApplied {
 // partition over with no endpoints; an AddEndpoint counts only for the current exposure. Applying the log again from any
 // earlier entry ends in the same state.
 ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEntry const& e);
+
+using credential_fn = std::function< std::optional< std::pair< std::string, std::string > >() >;
+
+// The endpoint member `me` should publish for `s`, or std::nullopt if none is due: the partition isn't exposed, the
+// member's replica can't serve (`local` empty), its endpoint is in `s` at that address already, or no credential can be
+// made. A member already in `s` keeps its credential when its address moves.
+std::optional< exposure_endpoint > endpoint_to_publish(exposure_state const& s, peer_id_t const& me,
+                                                       std::optional< std::pair< std::string, uint16_t > > const& local,
+                                                       credential_fn const& mint);
+
+// Runs a partition's reconcile at most once at a time: a trigger while it runs makes it run once more after, however
+// many triggers came.
+class ExposureReconciler {
+public:
+    using run_fn = std::function< sisl::async::task< void >(volume_id_t) >;
+    explicit ExposureReconciler(run_fn run) : run_{std::move(run)} {}
+
+    // True if no run of `id` was in progress: the caller starts drain(id).
+    bool trigger(volume_id_t const& id);
+    // Runs `id` until no trigger came during the last run.
+    sisl::async::task< void > drain(volume_id_t id);
+
+private:
+    run_fn run_;
+    std::mutex mu_;
+    std::unordered_map< volume_id_t, bool > rerun_; // the runs in progress: whether a trigger came since each started
+};
 
 } // namespace homeblocks

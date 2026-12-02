@@ -13,7 +13,9 @@
  *
  *********************************************************************************/
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <thread>
 
 #include <boost/uuid/random_generator.hpp>
 #include <gtest/gtest.h>
@@ -21,6 +23,7 @@
 #include <sisl/options/options.h>
 
 #include "craft/craft_exposure.hpp"
+#include "coro_helpers.hpp"
 
 SISL_LOGGING_DEF(HOMEBLOCKS_LOG_MODS)
 SISL_OPTIONS_ENABLE(logging)
@@ -296,6 +299,156 @@ TEST_F(ExposureApplyTest, ReplayingTheLogFromAnyEntryEndsInTheSameState) {
     EXPECT_EQ(final_state.client, k_other);
     ASSERT_EQ(final_state.endpoints.size(), 1u);
     EXPECT_EQ(final_state.endpoints.at(members[1]), make_endpoint(7));
+}
+
+// ── reconcile: what this member publishes ─────────────────────────────────────
+
+struct EndpointToPublishTest : public ExposureApplyTest {
+    peer_id_t me;
+    int mints{0};
+    bool mint_fails{false};
+    credential_fn mint = [this]() -> std::optional< std::pair< std::string, std::string > > {
+        ++mints;
+        if (mint_fails) { return std::nullopt; }
+        return std::pair{fmt::format("minted-user-{}", mints), fmt::format("minted-secret-{}", mints)};
+    };
+    std::pair< std::string, uint16_t > const here{"10.0.0.50", 4500};
+
+    void SetUp() override { me = members[2]; }
+};
+
+TEST_F(EndpointToPublishTest, NothingWhileUnexposedOrWhileTheReplicaCantServe) {
+    EXPECT_FALSE(endpoint_to_publish(s, me, here, mint));
+    apply(10, k_client);
+    EXPECT_FALSE(endpoint_to_publish(s, me, std::nullopt, mint));
+    EXPECT_FALSE(endpoint_to_publish(s, me, std::pair< std::string, uint16_t >{"", 4500}, mint));
+    EXPECT_EQ(mints, 0);
+}
+
+TEST_F(EndpointToPublishTest, AMemberWithoutAnEndpointPublishesOneWithAFreshCredential) {
+    expose_with_endpoints();
+    auto const ep = endpoint_to_publish(s, me, here, mint);
+    ASSERT_TRUE(ep);
+    EXPECT_EQ(mints, 1);
+    EXPECT_EQ(ep->host, here.first);
+    EXPECT_EQ(ep->port, here.second);
+    EXPECT_EQ(ep->username, "minted-user-1");
+    EXPECT_EQ(ep->password, "minted-secret-1");
+}
+
+TEST_F(EndpointToPublishTest, NothingIfNoCredentialCanBeMade) {
+    apply(10, k_client);
+    mint_fails = true;
+    EXPECT_FALSE(endpoint_to_publish(s, me, here, mint));
+}
+
+TEST_F(EndpointToPublishTest, NothingIfItsEndpointIsInTheStateAtThisAddress) {
+    apply(10, k_client);
+    apply(11,
+          AddEndpointEntry{.epoch = 10,
+                           .member = me,
+                           .endpoint = {.host = here.first, .port = here.second, .username = "u", .password = "p"}});
+    EXPECT_FALSE(endpoint_to_publish(s, me, here, mint));
+    EXPECT_EQ(mints, 0);
+}
+
+TEST_F(EndpointToPublishTest, AMovedAddressIsPublishedAgainWithTheSameCredential) {
+    apply(10, k_client);
+    apply(11, AddEndpointEntry{.epoch = 10,
+                               .member = me,
+                               .endpoint = {.host = "10.0.0.49", .port = 4500, .username = "u", .password = "p"}});
+    auto const ep = endpoint_to_publish(s, me, here, mint);
+    ASSERT_TRUE(ep);
+    EXPECT_EQ(mints, 0);
+    EXPECT_EQ(*ep, (exposure_endpoint{.host = here.first, .port = here.second, .username = "u", .password = "p"}));
+}
+
+// ── reconcile: one run at a time ──────────────────────────────────────────────
+
+TEST(ExposureReconcilerTest, TriggersDuringARunMakeExactlyOneMoreRun) {
+    auto const id = boost::uuids::random_generator()();
+    ExposureReconciler* self = nullptr;
+    int runs = 0;
+    ExposureReconciler reconciler{[&](volume_id_t) -> sisl::async::task< void > {
+        if (++runs == 1) {
+            for (int i = 0; i < 3; ++i) {
+                EXPECT_FALSE(self->trigger(id));
+            }
+        }
+        co_return;
+    }};
+    self = &reconciler;
+
+    ASSERT_TRUE(reconciler.trigger(id));
+    detail::sync_get(reconciler.drain(id));
+    EXPECT_EQ(runs, 2);
+    EXPECT_TRUE(reconciler.trigger(id)) << "no run is left in progress";
+}
+
+TEST(ExposureReconcilerTest, PartitionsRunIndependently) {
+    boost::uuids::random_generator gen;
+    auto const a = gen(), b = gen();
+    std::vector< volume_id_t > ran;
+    ExposureReconciler reconciler{[&](volume_id_t id) -> sisl::async::task< void > {
+        ran.push_back(id);
+        co_return;
+    }};
+    ASSERT_TRUE(reconciler.trigger(a));
+    ASSERT_TRUE(reconciler.trigger(b));
+    EXPECT_FALSE(reconciler.trigger(a));
+    detail::sync_get(reconciler.drain(b));
+    detail::sync_get(reconciler.drain(a));
+    EXPECT_EQ(ran, (std::vector< volume_id_t >{b, a, a}));
+}
+
+// Triggers from many threads, each run on a thread of its own: a partition never runs twice at once, and every trigger
+// is followed by a run that started after it.
+TEST(ExposureReconcilerTest, ConcurrentTriggersNeverOverlapARunAndNoneIsLost) {
+    constexpr int k_partitions = 4, k_threads = 8, k_triggers = 200;
+    boost::uuids::random_generator gen;
+    std::vector< volume_id_t > ids(k_partitions);
+    std::ranges::generate(ids, [&gen] { return gen(); });
+    std::array< std::atomic< int >, k_partitions > running{}, max_running{};
+    std::array< std::atomic< uint64_t >, k_partitions > triggered{}, seen{};
+    auto const index = [&ids](volume_id_t const& id) { return std::ranges::find(ids, id) - ids.begin(); };
+
+    ExposureReconciler reconciler{[&](volume_id_t id) -> sisl::async::task< void > {
+        auto const i = index(id);
+        auto const now = ++running[i];
+        int prev = max_running[i].load();
+        while (now > prev && !max_running[i].compare_exchange_weak(prev, now)) {}
+        seen[i].store(triggered[i].load());
+        std::this_thread::yield();
+        --running[i];
+        co_return;
+    }};
+
+    std::mutex drains_mu;
+    std::vector< std::thread > drains;
+    std::vector< std::thread > triggers;
+    for (int t = 0; t < k_threads; ++t) {
+        triggers.emplace_back([&, t] {
+            for (int n = 0; n < k_triggers; ++n) {
+                auto const i = (t + n) % k_partitions;
+                ++triggered[i];
+                if (reconciler.trigger(ids[i])) {
+                    std::lock_guard lk{drains_mu};
+                    drains.emplace_back([&reconciler, id = ids[i]] { detail::sync_get(reconciler.drain(id)); });
+                }
+            }
+        });
+    }
+    for (auto& t : triggers) {
+        t.join();
+    }
+    for (auto& d : drains) {
+        d.join();
+    }
+    for (int i = 0; i < k_partitions; ++i) {
+        EXPECT_EQ(max_running[i].load(), 1) << "partition " << i;
+        EXPECT_EQ(seen[i].load(), triggered[i].load()) << "partition " << i << ": a trigger had no run after it";
+        EXPECT_TRUE(reconciler.trigger(ids[i]));
+    }
 }
 
 } // namespace

@@ -143,6 +143,9 @@ private:
     std::mutex craft_exposure_mu_;
     std::unordered_map< volume_id_t, craft_exposure_rec > craft_exposures_; // guarded by craft_exposure_mu_
     shared< exposure_handler > exposure_handler_;                          // guarded by craft_exposure_mu_
+    // Groups still replaying their logs at boot: their state may be behind or ahead of the log until done.
+    std::unordered_set< volume_id_t > craft_exposure_replaying_; // guarded by craft_exposure_mu_
+    ExposureReconciler craft_reconciler_{[this](volume_id_t id) { return reconcile_craft_exposure(id); }};
 
     // CRAFT reattaches started and not done yet, and what their waiters await: completed when the count drops to 0.
     std::mutex craft_reattach_mu_;
@@ -245,6 +248,13 @@ public:
     void on_craft_exposure_commit(volume_id_t const& group_id, int64_t lsn, CraftEntryType type, sisl::blob const& key,
                                   cintrusive< homestore::repl_req_ctx > const& ctx, bool replaying);
     void remove_craft_exposure(volume_id_t const& group_id);
+    // CRAFT: a recovered group is about to replay its log, or has replayed it. Once done, the handler hears of the
+    // group's exposure and this member's endpoint is reconciled.
+    void on_craft_group_replaying(volume_id_t const& group_id);
+    void on_craft_group_replayed(volume_id_t const& group_id);
+    // CRAFT: gets this member's endpoint for the group into its exposure if it is due (endpoint_to_publish()), on a
+    // worker, never two at once for a group.
+    void trigger_craft_reconcile(volume_id_t const& group_id);
     // CRAFT: this member was elected leader of a volume's RAFT group. Without a replica here that serves, it would fail
     // every CRAFT op of the volume, so it hands leadership to another member. The hand-off runs on a worker, inline if
     // called on one: never with a lock held.
@@ -358,6 +368,8 @@ private:
     void on_craft_snapshot_meta_blk_found(sisl::byte_view const& buf, void* cookie);
     void on_craft_exposure_meta_blk_found(sisl::byte_view const& buf, void* cookie);
     void write_craft_exposure(volume_id_t const& group_id, craft_exposure_rec& rec);
+    sisl::async::task< void > reconcile_craft_exposure(volume_id_t group_id);
+    sisl::async::task< void > drain_craft_reconcile(volume_id_t group_id);
 
     void vol_gc();
 
