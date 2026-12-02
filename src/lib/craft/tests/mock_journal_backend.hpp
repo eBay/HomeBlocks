@@ -15,6 +15,7 @@
 #pragma once
 
 #include <functional>
+#include <stdexcept>
 #include <optional>
 #include <utility>
 
@@ -85,10 +86,12 @@ public:
     }
 
     std::optional< std::chrono::steady_clock::time_point > last_deadline; // the deadline the last proposal was given
+    bool throw_on_propose{false}; // a proposal that throws, as an allocation failure would
     async_status propose(sisl::blob header, sisl::blob key,
                          std::optional< std::chrono::steady_clock::time_point > deadline = std::nullopt) override {
         last_deadline = deadline;
         if (on_propose) on_propose();
+        if (throw_on_propose) throw std::runtime_error("propose threw");
         if (fail) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
         proposed.emplace_back(std::vector< uint8_t >(header.cbytes(), header.cbytes() + header.size()),
                               std::vector< uint8_t >(key.cbytes(), key.cbytes() + key.size()));

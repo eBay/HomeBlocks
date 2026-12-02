@@ -1105,6 +1105,14 @@ private:
     // Proposes an entry of `type` with `key` and waits for it to commit and apply, re-checking leadership and session
     // `term` first: fails NOT_LEADER or STALE_TERM without proposing, or with the proposal's error (the apply's, once
     // it has applied). The caller holds watermark_mu_ (`lock`) and logs a failure.
+    // Sets login_proposal_deadline_ to now + craft_login_timeout_ms for the caller's scope, then clears it: the
+    // cleanup's proposals and a login's abort need a bound of their own, because with craft_raft_propose_timeout_ms 0 a
+    // proposal without quorum would otherwise hold watermark_mu_ forever. The caller holds watermark_mu_.
+    struct LoginProposalDeadline {
+        CraftReplDev* dev;
+        explicit LoginProposalDeadline(CraftReplDev* d);
+        ~LoginProposalDeadline() { dev->login_proposal_deadline_.reset(); }
+    };
     // `forward`: proposed on a follower too (propose() forwards it), for a login's own abort only.
     async_status propose_entry(AsyncMutex::Lock const& lock, CraftEntryType type, std::vector< uint8_t >& key,
                                uint64_t term, bool forward = false);
@@ -1530,6 +1538,11 @@ private:
     // Each is kept until its own abort commits or a session at or above it is installed, not until aborted_upto passes
     // it, because a higher term's abort doesn't lift a fence at this one.
     std::set< uint64_t > own_aborts_pending_;
+    // The running login's new term, and whether its poll raised a fence yet. Read by login() when run_login() throws,
+    // because an exception skips give_up(): a raised fence is then recorded as an own pending abort, or it would stay
+    // up until the next login or election. Written only by the one running login (login_running_).
+    uint64_t login_attempt_term_{0};
+    bool login_fenced_{false};
     static constexpr std::chrono::seconds k_unfinished_login_backoff{30};
     // Runs the pending cleanup, if this member leads and can serve, and none is running.
     void try_unfinished_login_cleanup();

@@ -115,6 +115,7 @@ public:
     }
     int every_member_polls{0};              // of poll_calls, the ones that asked for every member's reply
     bool throw_on_every_member_poll{false}; // a transport that throws, as an allocation failure would
+    bool throw_on_login_poll{false};
     async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns(uint64_t term, uint32_t t) override {
         ++every_member_polls;
         if (throw_on_every_member_poll) throw std::runtime_error("poll_every_member_lsns threw");
@@ -125,6 +126,7 @@ public:
         last_term = term;
         last_is_login = is_login;
         if (on_poll) on_poll();
+        if (is_login && throw_on_login_poll) throw std::runtime_error("login poll threw");
         if (should_fail) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
         // A member fences at the login's term when it replies, unless the test gave it another fence.
         auto out = replies;
@@ -2443,6 +2445,75 @@ TEST_F(CraftLoginTest, ACleanupThatLosesLeadershipProposesNothing) {
     EXPECT_TRUE(proposer_.proposed.empty());
     EXPECT_EQ(dev_->fence_term(), 1u);
     EXPECT_FALSE(cleanup_running());
+}
+
+// The login's poll throws once this member's fence is up: the exception skips give_up(), so login() records the
+// fence as an own pending abort, and the cleanup ends it.
+TEST_F(CraftLoginTest, ALoginThatThrowsAfterFencingLeavesItsAbortPending) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    poller_.throw_on_login_poll = true;
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(dev_->fence_term(), 1u);
+    EXPECT_EQ(cleanups_pending(), 1u);
+    poller_.throw_on_login_poll = false;
+    dev_->expire_overdue();
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// The login's own abort throws: counted as not applied, so it is left to the cleanup like a failed one.
+TEST_F(CraftLoginTest, AnAbortThatThrowsIsRetried) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})}; // unresolved: the login gives up and proposes only its abort
+    proposer_.throw_on_propose = true;
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), no_quorum());
+    EXPECT_EQ(cleanups_pending(), 1u);
+    proposer_.throw_on_propose = false;
+    poller_.replies = {reply(1, 2), reply(2, 2)};
+    dev_->expire_overdue();
+    EXPECT_EQ(dev_->fence_term(), 0u);
+}
+
+// The cleanup's abort has a deadline, because with craft_raft_propose_timeout_ms 0 it would otherwise hold
+// watermark_mu_ for as long as a quorum is missing.
+TEST_F(CraftLoginTest, TheCleanupsAbortHasADeadline) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+
+    dev_->on_become_leader();
+
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(proposer_.last_deadline.has_value());
+    EXPECT_FALSE(login_proposal_deadline_set()) << "cleared once the cleanup is done";
+}
+
+// A leader's own pending abort is retried even when the peer plane fails, because it needs no poll.
+TEST_F(CraftLoginTest, AnOwnAbortIsRetriedWhenThePeerPollFails) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})};
+    proposer_.fail = true;
+    ASSERT_FALSE(do_login(/*client_token=*/42).has_value());
+    ASSERT_EQ(dev_->fence_term(), 1u);
+    proposer_.fail = false;
+    poller_.should_fail = true; // the peer plane is down; RAFT works
+
+    dev_->expire_overdue();
+
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(dev_->aborted_upto(), 1u);
 }
 
 // A cleanup whose poll throws counts as failed: it isn't left running, and the timer retries it.
