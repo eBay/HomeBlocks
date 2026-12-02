@@ -47,8 +47,8 @@ table HomeBlksSettings{
     craft_max_io_len_mb: uint64 = 128;
 
     // CRAFT create_volume: how long (in milliseconds) the member that formed the RAFT group waits for the
-    // volume's CreateVolume entry to commit and apply locally before it gives up and destroys the group.
-    // Also bounds the wait for that destroy.
+    // volume's CreateVolume entry to commit and apply locally before it gives up and destroys the group, and for a
+    // delete that finds a create of the volume running to wait for it.
     craft_create_volume_timeout_ms: uint32 = 30000;
 
     // CRAFT: deadline (in milliseconds) for a RAFT proposal (SyncRSCommitLSN, InternalLogin, DeleteVolume) to commit. A

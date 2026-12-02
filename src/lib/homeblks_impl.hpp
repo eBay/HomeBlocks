@@ -255,6 +255,9 @@ public:
     void on_craft_group_left(volume_id_t const& id);
     std::mutex craft_destroyed_mu_;
     std::set< volume_id_t > craft_destroyed_; // guarded by craft_destroyed_mu_
+    // CRAFT: rolls a failed create back, deleting the partition through its group (see the .cpp). Blocks: never on a
+    // reactor.
+    void remove_craft_group(volume_id_t const& id);
     // CRAFT: a RAFT group's last snapshot, in its own record: nuraft takes one every snapshot_freq_distance entries and
     // compacts the log on it, and needs it back after a restart. Empty if the group has none.
     sisl::io_blob_safe craft_snapshot(volume_id_t const& group_id);
@@ -372,7 +375,6 @@ private:
     async_result< volume_handle > create_craft_volume(volume_info info);
     status validate_craft_volume(volume_info const& info) const;
     result< volume_handle > form_craft_volume(volume_info info);
-    void remove_craft_group(volume_id_t const& id);
     // CRAFT remove_volume on any member. delete_craft_volume blocks (proposing waits for a log flush on the leader,
     // then for the apply here), so it runs on a thread of its own, never on a reactor.
     async_status remove_craft_volume(volume_id_t id);

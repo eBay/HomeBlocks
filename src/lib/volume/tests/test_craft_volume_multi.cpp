@@ -771,6 +771,40 @@ TEST_F(CraftVolumeMultiTest, AFollowerDeletesThePartitionOnEveryMember) {
     ASSERT_TRUE(sync());
 }
 
+// A failed create's rollback can run on a member that doesn't lead: with forwarding, a create proposes from any member.
+// It deletes the group with a DeleteVolume, which is forwarded like any CRAFT entry, so every member leaves the group
+// and removes its replica (HomeStore's own destroy stays leader-only: from a follower it failed NOT_LEADER and left the
+// group behind). Run here as the rollback of a create that succeeded, on a follower.
+TEST_F(CraftVolumeMultiTest, ARollbackOnAFollowerDeletesTheGroup) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(17);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(17)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+
+    if (me() == 0) {
+        uint32_t follower = 0;
+        while (member_id(follower) == group(id)->get_leader_id()) {
+            ++follower;
+        }
+        g_barrier->publish(follower);
+    }
+    ASSERT_TRUE(sync());
+    if (me() == static_cast< uint32_t >(g_barrier->published())) {
+        ASSERT_FALSE(group(id)->is_leader());
+        std::dynamic_pointer_cast< HomeBlocksImpl >(hb())->remove_craft_group(id);
+    }
+    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    ASSERT_TRUE(sync());
+}
+
 #ifdef _PRERELEASE
 // A restarting member holds what its group commits until its device has recovered, then applies it in log order: here
 // a login committed while it was down, which it gets when it rejoins, during a reattach held for 10 seconds.

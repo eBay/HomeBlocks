@@ -621,6 +621,29 @@ static sisl::async::task< void > fail_create_on_propose_error(homestore::async_s
     }
 }
 
+// Proposes DeleteVolume to volume `id`'s group and waits, at most craft_raft_propose_timeout_ms, for it to commit and
+// apply here. Blocks: never on a reactor.
+static status propose_delete(shared< homestore::repl_dev > const& group, volume_id_t const& id) {
+    auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
+    auto applied = ctx->done_.get_future();
+    auto const request_id = proposal_waiters().add(id, ctx);
+    DeleteVolumePayload key{DeleteVolumePayload::VERSION};
+    auto const msg = make_craft_message(CraftEntryType::DeleteVolume, request_id,
+                                        sisl::blob{reinterpret_cast< uint8_t* >(&key), sizeof(key)});
+    detail::detach(fail_create_on_propose_error(
+        group->propose(sisl::blob{const_cast< uint8_t* >(msg.data()), static_cast< uint32_t >(msg.size())}), id,
+        request_id));
+
+    status st = std::unexpected(std::make_error_condition(std::errc::timed_out));
+    if (auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms); ms == 0) {
+        st = applied.get();
+    } else if (applied.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
+        st = applied.get();
+    }
+    proposal_waiters().take(id, request_id);
+    return st;
+}
+
 result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
     auto const id = info.id;
     auto const vol_str = craft_vol_str(info);
@@ -719,21 +742,15 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
     return get_volume(id);
 }
 
-// Rolls a failed create back: destroys the RAFT group on every member that joined it. A member that already created its
-// replica tears it down when the group is destroyed (on_destroy). Bounded: without a quorum the destroy cannot commit,
-// and it stays pending in the group.
+// Rolls a failed create back: deletes the partition through its group (DeleteVolume), so every member that joined the
+// group leaves it, whichever member the create ran on: with forwarding, a create proposes from a member that doesn't
+// lead too, where HomeStore's own destroy would fail NOT_LEADER. A member that already created its replica removes it
+// as the group is reaped (on_destroy). Bounded: without a quorum the entry can't commit, and the group stays.
 void HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
-    auto removed = std::make_shared< std::promise< status > >();
-    auto fut = removed->get_future();
-    detail::detach([](async_status remove, std::shared_ptr< std::promise< status > > r) -> sisl::async::task< void > {
-        r->set_value(co_await std::move(remove));
-    }(homestore::hs()->repl_service().remove_repl_dev(id), removed));
-
-    auto const timeout = std::chrono::milliseconds(HB_DYNAMIC_CONFIG(craft_create_volume_timeout_ms));
-    if (fut.wait_for(timeout) != std::future_status::ready) {
-        LOGE("vol={}: destroying its RAFT group did not finish in {}ms", boost::uuids::to_string(id), timeout.count());
-    } else if (auto const st = fut.get(); !st) {
-        LOGE("vol={}: failed to destroy its RAFT group: {}", boost::uuids::to_string(id), st.error().message());
+    auto const group = homestore::hs()->repl_service().get_repl_dev(id);
+    if (!group || is_going_away(**group)) { return; } // gone, or already on its way out
+    if (auto const st = propose_delete(*group, id); !st) {
+        LOGE("vol={}: failed to delete its RAFT group: {}", boost::uuids::to_string(id), st.error().message());
     }
 }
 
@@ -1013,23 +1030,7 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
         return std::unexpected(volume_error::UNKNOWN_VOLUME);
     }
 
-    auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
-    auto applied = ctx->done_.get_future();
-    auto const request_id = proposal_waiters().add(id, ctx);
-    DeleteVolumePayload key{DeleteVolumePayload::VERSION};
-    auto const msg = make_craft_message(CraftEntryType::DeleteVolume, request_id,
-                                        sisl::blob{reinterpret_cast< uint8_t* >(&key), sizeof(key)});
-    detail::detach(fail_create_on_propose_error(
-        (*group)->propose(sisl::blob{const_cast< uint8_t* >(msg.data()), static_cast< uint32_t >(msg.size())}), id,
-        request_id));
-
-    status st = std::unexpected(std::make_error_condition(std::errc::timed_out));
-    if (auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms); ms == 0) {
-        st = applied.get();
-    } else if (applied.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
-        st = applied.get();
-    }
-    proposal_waiters().take(id, request_id);
+    auto const st = propose_delete(*group, id);
     if (st) {
         LOGI("vol={}: deleted: committed in its RAFT group, each member's replica goes as the group is reaped", id_str);
     } else {
