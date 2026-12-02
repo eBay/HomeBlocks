@@ -144,9 +144,11 @@ As implemented (S7 PR 9, SDSTOR-22893; PR 10, SDSTOR-22910):
 - `craft_login_timeout_ms` (default 30 s) bounds the waits that have no deadline of their own (the watermark lock,
   the drain of the replaced session's writes, the wait for a committed login to apply) and the login's proposals,
   even with `craft_raft_propose_timeout_ms` 0; past it login fails `timed_out`, aborting its term if it had polled.
-- While a login's fence is up, the old session's writes get `STALE_TERM`, which craft_client takes as "re-login".
-  So a login attempt, even one that aborts, ends the owner's session; once `LoginAborted` has lifted the fence, the
-  owner's own re-login succeeds.
+- While a login's fence is up, the old session's writes get `STALE_TERM`. craft_client today treats that as
+  "deposed" and surfaces it to its caller; automatic re-login on `STALE_TERM` is deferred there
+  (craft_client docs/transport.md). So a login attempt, even one that aborts, ends the owner's session as far as the
+  client knows; once `LoginAborted` has lifted the fence, the old session's term is admitted again, but the owner only
+  benefits if it keeps going: its own re-login (or, once craft_client does it, the automatic one) succeeds.
 - Where this still departs from [resync.md](resync.md) §4.6 (in #198): no unfenced pre-sync phase (the fenced poll
   runs first), and a failed final round fails the login (the client retries) rather than being repeated. A
   follower answers with the `term = 0` redirect, not a `NOT_LEADER` error (C1, dropped). Logout is PR 11.
@@ -166,7 +168,7 @@ As implemented (S7 PR 9, SDSTOR-22893; PR 10, SDSTOR-22910):
   - busy is `std::errc::device_or_resource_busy`; craft_client's wire has no busy status yet, so a CRAFT server maps it
     to the closest one until it does.
 - The CRAFT-Design wiki's "a failed login never wedges the owner" no longer holds: a fenced write gets `STALE_TERM`,
-  which craft_client takes as "re-login" (above).
+  which craft_client surfaces as "deposed" (above); the wiki now says so.
 
 ---
 

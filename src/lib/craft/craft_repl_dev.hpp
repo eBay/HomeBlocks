@@ -1026,10 +1026,12 @@ private:
     // still ack an old-session write to a slot after reporting it lacks it. Set, a fetch with no usable reply fails
     // NO_QUORUM rather than not_supported.
     async_result< PreResolution >
-    // `cancel`, if given, is a login deadline's: once it has fired no further slot is claimed (timed_out).
+    // `expired`, if given, is a login's deadline test: once it holds no further slot is claimed (timed_out). A test
+    // rather than the canceller, because the canceller is set only by the 1 s sweep, and a login past its deadline
+    // must not keep starting slot I/O until then.
     pre_resolve_slots(int64_t upto, uint64_t term,
                       std::optional< std::vector< craft::peer_id_t > > counted_lackers = std::nullopt,
-                      Canceller* cancel = nullptr);
+                      std::function< bool() > const& expired = {});
 
     // Login step 1, leader-only: quiesces this member's writes at or below `term` (the latest committed session
     // term), then polls every other member with the same fence and waits for all of them up to the poll timeout.
@@ -1053,10 +1055,12 @@ private:
     // last_append_lsn included, counting only the quiesced members' lacks. All or nothing: the watermark is fixed by
     // the poll, so any slot left unresolved fails NO_QUORUM before anything is proposed; a partition that is or becomes
     // faulted fails INTERNAL_ERROR. Returns the Empty verdicts the login's SyncRSCommitLSN carries.
-    // `cancel`, if given, is the login deadline's: it ends the wait for the writes in flight (timed_out).
+    // `cancel`, if given, is the login deadline's: it ends the wait for the writes in flight (timed_out). `expired`,
+    // if given, is the login's deadline test, passed on to pre_resolve_slots().
     async_result< std::vector< int64_t > > login_resolve(int64_t rs_commit_lsn, uint64_t term,
                                                          std::vector< craft::peer_id_t > quiesced,
-                                                         Canceller* cancel = nullptr);
+                                                         Canceller* cancel = nullptr,
+                                                         std::function< bool() > const& expired = {});
 
     // Login step 3, leader-only, under watermark_mu_ (`lock` is the proof): proposes SyncRSCommitLSN{rs_commit_lsn,
     // the new client's token, the step-2 verdicts} and waits for the leader to apply it, then checks the leader is

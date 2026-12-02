@@ -2516,6 +2516,44 @@ TEST_F(CraftLoginTest, AnOwnAbortIsRetriedWhenThePeerPollFails) {
     EXPECT_EQ(dev_->aborted_upto(), 1u);
 }
 
+// The clock passes the deadline during the resolution, before any sweep: the deadline itself stops the login, so it
+// proposes no Sync or InternalLogin, only its abort, and installs nothing.
+TEST_F(CraftLoginTest, ALoginPastItsDeadlineMidwayBeforeTheSweepInstallsNothing) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1, {zeros(3), zeros(4)}), holding(2, {zeros(3), zeros(4)})};
+    auto const timeout = HB_DYNAMIC_CONFIG(craft_login_timeout_ms);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_login_timeout_ms = 20; });
+    poller_.on_fetch = [] { std::this_thread::sleep_for(std::chrono::milliseconds{40}); }; // no sweep runs
+
+    auto r = do_login(/*client_token=*/42);
+    HB_SETTINGS_FACTORY().modifiable_settings([timeout](auto& s) { s.craft_login_timeout_ms = timeout; });
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(aborted(proposer_.proposed[0]));
+    EXPECT_EQ(dev_->term(), 0u);
+    EXPECT_EQ(dev_->last_append_lsn(), 2) << "no slot journalled past the deadline";
+}
+
+// A new election ends the cleanup's backoff: the new leader's first try runs at once.
+TEST_F(CraftLoginTest, ANewElectionEndsTheCleanupsBackoff) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1)}; // member 2 is down: the cleanup backs off
+    dev_->on_become_leader();
+    ASSERT_EQ(poller_.every_member_polls, 1);
+    ASSERT_EQ(cleanups_pending(), 1u);
+
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    dev_->on_become_leader();
+
+    EXPECT_EQ(poller_.every_member_polls, 2) << "not deferred by the backoff";
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
 // A cleanup whose poll throws counts as failed: it isn't left running, and the timer retries it.
 TEST_F(CraftLoginTest, ACleanupThatThrowsIsRetried) {
     loop_back_proposals();

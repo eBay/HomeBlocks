@@ -202,8 +202,13 @@ HomeBlocks handler: `CraftReplDev::logout()`
 
 ```
 Request:  { term: uint64, is_login: bool }
-Response: { term: uint64, commit_lsn: int64, last_append_lsn: int64 }
+Response: { term: uint64, commit_lsn: int64, last_append_lsn: int64, fence_term: uint64 }
 ```
+
+`fence_term` is the peer's login fence after the poll (a login poll at term N raises it to N, persisted before the
+reply). The leader counts a peer toward a login's quorum only if it is fenced at that login's term, and a peer fenced
+above it fails the login `STALE_TERM` (another leader's login, unfinished there); a new leader's cleanup reads it to
+find unfinished logins.
 
 Leader polls peers for their LSN state before a `SyncRSCommitLSN` proposal (login and on timeout).
 `is_login=true` makes the peer **quiesce prior-session writes** before reporting `last_append` (the
@@ -273,10 +278,17 @@ Dispatched by: `CraftConnector` (inter-node channel, non-RAFT)
 
 ```
 RAFT entry payload: { version: uint8, rs_commit_lsn: int64, client_token: uint64, term: uint64, empty_slots: [int64] }
+                    then, for a login's Sync only (version 2): { login_term: uint64 }
 ```
 
 `term` is the session the entry was proposed in: the caller's session for a background or Resolve round, the
 session being replaced for a login's. A replica rejects a key of another `version` rather than misreading it.
+
+A login's Sync is version 2 and carries `login_term`, the new term of the login that proposed it; any other Sync is
+version 1, without it. At commit, a Sync whose `login_term` is at or below `aborted_upto` (a `LoginAborted` for that
+login, or a later one, committed ahead of it) is rejected `STALE_TERM`. That's needed because the Sync can be
+forwarded or delayed and commit behind its login's abort, which re-admitted the old session: its `Empty` verdicts rest
+on the fence the abort lifted and would void writes acked since, and its `term` (the old session's) can't tell.
 
 Proposed by the leader via `CraftReplDev::append()` — triggered by login, the watchdog, the periodic
 checkpoint, or the client-requested **Resolve** RPC (#5). **Before proposing**, the leader resolves

@@ -945,7 +945,8 @@ async_result< CraftReplDev::LoginPoll > CraftReplDev::login_poll(uint64_t term, 
 
 async_result< std::vector< int64_t > > CraftReplDev::login_resolve(int64_t rs_commit_lsn, uint64_t term,
                                                                    std::vector< craft::peer_id_t > quiesced,
-                                                                   Canceller* cancel) {
+                                                                   Canceller* cancel,
+                                                                   std::function< bool() > const& expired) {
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login_resolve rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -967,7 +968,7 @@ async_result< std::vector< int64_t > > CraftReplDev::login_resolve(int64_t rs_co
         LOGW("login_resolve: deadline passed waiting for session {}'s writes in flight", term);
         co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
     }
-    auto pre = co_await pre_resolve_slots(rs_commit_lsn, term, std::move(quiesced), cancel);
+    auto pre = co_await pre_resolve_slots(rs_commit_lsn, term, std::move(quiesced), expired);
     if (!pre) co_return std::unexpected(pre.error());
     // Rechecked after the await: a partition that faulted meanwhile can't vouch for these verdicts (a Sync that
     // faulted it never raised the settled floor, say).
@@ -1515,15 +1516,16 @@ CraftReplDev::run_login(uint64_t client_token, Canceller& cancel,
     };
     // The deadline may pass during the poll or the resolution. Checked before each step that would act on them,
     // because a late login must propose nothing but its abort: its caller has given up on it.
-    if (cancel.cancelled()) co_return co_await give_up(std::make_error_condition(std::errc::timed_out));
-    auto empty_slots = co_await login_resolve(poll->rs_commit_lsn, term, poll->quiesced, &cancel);
-    if (cancel.cancelled()) co_return co_await give_up(std::make_error_condition(std::errc::timed_out));
+    // expired(), not the canceller alone, because the canceller is set only by the 1 s sweep.
+    if (expired()) co_return co_await give_up(std::make_error_condition(std::errc::timed_out));
+    auto empty_slots = co_await login_resolve(poll->rs_commit_lsn, term, poll->quiesced, &cancel, expired);
+    if (expired()) co_return co_await give_up(std::make_error_condition(std::errc::timed_out));
     if (!empty_slots) co_return co_await give_up(empty_slots.error());
     if (auto e = still_fenced()) co_return co_await give_up(*e);
     if (auto r = co_await login_sync(*lock, poll->rs_commit_lsn, client_token, std::move(*empty_slots), term, new_term);
         !r)
         co_return co_await give_up(r.error());
-    if (cancel.cancelled()) co_return co_await give_up(std::make_error_condition(std::errc::timed_out));
+    if (expired()) co_return co_await give_up(std::make_error_condition(std::errc::timed_out));
     if (auto e = still_fenced()) co_return co_await give_up(*e);
     if (auto r = co_await login_install(*lock, poll->rs_commit_lsn, client_token, term, new_term); !r) {
         // An install that timed out may still commit: the abort and it are ordered by RAFT, and one of them wins.
@@ -1576,6 +1578,13 @@ CraftReplDev::LoginProposalDeadline::LoginProposalDeadline(CraftReplDev* d) : de
 }
 
 void CraftReplDev::on_become_leader() {
+    // A new election ends any backoff, because it is new information: the backoff only keeps the 1 s timer from
+    // re-polling a voter that's down, and mustn't delay a new leader's first try, which would keep a fence up and
+    // the old session out for the rest of it.
+    {
+        std::lock_guard lk{state_mu_};
+        unfinished_login_retry_at_ = {};
+    }
     // Recorded even before the peer fetcher is wired, because it is set after construction and a leadership notice
     // can come first: dropped here, the request would be lost. The timer runs it once the fetcher is wired.
     unfinished_login_requested_.fetch_add(1, std::memory_order_acq_rel);
@@ -4529,7 +4538,8 @@ async_status CraftReplDev::run_reclaim() {
 
 async_result< CraftReplDev::PreResolution >
 CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
-                                std::optional< std::vector< craft::peer_id_t > > counted_lackers, Canceller* cancel) {
+                                std::optional< std::vector< craft::peer_id_t > > counted_lackers,
+                                std::function< bool() > const& expired) {
     auto self = shared_from_this();
     // At login no usable reply means no quorum, not an unwired fetcher.
     auto const no_evidence = counted_lackers ? craft::make_error_condition(craft::craft_error::NO_QUORUM)
@@ -4704,7 +4714,7 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
             }
             // A login past its deadline starts no more slot I/O, because a long catch-up would keep its fence up (and
             // the owner out) long after the caller gave up; it aborts instead. The I/O in progress finishes.
-            if (cancel != nullptr && cancel->cancelled()) {
+            if (expired && expired()) {
                 LOGW("pre_resolve_slots: login deadline passed -- abandoning at lsn={}", lsn);
                 co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
             }
