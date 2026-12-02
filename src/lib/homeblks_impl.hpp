@@ -162,7 +162,8 @@ private:
     shared< VolumeChunkSelector > index_chunk_selector_;
     std::unique_ptr< sisl::IDReserver > ordinal_reserver_;
 
-    sisl::atomic_counter< uint64_t > outstanding_reqs_{0};
+    // Calls in flight that may touch HomeStore (a const listing too); shutdown waits for them.
+    mutable sisl::atomic_counter< uint64_t > outstanding_reqs_{0};
     // Removals accepted by remove_volume whose do_remove_volume has not finished yet; shutdown waits for them.
     std::atomic< uint32_t > pending_vol_removals_{0};
     std::atomic_flag shutdown_started_{};
@@ -210,6 +211,8 @@ public:
 
     [[nodiscard]] result< volume_stats > get_stats(volume_id_t id) const final;
     std::vector< volume_id_t > volume_ids() const final;
+    std::vector< volume_id_t > partition_ids() const final;
+    [[nodiscard]] async_status purge_volume(volume_id_t const& id) final;
 
     [[nodiscard]] async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) final;
     [[nodiscard]] async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) final;
@@ -423,8 +426,8 @@ private:
 
     uint64_t gc_timer_nsecs() const;
 
-    void inc_ref(uint64_t n = 1) { outstanding_reqs_.increment(n); }
-    void dec_ref(uint64_t n = 1) { outstanding_reqs_.decrement(n); }
+    void inc_ref(uint64_t n = 1) const { outstanding_reqs_.increment(n); }
+    void dec_ref(uint64_t n = 1) const { outstanding_reqs_.decrement(n); }
     bool can_shutdown() const;
 
     bool no_outstanding_vols() const;

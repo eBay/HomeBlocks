@@ -1307,6 +1307,66 @@ std::vector< volume_id_t > HomeBlocksImpl::volume_ids() const {
     return vol_ids;
 }
 
+std::vector< volume_id_t > HomeBlocksImpl::partition_ids() const {
+    // Counted like a create: a shutdown either waits for this listing or is seen by it, before it touches HomeStore.
+    struct ListRef {
+        HomeBlocksImpl const& hb;
+        ~ListRef() { hb.dec_ref(); }
+    };
+    inc_ref();
+    ListRef const ref{*this};
+    // The groups first, then vol_lock_: never call into HomeStore while holding it. A partition whose group is going
+    // away is being dropped here, its replica with it.
+    std::set< volume_id_t > ids, dropped;
+    if (is_craft() && !is_shutting_down()) {
+        homestore::hs()->repl_service().iterate_repl_devs([&ids, &dropped](cshared< homestore::repl_dev >& rd) {
+            (is_going_away(*rd) ? dropped : ids).insert(rd->group_id());
+        });
+    }
+    auto lg = std::shared_lock(vol_lock_);
+    for (auto const& [id, vol] : vol_map_) {
+        if (!vol->is_destroying() && !dropped.contains(id)) { ids.insert(id); }
+    }
+    return {ids.begin(), ids.end()};
+}
+
+// Leaves the group here only, as the apply of a DeleteVolume does on every member: no RAFT round, so it works for a
+// member its peers left behind (they deleted the partition, or moved it away, while it was down), which can no longer
+// reach a quorum. The reaper then destroys the group and on_destroy() removes the replica; a replica whose group is
+// already gone is removed at once.
+async_status HomeBlocksImpl::purge_volume(volume_id_t const& id) {
+    // Counted like a create: a shutdown either waits for this purge or is seen by it, before it touches HomeStore.
+    struct PurgeRef {
+        HomeBlocksImpl& hb;
+        ~PurgeRef() { hb.dec_ref(); }
+    };
+    inc_ref();
+    PurgeRef const ref{*this};
+    if (is_restricted() || is_shutting_down() || !is_craft()) {
+        LOGE("vol={}: can't purge: the system is restricted, shutting down, or not in CRAFT mode",
+             boost::uuids::to_string(id));
+        co_return std::unexpected(std::errc::operation_not_supported);
+    }
+    {
+        auto lg = std::scoped_lock(vol_lock_);
+        if (creating_vols_.contains(id)) { co_return std::unexpected(std::errc::operation_in_progress); }
+    }
+    if (auto const group = homestore::hs()->repl_service().get_repl_dev(id)) {
+        if (!is_going_away(**group)) {
+            if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
+                LOGE("vol={}: failed to leave its RAFT group: {}", boost::uuids::to_string(id), left.error().message());
+                co_return std::unexpected(left.error());
+            }
+        }
+        LOGI("vol={}: purged here: this member left its RAFT group", boost::uuids::to_string(id));
+        co_return ok();
+    }
+    if (!get_volume(id)) { co_return std::unexpected(volume_error::UNKNOWN_VOLUME); }
+    if (!start_volume_removal(id)) { co_return std::unexpected(std::errc::operation_not_supported); }
+    LOGI("vol={}: purged here: its replica, without a RAFT group, is being removed", boost::uuids::to_string(id));
+    co_return ok();
+}
+
 // ======================= public data-plane: free functions over a volume_handle =======================
 // (declared in homeblks/home_blocks.hpp). Each guards against a system/volume that cannot serve IO, converts the
 // byte address to the volume's block granularity, builds an internal vol_interface_req, and drives

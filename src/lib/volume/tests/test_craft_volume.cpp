@@ -1143,7 +1143,52 @@ TEST_F(CraftVolumeTest, AMalformedDeleteVolumeEntryIsIgnored) {
     remove(id);
 }
 
+// purge_volume drops this node's copy of a partition without a RAFT round: it leaves the group here, and the replica
+// goes as the group is reaped. partition_ids() lists the partition until it is dropped; purging what this node doesn't
+// hold answers UNKNOWN_VOLUME.
+TEST_F(CraftVolumeTest, PurgeDropsThePartitionHere) {
+    auto info = craft_vol_info("craft_vol_purge");
+    auto const id = info.id;
+    ASSERT_TRUE(create(std::move(info)));
+    auto const listed = [this, &id] {
+        auto const ids = hb()->partition_ids();
+        return std::ranges::find(ids, id) != ids.end();
+    };
+    EXPECT_TRUE(listed());
+
+    auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
+    ASSERT_TRUE(purged) << purged.error().message();
+    EXPECT_FALSE(listed()) << "a partition being dropped";
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+    ASSERT_TRUE(wait_for_group_gone(id));
+    auto const again = homeblocks::detail::sync_get(hb()->purge_volume(id));
+    ASSERT_FALSE(again);
+    EXPECT_EQ(again.error(), make_error_condition(volume_error::UNKNOWN_VOLUME));
+}
+
 #ifdef _PRERELEASE
+// A group without a replica here (its create failed here and was never rolled back) is listed among the partitions
+// this node holds, though not among its volumes, and is purged like any.
+TEST_F(CraftVolumeTest, AGroupWithoutAReplicaIsListedAndPurged) {
+    auto const info = craft_vol_info("craft_vol_purge_no_replica");
+    auto const id = info.id;
+    g_helper->set_flip_point("craft_create_volume_apply_error", 1);
+    g_helper->set_flip_point("craft_create_volume_no_rollback", 1);
+    ASSERT_FALSE(create(clone(info)));
+    g_helper->remove_flip("craft_create_volume_apply_error");
+    g_helper->remove_flip("craft_create_volume_no_rollback");
+    auto const has = [](std::vector< volume_id_t > const& ids, volume_id_t const& id) {
+        return std::ranges::find(ids, id) != ids.end();
+    };
+    EXPECT_TRUE(has(hb()->partition_ids(), id));
+    EXPECT_FALSE(has(hb()->volume_ids(), id));
+
+    auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
+    ASSERT_TRUE(purged) << purged.error().message();
+    ASSERT_TRUE(wait_for_group_gone(id));
+    EXPECT_FALSE(has(hb()->partition_ids(), id));
+}
+
 // A delete that finds a create of the same volume running here waits for it, then deletes what it made: the create
 // succeeds, and the partition is deleted after it.
 TEST_F(CraftVolumeTest, ADeleteWaitsForACreateRunningHere) {
@@ -1161,6 +1206,23 @@ TEST_F(CraftVolumeTest, ADeleteWaitsForACreateRunningHere) {
     ASSERT_TRUE(deleted) << deleted.error().message();
     ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
     ASSERT_TRUE(wait_for_group_gone(id));
+}
+
+// A purge while a create of the same volume runs here is refused: the create may yet roll its group back.
+TEST_F(CraftVolumeTest, APurgeDuringACreateRunningHereIsRefused) {
+    auto const info = craft_vol_info("craft_vol_purge_creating");
+    auto const id = info.id;
+    g_helper->set_retval_flip("craft_create_volume_delay_ms", 1000 /* ms */);
+    std::promise< bool > created;
+    auto creating = std::thread([this, &info, &created] { created.set_value(bool(create(clone(info)))); });
+    // Held between forming the group and proposing CreateVolume.
+    ASSERT_TRUE(wait_until([&id] { return group(id) != nullptr; }));
+    auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
+    g_helper->remove_flip("craft_create_volume_delay_ms");
+    creating.join();
+    EXPECT_TRUE(created.get_future().get());
+    ASSERT_FALSE(purged);
+    EXPECT_EQ(purged.error(), std::errc::operation_in_progress);
 }
 
 // A partition faulted for good (its journal never replayed at a restart) can still be deleted.

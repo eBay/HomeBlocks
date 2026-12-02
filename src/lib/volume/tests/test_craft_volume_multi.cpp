@@ -805,6 +805,52 @@ TEST_F(CraftVolumeMultiTest, ARollbackOnAFollowerDeletesTheGroup) {
     ASSERT_TRUE(sync());
 }
 
+// A member down while its partition is deleted comes back to a group its peers have left: nobody answers it, so it
+// keeps the group and its replica, and lists the partition, until it purges them. Purged, nothing of the partition
+// remains there, also after a restart.
+TEST_F(CraftVolumeMultiTest, AMemberThatMissedTheDeletePurgesItsCopy) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(18);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(18)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+
+    if (me() == 2) { g_helper->stop(); }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    if (me() != 2) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == 2) {
+        g_helper->start();
+        auto const ids = hb()->partition_ids();
+        EXPECT_NE(std::ranges::find(ids, id), ids.end()) << "its peers left the group, it didn't";
+        EXPECT_TRUE(hb()->get_volume(id));
+
+        auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
+        ASSERT_TRUE(purged) << purged.error().message();
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+        g_helper->restart();
+        EXPECT_FALSE(hb()->get_volume(id));
+        EXPECT_EQ(group(id), nullptr);
+        auto const after = hb()->partition_ids();
+        EXPECT_EQ(std::ranges::find(after, id), after.end());
+    }
+    ASSERT_TRUE(sync());
+}
+
 #ifdef _PRERELEASE
 // A restarting member holds what its group commits until its device has recovered, then applies it in log order: here
 // a login committed while it was down, which it gets when it rejoins, during a reattach held for 10 seconds.

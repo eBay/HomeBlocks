@@ -379,6 +379,9 @@ public:
     // later, e.g. to bring a volume online on restart). The task is [[nodiscard]] regardless -- you must
     // co_await / sync_get it or no work happens.
     [[nodiscard]] virtual async_result< volume_handle > create_volume(volume_info info) = 0;
+    // A CRAFT volume (a partition) is deleted through its RAFT group, from any member: answers once the delete
+    // committed and applied here, and every member's replica goes a minute later. volume_error::UNKNOWN_VOLUME if the
+    // partition is unknown here, or already deleted here.
     [[nodiscard]] virtual async_status remove_volume(volume_id_t const& id) = 0;
 
     // get_volume returns a ready-to-use handle for an existing (created or recovered) volume, or
@@ -386,6 +389,16 @@ public:
     [[nodiscard]] virtual result< volume_handle > get_volume(volume_id_t const& id) const = 0;
     [[nodiscard]] virtual result< volume_stats > get_stats(volume_id_t id) const = 0;
     virtual std::vector< volume_id_t > volume_ids() const = 0;
+    // CRAFT: every partition this node holds, its RAFT groups without a replica here included (one whose local create
+    // failed, say), except those already being deleted: what to compare with the partitions OM lists for this node.
+    virtual std::vector< volume_id_t > partition_ids() const = 0;
+    // CRAFT: drops this node's copy of a partition, here only: it leaves the partition's RAFT group, and its replica
+    // goes as the group is reaped. For a partition this node should no longer hold (its other members deleted it, or a
+    // partition move took it away, while this node was down): it needs neither a quorum nor a leader. On a partition
+    // that is still alive, it takes this member out of the group: act only on an answer you trust.
+    // volume_error::UNKNOWN_VOLUME if this node holds neither the group nor a replica; std::errc::operation_in_progress
+    // while a create of the partition runs here.
+    [[nodiscard]] virtual async_status purge_volume(volume_id_t const& id) = 0;
 
     // CRAFT partition move: replaces member `out` of volume `id`'s RAFT group with `in`. Not supported yet: returns
     // std::errc::not_supported until reconfiguration lands behind this same call.
