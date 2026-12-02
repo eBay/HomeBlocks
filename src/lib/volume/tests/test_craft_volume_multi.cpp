@@ -935,6 +935,76 @@ static std::vector< pid_t > start_members(std::vector< std::string > const& args
     return pids;
 }
 
+// An expose on a follower reaches the leader and returns once it has applied on that follower; every member applies it.
+TEST_F(CraftVolumeMultiTest, AnExposeOnAFollowerReturnsOnceApplied) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(16);
+    exposure_client const client{.name = "10.9.8.7", .addr = "10.9.8.7"};
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(16)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+
+    if (me() == 0) {
+        uint32_t follower = 0;
+        while (member_id(follower) == group(id)->get_leader_id()) {
+            ++follower;
+        }
+        g_barrier->publish(follower);
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == static_cast< uint32_t >(g_barrier->published())) {
+        ASSERT_FALSE(group(id)->is_leader());
+        auto const s = homeblocks::detail::sync_get(hb()->expose_volume(id, client));
+        ASSERT_TRUE(s) << s.error().message();
+        EXPECT_EQ(s->client, client);
+        EXPECT_EQ(hb()->get_exposure(id), *s) << "the expose returned before its apply here";
+    }
+    EXPECT_TRUE(wait_until([&] {
+        auto const s = hb()->get_exposure(id);
+        return s && s->client == client;
+    }));
+    ASSERT_TRUE(sync());
+}
+
+// Every member gets its exposure back from its record and the log after a restart of the whole group.
+TEST_F(CraftVolumeMultiTest, AnExposureSurvivesRestartOfEveryMember) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(17);
+    exposure_client const client{.name = "10.9.8.7", .addr = "10.9.8.7"};
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(17)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+    if (me() == 0) { ASSERT_TRUE(homeblocks::detail::sync_get(hb()->expose_volume(id, client))); }
+    ASSERT_TRUE(wait_until([&] {
+        auto const s = hb()->get_exposure(id);
+        return s && s->client == client;
+    }));
+    auto const before = hb()->get_exposure(id);
+    ASSERT_TRUE(sync()); // every member has applied it before any restarts
+
+    g_helper->restart();
+    ASSERT_TRUE(sync());
+
+    ASSERT_TRUE(wait_until([&id] { return hb()->get_exposure(id).has_value(); }));
+    EXPECT_EQ(hb()->get_exposure(id), before);
+    ASSERT_TRUE(sync());
+}
+
 int main(int argc, char* argv[]) {
     int parsed_argc = argc;
     char** orig_argv = argv;
