@@ -140,7 +140,7 @@ private:
         superblk< craft_exposure_sb_t > sb{craft_exposure_meta_name};
         exposure_state state;
     };
-    std::mutex craft_exposure_mu_;
+    mutable std::mutex craft_exposure_mu_;
     std::unordered_map< volume_id_t, craft_exposure_rec > craft_exposures_; // guarded by craft_exposure_mu_
     shared< exposure_handler > exposure_handler_;                          // guarded by craft_exposure_mu_
     // Groups still replaying their logs at boot: their state may be behind or ahead of the log until done.
@@ -212,6 +212,11 @@ public:
     std::vector< volume_id_t > volume_ids() const final;
 
     [[nodiscard]] async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) final;
+    [[nodiscard]] async_result< exposure_state > expose_volume(volume_id_t const& id, exposure_client client) final;
+    [[nodiscard]] async_status conceal_volume(volume_id_t const& id, std::string client_name) final;
+    std::optional< exposure_state > get_exposure(volume_id_t const& id) const final;
+    void set_exposure_handler(std::shared_ptr< exposure_handler > handler) final;
+    void reconcile_exposure(volume_id_t const& id) final { trigger_craft_reconcile(id); }
 
     // Index
     shared< hs_index_table_t > recover_index_table(homestore::superblk< homestore::index_table_sb >&& sb);

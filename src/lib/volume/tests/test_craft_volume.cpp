@@ -1244,6 +1244,208 @@ TEST_F(CraftVolumeTest, ACrashReplaysWhatCommittedPastTheCheckpoint) {
 }
 #endif
 
+// ── exposures ────────────────────────────────────────────────────────────────
+
+class CraftExposureTest : public CraftVolumeTest {
+public:
+    exposure_client const client_a{.name = "10.9.8.7", .addr = "10.9.8.7"};
+    exposure_client const client_b{.name = "10.9.8.6", .addr = "10.9.8.6"};
+    std::shared_ptr< test_common::FakeExposureHandler > handler = std::make_shared< test_common::FakeExposureHandler >();
+
+    void TearDown() override { hb()->set_exposure_handler(nullptr); }
+
+    volume_id_t create_exposable(std::string const& base) {
+        auto info = craft_vol_info(base);
+        auto const id = info.id;
+        EXPECT_TRUE(create(std::move(info)));
+        return id;
+    }
+    result< exposure_state > expose(volume_id_t const& id, exposure_client const& c) {
+        return homeblocks::detail::sync_get(hb()->expose_volume(id, c));
+    }
+    status conceal(volume_id_t const& id, std::string const& name) {
+        return homeblocks::detail::sync_get(hb()->conceal_volume(id, name));
+    }
+    // Waits for this member's endpoint to be in the partition's exposure, and returns it.
+    std::optional< exposure_endpoint > wait_for_own_endpoint(volume_id_t const& id,
+                                                             std::function< bool(exposure_endpoint const&) > pred =
+                                                                 [](auto const&) { return true; }) {
+        std::optional< exposure_endpoint > found;
+        wait_until([&] {
+            auto const s = hb()->get_exposure(id);
+            if (!s) { return false; }
+            auto const it = s->endpoints.find(g_helper->svc_id());
+            if (it == s->endpoints.end() || !pred(it->second)) { return false; }
+            found = it->second;
+            return true;
+        });
+        return found;
+    }
+};
+
+TEST_F(CraftExposureTest, AnExposeReturnsOnceAppliedAndThisMemberPublishesItsEndpoint) {
+    hb()->set_exposure_handler(handler);
+    auto const id = create_exposable("craft_expose");
+    EXPECT_EQ(hb()->get_exposure(id), exposure_state{});
+
+    auto const s = expose(id, client_a);
+    ASSERT_TRUE(s) << s.error().message();
+    EXPECT_TRUE(s->exposed());
+    EXPECT_EQ(s->client, client_a);
+
+    auto const ep = wait_for_own_endpoint(id);
+    ASSERT_TRUE(ep);
+    EXPECT_EQ(ep->host, "10.0.0.1");
+    EXPECT_EQ(ep->port, 4420);
+    EXPECT_EQ(ep->username, "user-1");
+    EXPECT_EQ(ep->password, "secret-1");
+    EXPECT_EQ(handler->changes(id).back(), *hb()->get_exposure(id));
+
+    auto const again = expose(id, client_a);
+    ASSERT_TRUE(again);
+    EXPECT_EQ(again->epoch, s->epoch);
+    EXPECT_EQ(again->endpoints.at(g_helper->svc_id()), *ep);
+    EXPECT_EQ(handler->mints(), 1);
+    remove(id);
+}
+
+TEST_F(CraftExposureTest, AnotherClientTakesOverWithAFreshCredential) {
+    hb()->set_exposure_handler(handler);
+    auto const id = create_exposable("craft_expose_handover");
+    auto const first = expose(id, client_a);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(wait_for_own_endpoint(id));
+
+    auto const second = expose(id, client_b);
+    ASSERT_TRUE(second) << second.error().message();
+    EXPECT_GT(second->epoch, first->epoch);
+    EXPECT_EQ(second->client, client_b);
+    auto const ep = wait_for_own_endpoint(id, [](auto const& e) { return e.username == "user-2"; });
+    ASSERT_TRUE(ep);
+    EXPECT_EQ(hb()->get_exposure(id)->epoch, second->epoch);
+    auto const changes = handler->changes(id);
+    EXPECT_TRUE(std::ranges::any_of(changes, [&](auto const& c) { return c.client == client_b && c.endpoints.empty(); }))
+        << "the handler heard of the takeover before the new endpoint";
+    remove(id);
+}
+
+TEST_F(CraftExposureTest, AConcealClearsTheExposureOfItsClientOrOfAny) {
+    hb()->set_exposure_handler(handler);
+    auto const id = create_exposable("craft_conceal");
+    ASSERT_TRUE(expose(id, client_a));
+    ASSERT_TRUE(wait_for_own_endpoint(id));
+
+    ASSERT_TRUE(conceal(id, client_b.name));
+    EXPECT_TRUE(hb()->get_exposure(id)->exposed());
+    ASSERT_TRUE(conceal(id, client_a.name));
+    EXPECT_EQ(hb()->get_exposure(id), exposure_state{});
+    EXPECT_EQ(handler->changes(id).back(), exposure_state{});
+
+    ASSERT_TRUE(expose(id, client_b));
+    ASSERT_TRUE(conceal(id, ""));
+    EXPECT_EQ(hb()->get_exposure(id), exposure_state{});
+    ASSERT_TRUE(conceal(id, ""));
+    remove(id);
+}
+
+TEST_F(CraftExposureTest, NothingIsPublishedUntilTheReplicaCanServe) {
+    handler->set_address(std::nullopt);
+    hb()->set_exposure_handler(handler);
+    auto const id = create_exposable("craft_expose_not_ready");
+    ASSERT_TRUE(expose(id, client_a));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_TRUE(hb()->get_exposure(id)->endpoints.empty());
+    EXPECT_EQ(handler->mints(), 0);
+
+    handler->set_address(std::pair{std::string{"10.0.0.2"}, uint16_t{4421}});
+    hb()->reconcile_exposure(id);
+    auto const ep = wait_for_own_endpoint(id);
+    ASSERT_TRUE(ep);
+    EXPECT_EQ(ep->host, "10.0.0.2");
+    remove(id);
+}
+
+TEST_F(CraftExposureTest, AMovedAddressIsPublishedWithTheSameCredential) {
+    hb()->set_exposure_handler(handler);
+    auto const id = create_exposable("craft_expose_moved");
+    ASSERT_TRUE(expose(id, client_a));
+    auto const before = wait_for_own_endpoint(id);
+    ASSERT_TRUE(before);
+
+    handler->set_address(std::pair{std::string{"10.0.0.3"}, uint16_t{4422}});
+    hb()->reconcile_exposure(id);
+    auto const after = wait_for_own_endpoint(id, [](auto const& e) { return e.host == "10.0.0.3"; });
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after->port, 4422);
+    EXPECT_EQ(after->username, before->username);
+    EXPECT_EQ(after->password, before->password);
+    EXPECT_EQ(handler->mints(), 1);
+    remove(id);
+}
+
+// The exposure comes back from its record and the log, without the handler: setting it reports the exposure once, and
+// nothing new is proposed, the endpoint being in it already.
+TEST_F(CraftExposureTest, AnExposureSurvivesARestartAndIsReportedOnceTheHandlerIsSet) {
+    hb()->set_exposure_handler(handler);
+    auto const id = create_exposable("craft_expose_restart");
+    ASSERT_TRUE(expose(id, client_a));
+    ASSERT_TRUE(wait_for_own_endpoint(id));
+    auto const before = hb()->get_exposure(id);
+
+    for (int i = 0; i < 2; ++i) {
+        g_helper->restart();
+        ASSERT_TRUE(wait_until([&] { return hb()->get_exposure(id).has_value(); })) << "restart " << i;
+        EXPECT_EQ(hb()->get_exposure(id), before) << "restart " << i;
+
+        auto const restarted = std::make_shared< test_common::FakeExposureHandler >();
+        hb()->set_exposure_handler(restarted);
+        EXPECT_EQ(restarted->changes(id), std::vector< exposure_state >{*before}) << "restart " << i;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        EXPECT_EQ(hb()->get_exposure(id), before) << "restart " << i;
+        EXPECT_EQ(restarted->mints(), 0) << "restart " << i;
+    }
+    remove(id);
+}
+
+// The handler runs under HomeBlocks' exposure lock: a slow one delays other partitions' exposures, never blocks them.
+TEST_F(CraftExposureTest, ASlowHandlerDelaysButDoesntBlockOtherExposures) {
+    handler->set_change_delay(std::chrono::milliseconds(200));
+    hb()->set_exposure_handler(handler);
+    std::array< volume_id_t, 3 > ids{create_exposable("craft_expose_slow_0"), create_exposable("craft_expose_slow_1"),
+                                     create_exposable("craft_expose_slow_2")};
+    std::vector< std::future< bool > > exposes;
+    for (auto const& id : ids) {
+        exposes.push_back(std::async(std::launch::async, [this, id] { return expose(id, client_a).has_value(); }));
+    }
+    for (auto& f : exposes) {
+        ASSERT_EQ(f.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+        EXPECT_TRUE(f.get());
+    }
+    for (auto const& id : ids) {
+        EXPECT_TRUE(wait_for_own_endpoint(id));
+        remove(id);
+    }
+}
+
+TEST_F(CraftExposureTest, InvalidRequestsAreRefused) {
+    auto const unknown = craft_volume_id("craft_expose_no_such_volume");
+    EXPECT_FALSE(hb()->get_exposure(unknown));
+    auto const r = expose(unknown, client_a);
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error(), volume_error::UNKNOWN_VOLUME);
+    EXPECT_FALSE(conceal(unknown, ""));
+
+    auto const id = create_exposable("craft_expose_invalid");
+    auto const no_name = expose(id, exposure_client{.name = "", .addr = "10.9.8.7"});
+    ASSERT_FALSE(no_name);
+    EXPECT_EQ(no_name.error(), std::errc::invalid_argument);
+    auto const too_long = expose(id, exposure_client{.name = std::string(UINT16_MAX + 1, 'x'), .addr = ""});
+    ASSERT_FALSE(too_long);
+    EXPECT_EQ(too_long.error(), std::errc::invalid_argument);
+    EXPECT_EQ(hb()->get_exposure(id), exposure_state{});
+    remove(id);
+}
+
 int main(int argc, char* argv[]) {
     int parsed_argc = argc;
     char** orig_argv = argv;
