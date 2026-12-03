@@ -809,6 +809,30 @@ abort/restart when: term changes (InternalLogin applied -> truncation happened),
   slot, the slot was by construction on the leader at propose time. The leader losing it afterwards is a second
   failure, and the next periodic round re-resolves.
 
+#### Open: payload transfer (to be redesigned)
+
+> **Status (2026-12-03).** The catch-up runner, ranged `fetch_range` with continuation and `reclaimed_below`, and
+> retry with backoff are built (E1, #200). Moving the **data** of a slot between members is not: a fetched data
+> slot carries no payload yet, and the requester refuses a data slot whose payload size doesn't match its length
+> (the slot stays missing, it is never installed empty). Payload transfer is deferred to its own design and PR
+> (E2), because a first attempt inside #200 showed the shape above is not enough. It must answer:
+>
+> - **Allocation identity.** A responder must serve the bytes of *that* slot. Checking the index for the slot's
+>   block address is not enough: a freed block can be reused at the same LBA by a later write, so the newer data
+>   passes for the old slot. A slot needs to record which allocation it holds (or the responder must read the
+>   journal's own copy).
+> - **Keeping blocks alive while they are read.** A block can be superseded and freed while a fetch reads it.
+>   Pinning it needs the deferred free to be tracked and joined by `stop()`, or volume teardown races it.
+> - **Which slots are servable.** "Indexed up to X" is not "readable": `indexing_lsn_` moves before its journal
+>   read finishes, and after a restart the replayed tail (`replay_upto_`) is not in the index yet.
+> - **Probe, then fetch from one holder (§4.2).** Pre-resolution should merge metadata only; payload comes from
+>   one holder afterwards. Merging payload-carrying replies per batch had to validate each reply against its own
+>   batch and keep the slot term of late replies (or `erase_login_dropped()` can't drop a stale tail), which the
+>   probe split avoids.
+> - **Memory bound.** Byte-bounded fetches (`max_bytes`) for the payload step; the metadata probe stays small.
+> - **Blocking reads.** Serving reads must not run `read_sync()` on the apply queue or a client reactor
+>   (SDSTOR-26851).
+
 ### 4.4 Failed writes: resolved at login only
 
 A write is reported failed only when fewer than a quorum stored it. In our deployment the application is XFS,
@@ -1355,6 +1379,7 @@ coverage** for `src/lib/craft/` and for every function a PR adds or changes (the
 | **E. Catch-up and fetch v2** | HomeBlocks + craft_client | this work, with S9 | Async catch-up with retry and backoff; chunked range fetch (`max_bytes`, continuation, `reclaimed_below`); term, session and partition fence on peer requests; periodic trigger; `peer.hpp` codec v2 + version bump | H4, H7, H8 |
 | **F. UBD side** | craft_client | this work | Stop calling `request_resolution` on a failed write; drop the connection on any send failure (D17); data digests on by default for peer traffic | D3, D4, D11, D17 |
 | **E1. Catch-up retry + range fetch** ([#200](https://github.com/eBay/HomeBlocks/pull/200)) | HomeBlocks | this work | Retry with backoff; range-based, byte-bounded `fetch_range` with continuation and `reclaimed_below` (callee side) | H4, H7 (callee) |
+| **E2. Payload transfer** | HomeBlocks | tbd, with S9 | Redesign first (§4.3, "Open: payload transfer"): allocation identity, block lifetime during a read, servable slots, probe then single-holder fetch, byte bound | H7 (data) |
 | **S8a. Durable state + restart** | HomeBlocks | this work | `CraftStateStore` / `CraftDurableState` written ahead of each control change (§4.11); restart restores it and rebuilds the range from the journal; replay-safe re-apply; checkpoint trigger reports whether it flushed; Sync/catch-up advance goes through `commit()` | H6, H9 |
 | **S8b. Journal reclaim** | HomeBlocks | this work | Floor `min(durable_commit_lsn, all_committed_lsn)`; journal truncate below it; `fetch_range` reports `reclaimed_below` | — |
 | **SN1. Snapshot context** | HomeBlocks | this work | `CraftGroupListener` forwards the snapshot callbacks to `CraftReplDev`, and creates the volume from object `0 | 0` on a member that has none (bootstrap); `create_snapshot` / `last_snapshot` / `apply_snapshot` persist the context in a per-volume superblock | — |
