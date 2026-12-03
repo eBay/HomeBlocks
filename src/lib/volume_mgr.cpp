@@ -527,8 +527,11 @@ async_result< volume_handle > HomeBlocksImpl::create_craft_volume(volume_info in
     {
         auto lg = std::scoped_lock(vol_lock_);
         // A create of this volume still in flight here decides it, even once its replica exists: it may yet time out
-        // and roll the group back. So does its CreateVolume, while it applies here.
-        if (creating_vols_.contains(id)) { co_return std::unexpected(std::errc::operation_in_progress); }
+        // and roll the group back. So does its CreateVolume, while it applies here, and a purge or a delete of it
+        // running here: the create waits for none of them.
+        if (creating_vols_.contains(id) || deleting_vols_.contains(id)) {
+            co_return std::unexpected(std::errc::operation_in_progress);
+        }
         if (auto it = vol_map_.find(id); it != vol_map_.end()) {
             // A replica whose group is gone or going is removed with it: e.g. a failed create whose CreateVolume still
             // committed before its rollback's destroy. So may one whose create failed here with its rollback unfinished
@@ -650,7 +653,8 @@ static status propose_delete(shared< homestore::repl_dev > const& group, volume_
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     if (is_going_away(*group)) { return std::unexpected(volume_error::OFFLINE); }
-    if (stopping() || group->get_leader_id().is_nil()) { return timed_out; }
+    // A leader elected during the last sleep came after the deadline: as none in time, nothing is proposed.
+    if (!waiting() || group->get_leader_id().is_nil()) { return timed_out; }
 
     auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
     auto applied = ctx->done_.get_future();
@@ -1065,10 +1069,24 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
     while (creating() && std::chrono::steady_clock::now() < create_deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    if (creating()) {
-        LOGE("vol={}: a create of this volume is still running here", id_str);
-        return std::unexpected(std::errc::operation_in_progress);
+    {
+        auto lg = std::scoped_lock(vol_lock_);
+        if (creating_vols_.contains(id)) {
+            LOGE("vol={}: a create of this volume is still running here", id_str);
+            return std::unexpected(std::errc::operation_in_progress);
+        }
+        // In flight until done: a create of the volume sent here meanwhile answers operation_in_progress, rather than
+        // form, or hand back, what this delete is about to delete.
+        deleting_vols_.insert(id);
     }
+    struct InFlight {
+        HomeBlocksImpl& hb;
+        volume_id_t const id;
+        ~InFlight() {
+            auto lg = std::scoped_lock(hb.vol_lock_);
+            hb.deleting_vols_.erase(hb.deleting_vols_.find(id));
+        }
+    } const in_flight{*this, id};
 
     // Unknown here, or deleted already: its group gone, or on its way out (a replica without one goes with it).
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);

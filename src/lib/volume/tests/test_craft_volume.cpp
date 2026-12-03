@@ -1506,6 +1506,28 @@ TEST_F(CraftVolumeTest, ACreateDuringAPurgeHereIsRefused) {
     ASSERT_TRUE(after) << after.error().message();
 }
 
+// A delete is in flight from its admission until it returns: a create of the volume sent here meanwhile, a retry of the
+// create that made it included, answers operation_in_progress rather than hand back, or form, what the delete removes.
+TEST_F(CraftVolumeTest, ACreateDuringADeleteHereIsRefused) {
+    auto const info = craft_vol_info("craft_vol_create_deleting");
+    auto const id = info.id;
+    ASSERT_TRUE(create(clone(info)));
+    g_helper->set_retval_flip("craft_delete_volume_delay_ms", 2000 /* ms */);
+    std::promise< status > deleted;
+    auto deleting = std::thread(
+        [this, &id, &deleted] { deleted.set_value(homeblocks::detail::sync_get(hb()->remove_volume(id))); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the delete is held after its checks by now
+    auto const retried = create(clone(info));
+    deleting.join();
+    g_helper->remove_flip("craft_delete_volume_delay_ms");
+    ASSERT_FALSE(retried);
+    EXPECT_EQ(retried.error(), std::errc::operation_in_progress);
+    auto const st = deleted.get_future().get();
+    ASSERT_TRUE(st) << st.error().message();
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+    ASSERT_TRUE(wait_for_group_gone(id));
+}
+
 // A create that times out, whose rollback times out too: its DeleteVolume may still commit. Here its CreateVolume
 // applies past the create's deadline, and the rollback's DeleteVolume is held after it. A retry meanwhile answers
 // operation_in_progress rather than hand back the replica the DeleteVolume then removes; once the group is gone, the

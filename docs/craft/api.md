@@ -395,8 +395,8 @@ size must be 4096, the node's data block size, the volume size a positive multip
 without NUL, and the id `craft_volume_id(name)`; otherwise the create fails with `invalid_argument`. Retrying a create
 that succeeded (same id, size, page size and name, and the members its RAFT group has, in any order) returns the
 volume; any other create with that id fails with `invalid_argument`. A concurrent create of the same volume fails with
-`operation_in_progress`, and so does one made while a purge of it runs here, or while an earlier RAFT group of the
-volume is still being destroyed: HomeStore reaps a destroyed group, and the replicas follow it,
+`operation_in_progress`, and so does one made while a purge or a delete of it runs here, or while an earlier RAFT group
+of the volume is still being destroyed: HomeStore reaps a destroyed group, and the replicas follow it,
 `repl_dev_cleanup_interval_sec` (a minute by default) after its destroy commits. So does a retry on the member where a
 create failed with its rollback unfinished (its `DeleteVolume` timed out, and may still commit), until the group is
 destroyed, even once a late `CreateVolume` made the replica there. A create never proposes
@@ -469,7 +469,8 @@ here. Every member leaves the group as it applies the entry, so the partition's 
 HomeStore's reaper destroys the group a minute later (`repl_dev_cleanup_interval_sec`), and each member's replica and
 state record go with it. A partition this node doesn't know, or one already deleted here, answers
 `volume_error::UNKNOWN_VOLUME`; so does a delete that another delete of the partition beat to it. A delete that finds a
-create of the same volume running here waits for it first. A group still electing its leader (right after a restart,
+create of the same volume running here waits for it first; a create sent here while the delete runs answers
+`operation_in_progress`. A group still electing its leader (right after a restart,
 say) gets one before the delete proposes: the election and the commit share the deadline `craft_raft_propose_timeout_ms`
 (10 s), past which the delete answers `timed_out`. Its entry may still commit, and resending it is safe. A shutdown ends
 the wait the same way, even with no deadline (0); in restricted mode, or once the node shuts down, a delete answers

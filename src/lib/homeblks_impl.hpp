@@ -128,6 +128,9 @@ private:
     // CRAFT creates, and CreateVolume applies, in flight on this node: an entry each, so one that ends never clears
     // another's (guarded by vol_lock_)
     std::unordered_multiset< volume_id_t > creating_vols_;
+    // CRAFT deletes in flight on this node, from their admission: a create of the volume meanwhile answers
+    // operation_in_progress. An entry each, as above (guarded by vol_lock_)
+    std::unordered_multiset< volume_id_t > deleting_vols_;
     // CRAFT creates that failed here and whose rollback didn't finish: its DeleteVolume may still commit, so a retry
     // here doesn't hand back a replica their CreateVolume made late, until the group goes (guarded by vol_lock_)
     std::unordered_set< volume_id_t > unfinished_rollbacks_;
