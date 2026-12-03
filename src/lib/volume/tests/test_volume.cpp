@@ -395,13 +395,15 @@ TEST_F(VolumeTest, DestroyVolumeCrashRecovery) {
         // the destroys crash before the restart
         ASSERT_TRUE(wait_until([&vol_ids] { return destroying(vol_ids); }));
     }
+    // The stop waits for the destroys running, each of which crashes at the flip. A remove that backed off (a request
+    // in flight on the volume, such as a checkpoint saving its CRAFT state) left its destroy to the reaper: it resumes
+    // after the restart, and mustn't crash there, so the flip goes in between.
+    g_helper->stop();
 #ifdef _PRERELEASE
-    // A remove that backed off (a request in flight on the volume, such as a checkpoint saving its CRAFT state) left
-    // its destroy to the reaper: it resumes after the restart, and mustn't crash there.
     g_helper->remove_flip("vol_destroy_crash_simulation");
 #endif
-
-    g_helper->restart(2);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    g_helper->start();
 
     // the resumed destroys complete and the volumes are gone
     ASSERT_TRUE(g_helper->wait_for_volumes_removed(vol_ids));
@@ -524,13 +526,15 @@ TEST_F(VolumeTest, DestroyVolumeAfterIndexCrashRecovery) {
         // the destroys crash before the restart
         ASSERT_TRUE(wait_until([&vol_ids] { return destroying(vol_ids); }));
     }
+    // The stop waits for the destroys running, each of which crashes at the flip. A remove that backed off (a request
+    // in flight on the volume, such as a checkpoint saving its CRAFT state) left its destroy to the reaper: it resumes
+    // after the restart, and mustn't crash there, so the flip goes in between.
+    g_helper->stop();
 #ifdef _PRERELEASE
-    // A remove that backed off (a request in flight on the volume, such as a checkpoint saving its CRAFT state) left
-    // its destroy to the reaper: it resumes after the restart, and mustn't crash there.
     g_helper->remove_flip("vol_destroy_crash_after_index_destroy");
 #endif
-
-    g_helper->restart(2);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    g_helper->start();
 
     // the resumed destroys complete and the volumes are gone
     ASSERT_TRUE(g_helper->wait_for_volumes_removed(vol_ids));

@@ -49,7 +49,8 @@ table HomeBlksSettings{
     // CRAFT create_volume: how long (in milliseconds) the member that formed the RAFT group waits for the
     // volume's CreateVolume entry to commit and apply locally before it gives up and deletes the group again (its
     // DeleteVolume waits within craft_raft_propose_timeout_ms, never longer than this), and how long a delete that
-    // finds a create of the volume running here waits for it.
+    // finds a create of the volume running here waits for it. Not a "no deadline" value: 0 gives up at once, and then
+    // proposes no DeleteVolume.
     craft_create_volume_timeout_ms: uint32 = 30000;
 
     // CRAFT: deadline (in milliseconds) for a RAFT proposal (SyncRSCommitLSN, InternalLogin, DeleteVolume) to commit; a
