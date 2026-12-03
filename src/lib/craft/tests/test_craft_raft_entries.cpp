@@ -786,7 +786,8 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithUnrequestedLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = 4}, JournalSlot{.lsn = 2, .is_empty = true},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = 4},
+        JournalSlot{.lsn = 2, .is_empty = true},
         JournalSlot{.lsn = 99, .is_empty = true}, // never requested -- only 1 and 2 were
     };
 
@@ -2976,39 +2977,47 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
 
 // ── codec ──
 
-// v5 carries logged_out_term; a v4 image (without it) decodes with it 0, and a v3 image (without the fence and
-// aborted_upto either) with all three cleared, because neither existed when it was written.
-TEST(CraftDurableStateCodec, CarriesTheFenceAndLogoutAndDecodesOlderImages) {
+// v6 carries a snapshot install's journal floor and read gate, v5 logged_out_term, v4 the fence and aborted_upto. An
+// older image decodes with the fields it lacks at their defaults, because none of them existed when it was written.
+TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImages) {
     auto s = sample_state();
     s.fence_term = 4;
     s.aborted_upto = 3;
     s.logged_out_term = 3;
-    auto const v5 = encode_durable_state(s);
-    auto const d5 = decode_durable_state(v5.data(), v5.size());
-    ASSERT_TRUE(d5);
-    EXPECT_EQ(*d5, s);
+    s.journal_floor = 1;
+    s.read_gate = 9;
+    auto const v6 = encode_durable_state(s);
+    auto const d6 = decode_durable_state(v6.data(), v6.size());
+    ASSERT_TRUE(d6);
+    EXPECT_EQ(*d6, s);
 
     constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
-    auto const with_version = [](std::vector< uint8_t > img, uint32_t version) {
+    constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
+    constexpr size_t k_v6_header = k_v5_header + 2 * sizeof(int64_t);
+    // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
+    auto const older = [&v6](size_t header, uint32_t version) {
+        std::vector< uint8_t > img(v6.begin(), v6.begin() + header);
+        img.insert(img.end(), v6.begin() + k_v6_header, v6.end());
         std::memcpy(img.data() + 8, &version, sizeof(version));
         return img;
     };
-    constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
-    // v4: the header without logged_out_term.
-    std::vector< uint8_t > v4(v5.begin(), v5.begin() + k_v4_header);
-    v4.insert(v4.end(), v5.begin() + k_v5_header, v5.end());
-    v4 = with_version(std::move(v4), 4);
+
+    auto const v5 = older(k_v5_header, 5); // no install
+    auto const d5 = decode_durable_state(v5.data(), v5.size());
+    ASSERT_TRUE(d5);
+    auto expected = s;
+    expected.journal_floor = -1;
+    expected.read_gate = -1;
+    EXPECT_EQ(*d5, expected);
+
+    auto const v4 = older(k_v4_header, 4); // no logout either
     auto const d4 = decode_durable_state(v4.data(), v4.size());
     ASSERT_TRUE(d4);
-    auto expected = s;
     expected.logged_out_term = 0;
     EXPECT_EQ(*d4, expected);
 
-    // v3: without the fence and aborted_upto too.
-    std::vector< uint8_t > v3(v5.begin(), v5.begin() + k_v3_header);
-    v3.insert(v3.end(), v5.begin() + k_v5_header, v5.end());
-    v3 = with_version(std::move(v3), 3);
+    auto const v3 = older(k_v3_header, 3); // no fence or aborted_upto either
     auto const d3 = decode_durable_state(v3.data(), v3.size());
     ASSERT_TRUE(d3);
     expected.fence_term = 0;
@@ -3016,7 +3025,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceAndLogoutAndDecodesOlderImages) {
     EXPECT_EQ(*d3, expected);
 
     // A logout of a term no login reached, neither the session nor one in the history, is a malformed image.
-    auto bad = v5;
+    auto bad = v6;
     uint64_t const beyond = 4;
     std::memcpy(bad.data() + k_v4_header, &beyond, sizeof(beyond));
     EXPECT_FALSE(decode_durable_state(bad.data(), bad.size()));

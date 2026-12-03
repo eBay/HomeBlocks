@@ -36,6 +36,7 @@
 #include "craft/craft_exposure.hpp"
 #include "volume/volume.hpp"
 #include "volume/volume_chunk_selector.hpp"
+#include "craft/craft_snapshot.hpp"
 
 namespace homeblocks {
 
@@ -164,6 +165,9 @@ private:
     // CRAFT RAFT groups' last snapshots, by group: read at boot, kept up to date by their listeners.
     std::mutex craft_snapshot_mu_;
     std::unordered_map< volume_id_t, superblk< craft_snapshot_sb_t > > craft_snapshot_sbs_; // guarded by the same
+    // CRAFT snapshot transfers this member is installing, by group (craft_snapshot::snapshot_receive_sb_t): read at
+    // boot, kept by the groups' listeners. Guarded by craft_snapshot_mu_.
+    std::unordered_map< volume_id_t, superblk< craft_snapshot::snapshot_receive_sb_t > > craft_snapshot_recv_sbs_;
 
     // CRAFT groups' exposures, by group: read at boot, updated as their entries apply. The handler is called under
     // craft_exposure_mu_, so it sees each group's changes in log order.
@@ -330,6 +334,17 @@ public:
     // CRAFT: the groups this node is a member of without a replica of their volume here (a local create that failed
     // leaves one), other than those of a create in flight here and those being destroyed.
     int64_t craft_groups_without_replica() const;
+    // CRAFT: the transfer a receiver is installing for a group (snapshot_receive_sb_t + its encoded object 0 | 0).
+    struct craft_snapshot_receive {
+        craft_snapshot::snapshot_receive_sb_t hdr{};
+        std::vector< uint8_t > meta{};
+    };
+    void save_craft_snapshot_receive(craft_snapshot_receive const& rec);
+    std::optional< craft_snapshot_receive > craft_snapshot_receive_record(volume_id_t const& group);
+    void remove_craft_snapshot_receive(volume_id_t const& group);
+    // CRAFT: creates a group's volume on this member from a snapshot's definition (a learner, or a member that lost
+    // it): what applying the CreateVolume entry would have done, which the snapshot compacted away.
+    status create_craft_volume_from_snapshot(volume_info&& info) { return create_craft_volume_local(std::move(info)); }
     // CRAFT: the checkpoint step. Persists every CRAFT partition's durable state, with the RAFT entries it has not
     // applied yet; stops the process if one can't be.
     sisl::async::task< void > save_craft_states();
@@ -464,6 +479,7 @@ private:
     sisl::async::task< void > reconcile_craft_exposure(volume_id_t group_id);
     void start_craft_reconcile(volume_id_t const& group_id);
     sisl::async::task< void > run_craft_reconcile(volume_id_t group_id, shared< OutstandingRef > ref);
+    void on_craft_snapshot_receive_meta_blk_found(sisl::byte_view const& buf, void* cookie);
 
     void vol_gc();
 

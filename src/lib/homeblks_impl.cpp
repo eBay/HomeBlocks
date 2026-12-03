@@ -529,11 +529,27 @@ void HomeBlocksImpl::on_init_complete() {
         },
         nullptr /*recovery_comp_cb*/, true /* do_crc */);
     homestore::hs()->meta_service().read_sub_sb(craft_snapshot_meta_name);
+    // And the transfers this member was installing, which their groups' listeners resume: the snapshot nuraft sends
+    // again continues after the cursor if it is the same transfer.
+    homestore::hs()->meta_service().register_handler(
+        craft_snapshot::snapshot_receive_meta_name,
+        [this](homestore::meta_blk* mblk, sisl::byte_view buf, size_t size) {
+            on_craft_snapshot_receive_meta_blk_found(std::move(buf), reinterpret_cast< void* >(mblk));
+        },
+        nullptr /*recovery_comp_cb*/, true /* do_crc */);
+    homestore::hs()->meta_service().read_sub_sb(craft_snapshot::snapshot_receive_meta_name);
     {
         std::lock_guard lk{craft_snapshot_mu_};
         std::erase_if(craft_snapshot_sbs_, [](auto& entry) {
             if (homestore::hs()->repl_service().get_repl_dev(entry.first)) { return false; }
             LOGI("CRAFT snapshot record of group {}, which is gone: removed", boost::uuids::to_string(entry.first));
+            entry.second.destroy();
+            return true;
+        });
+        std::erase_if(craft_snapshot_recv_sbs_, [](auto& entry) {
+            if (homestore::hs()->repl_service().get_repl_dev(entry.first)) { return false; }
+            LOGI("CRAFT snapshot receive record of group {}, which is gone: removed",
+                 boost::uuids::to_string(entry.first));
             entry.second.destroy();
             return true;
         });
