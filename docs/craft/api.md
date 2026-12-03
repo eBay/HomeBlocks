@@ -389,7 +389,8 @@ partition runs on the other two until a partition move replaces it (see [Members
 replica](#members-without-a-replica)).
 
 If a create that formed the group fails, or nothing commits within `craft_create_volume_timeout_ms` (default 30s), it
-deletes the group again (a `DeleteVolume`, see [Deleting a partition](#deleting-a-partition)): a member that already
+deletes the group again (a `DeleteVolume`, see [Deleting a partition](#deleting-a-partition)), waiting for it within
+`craft_raft_propose_timeout_ms` and never longer than `craft_create_volume_timeout_ms`: a member that already
 created its replica removes it when the group is destroyed. The page
 size must be 4096, the node's data block size, the volume size a positive multiple of it, the name at most 99 bytes
 without NUL, and the id `craft_volume_id(name)`; otherwise the create fails with `invalid_argument`. Retrying a create
@@ -467,15 +468,17 @@ would fail. The gauge `craft_groups_without_replica` counts the groups without o
 RAFT group, forwarded to the leader when this member doesn't lead, and returns once the entry committed and applied
 here. Every member leaves the group as it applies the entry, so the partition's CRAFT ops are refused from then on;
 HomeStore's reaper destroys the group a minute later (`repl_dev_cleanup_interval_sec`), and each member's replica and
-state record go with it. A partition this node doesn't know, or one already deleted here, answers
+state record go with it; a request still waiting on a proposal of the group then ends with `timed_out`. A partition
+this node doesn't know, or one already deleted here, answers
 `volume_error::UNKNOWN_VOLUME`; so does a delete that another delete of the partition beat to it. A delete that finds a
 create of the same volume running here waits for it first; a create sent here while the delete runs answers
 `operation_in_progress`. A group still electing its leader (right after a restart, say) gets one before the delete
 proposes: the election and the commit share the deadline `craft_raft_propose_timeout_ms` (10 s), past which the delete
 answers `timed_out`. Its entry may still commit, and resending it is safe; if it was proposed, a create of the volume on
 this member answers `operation_in_progress` until the group is destroyed. A shutdown ends the wait the same way, even
-with no deadline (0); in restricted mode, or once the node shuts down, a delete answers `operation_not_supported`, as a
-create does.
+with no deadline (0), and so ends a delete's wait for a create running here; a delete whose group this member leaves
+meanwhile (a purge here) answers `volume_error::UNKNOWN_VOLUME`. In restricted mode, or once the node shuts down, a
+delete answers `operation_not_supported`, as a create does.
 
 A failed create's rollback deletes its group the same way, from whichever member the create ran on.
 

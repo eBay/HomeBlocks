@@ -134,10 +134,10 @@ private:
     // CRAFT purges in flight on this node: a create of the volume meanwhile answers operation_in_progress, and a
     // CreateVolume applying here makes no replica (guarded by vol_lock_)
     std::unordered_set< volume_id_t > purging_vols_;
-    // CRAFT deletes that failed here with the group alive and their DeleteVolume still able to commit, OM's or a
-    // failed create's rollback: a create retry here doesn't hand back the replica it would remove, until the group
-    // goes (guarded by vol_lock_)
-    std::unordered_set< volume_id_t > unfinished_deletes_;
+    // CRAFT deletes here whose DeleteVolume may still commit, OM's or a failed create's rollback, one mark each from
+    // before it proposes: a create retry here doesn't hand back the replica it would remove, until the group goes
+    // (guarded by vol_lock_)
+    std::unordered_multiset< volume_id_t > unfinished_deletes_;
 
     // Index tables recovered and not yet installed in a volume: volume id -> {table, its ordinal}. A volume takes its
     // table at load; one left by a create that crashed stays, holding its ordinal, until that volume's next create
@@ -405,6 +405,10 @@ private:
     async_status remove_craft_volume(volume_id_t id);
     status delete_craft_volume(volume_id_t const& id);
     status purge_craft_volume(volume_id_t const& id);
+    // A delete of volume `id` marks it before proposing, so the group's destruction, which clears every mark, can't
+    // come first; it unmarks its own mark once its outcome is final (unfinished_deletes_).
+    void mark_unfinished_delete(volume_id_t const& id);
+    void unmark_unfinished_delete(volume_id_t const& id);
     // The group this thread's create_repl_dev forms, and whether that call made it rather than was handed one a peer's
     // join installed: nuraft_mesg instantiates a group once, on the thread whose create or join won.
     struct craft_group_forming {

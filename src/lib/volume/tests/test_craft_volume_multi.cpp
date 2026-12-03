@@ -958,10 +958,10 @@ TEST_F(CraftVolumeMultiTest, ShutdownEndsADeleteWithoutADeadline) {
             auto const rd = group(id);
             return rd && rd->get_last_append_lsn() > appended;
         }));
+        // A hung shutdown can't be cancelled, and the future's destructor would wait on it too: abort instead.
         auto stopped = std::async(std::launch::async, [] { g_helper->stop(); });
-        EXPECT_EQ(stopped.wait_for(std::chrono::seconds{30}), std::future_status::ready)
-            << "the shutdown waited on a delete without a deadline";
-        stopped.wait();
+        RELEASE_ASSERT(stopped.wait_for(std::chrono::seconds{30}) == std::future_status::ready,
+                       "the shutdown waited on a delete without a deadline");
         auto const deleted = deleting.get();
         HB_SETTINGS_FACTORY().modifiable_settings(
             [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
@@ -1028,7 +1028,9 @@ TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderTimesOutAndProposesNothing) {
         auto deleting =
             std::async(std::launch::async, [&id] { return homeblocks::detail::sync_get(hb()->remove_volume(id)); });
         std::this_thread::sleep_for(std::chrono::milliseconds(500)); // waiting for a leader by now
-        g_helper->stop();
+        auto stopped = std::async(std::launch::async, [] { g_helper->stop(); });
+        RELEASE_ASSERT(stopped.wait_for(std::chrono::seconds{30}) == std::future_status::ready,
+                       "the shutdown waited on a delete waiting for a leader");
         auto const ended = deleting.get();
         HB_SETTINGS_FACTORY().modifiable_settings(
             [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
@@ -1043,6 +1045,106 @@ TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderTimesOutAndProposesNothing) {
     if (me() == 0) { resend_delete(id); }
     ASSERT_TRUE(sync());
     expect_deleted_here(id);
+    ASSERT_TRUE(sync());
+}
+
+// A purge here ends the waits on its group that have neither a deadline (craft_raft_propose_timeout_ms 0) nor a quorum:
+// a delete's, which answers not found once the group left this member, and a request's, which ends with timed_out as
+// the replica's removal starts, so that the replica goes. The members that were down keep the group until they purge
+// it.
+TEST_F(CraftVolumeMultiTest, APurgeEndsTheWaitsOnItsGroup) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(28);
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(28)));
+        ASSERT_TRUE(vol) << vol.error().message();
+        auto const rd = group(id);
+        ASSERT_TRUE(rd->is_leader());
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(42 /* client_token */, 7 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            make_homestore_raft_proposer(rd, member_id(0))
+                ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; }));
+        auto const page = static_cast< uint32_t >((*vol)->info()->page_size);
+        sisl::io_blob_safe data(page, 512);
+        std::memset(data.bytes(), 'a', page);
+        auto const w = homeblocks::detail::sync_get(homeblocks::async_write(
+            *vol, hdr, 0 /* dlsn */, 0, page, sisl::sg_list{.size = page, .iovs = {iovec{data.bytes(), page}}}));
+        ASSERT_TRUE(w) << w.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        return vol && (*vol)->craft_dev() != nullptr;
+    }));
+    ASSERT_TRUE(sync());
+
+    if (me() != 0) { g_helper->stop(); }
+    ASSERT_TRUE(sync());
+
+    if (me() == 0) {
+        auto const timeout_ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
+        HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 0; });
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        std::weak_ptr< CraftReplDev > const dev = (*vol)->craft_dev_ref();
+        std::weak_ptr< volume > const watched = *vol;
+        // The request holds the volume until it ends: no handle outlives the replica's removal.
+        auto resolved = std::async(std::launch::async, [vol = std::move(*vol), hdr]() mutable {
+            auto r = homeblocks::detail::sync_get(homeblocks::request_resolution(vol, hdr, 0 /* upto */));
+            vol.reset();
+            return r;
+        });
+        EXPECT_TRUE(wait_until([&watched] {
+            auto const v = watched.lock();
+            return v && v->num_outstanding_reqs() > 0;
+        }));
+        std::this_thread::sleep_for(std::chrono::seconds{1}); // it waits on its proposal by now
+        auto const appended = group(id)->get_last_append_lsn();
+        auto deleting =
+            std::async(std::launch::async, [&id] { return homeblocks::detail::sync_get(hb()->remove_volume(id)); });
+        EXPECT_TRUE(wait_until([&id, appended] {
+            auto const rd = group(id);
+            return rd && rd->get_last_append_lsn() > appended;
+        })); // proposed: the delete waits on its commit now
+
+        auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
+        EXPECT_TRUE(purged) << purged.error().message();
+        bool const deleted_in_time = deleting.wait_for(std::chrono::seconds{30}) == std::future_status::ready;
+        EXPECT_TRUE(deleted_in_time) << "the delete waited on a group this member left";
+        bool const resolved_in_time = resolved.wait_for(std::chrono::seconds{30}) == std::future_status::ready;
+        EXPECT_TRUE(resolved_in_time) << "the request held the replica's removal";
+        if (!resolved_in_time) { // what the removal should have done: it ends now
+            if (auto const d = dev.lock()) { d->stop_proposing(); }
+        }
+        EXPECT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+        EXPECT_TRUE(wait_until([&id] { return group(id) == nullptr; }));
+        if (!deleted_in_time) { // only a shutdown ends it now
+            auto stopped = std::async(std::launch::async, [] { g_helper->stop(); });
+            RELEASE_ASSERT(stopped.wait_for(std::chrono::seconds{30}) == std::future_status::ready,
+                           "the shutdown waited on a delete without a deadline");
+            g_helper->start();
+        }
+        HB_SETTINGS_FACTORY().modifiable_settings(
+            [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
+        auto const deleted = deleting.get();
+        auto const r = resolved.get();
+        ASSERT_FALSE(deleted);
+        EXPECT_EQ(deleted.error(), make_error_condition(volume_error::UNKNOWN_VOLUME)) << deleted.error().message();
+        ASSERT_FALSE(r);
+        EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out)) << r.error().message();
+    }
+    ASSERT_TRUE(sync());
+
+    // The members that were down still hold the group, without member 0: they purge their copies.
+    if (me() != 0) {
+        g_helper->start();
+        auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
+        EXPECT_TRUE(purged) << purged.error().message();
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
     ASSERT_TRUE(sync());
 }
 

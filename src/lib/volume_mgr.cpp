@@ -643,12 +643,12 @@ struct delete_outcome {
     bool open{false};
 };
 
-// Proposes DeleteVolume to volume `id`'s group and waits, at most craft_raft_propose_timeout_ms (0: no deadline), for
-// it to commit and apply here. `stopping` (a shutdown) ends the waits as the deadline would, so a shutdown never waits
-// on a delete. Blocks: never on a reactor.
+// Proposes DeleteVolume to volume `id`'s group and waits, at most `ms` (0: no deadline), for it to commit and apply
+// here. `stopping` (a shutdown) ends the waits as the deadline would, so a shutdown never waits on a delete; so does
+// the group leaving this member without the entry (a purge here), which can then never apply here. Blocks: never on a
+// reactor.
 static delete_outcome propose_delete(shared< homestore::repl_dev > const& group, volume_id_t const& id,
-                                     std::function< bool() > const& stopping) {
-    auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
+                                     std::function< bool() > const& stopping, uint64_t const ms) {
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     auto const waiting = [&] { return !stopping() && (ms == 0 || std::chrono::steady_clock::now() < deadline); };
     auto const timed_out = std::unexpected(std::make_error_condition(std::errc::timed_out));
@@ -682,6 +682,14 @@ static delete_outcome propose_delete(shared< homestore::repl_dev > const& group,
             break;
         }
         if (!waiting()) { break; }
+        // Left without this entry: its own apply leaves the group first and ends this wait just after, so it gets a
+        // moment; otherwise a purge here took this member out, and the entry can't apply here any more.
+        if (is_going_away(*group)) {
+            out = applied.wait_for(std::chrono::seconds(1)) == std::future_status::ready
+                ? delete_outcome{applied.get(), false}
+                : delete_outcome{std::unexpected(volume_error::OFFLINE), false};
+            break;
+        }
     }
     proposal_waiters().take(id, request_id);
     return out;
@@ -781,9 +789,9 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
         // Unfinished, the rollback's DeleteVolume may still commit, after a CreateVolume that applies here late: until
         // the group goes (on_craft_group_destroyed), a retry here doesn't hand that replica back. Still in flight here,
         // this create keeps retries out until then.
-        if (rollback && remove_craft_group(id)) {
-            auto lg = std::scoped_lock(vol_lock_);
-            unfinished_deletes_.insert(id);
+        if (rollback) {
+            mark_unfinished_delete(id);
+            if (!remove_craft_group(id)) { unmark_unfinished_delete(id); }
         }
         return std::unexpected(st.error());
     }
@@ -799,8 +807,12 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
 bool HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
     if (!group || is_going_away(**group)) { return false; } // gone, or already on its way out
+    // Bounded by the create's deadline as well: the create waits for its rollback, also without a proposal deadline.
+    auto const propose_ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
+    auto const create_ms = HB_DYNAMIC_CONFIG(craft_create_volume_timeout_ms);
+    auto const ms = propose_ms == 0 ? create_ms : std::min(propose_ms, create_ms);
     // Failed while another delete of the group applied here: it goes all the same.
-    auto const [st, open] = propose_delete(*group, id, [this] { return is_shutting_down(); });
+    auto const [st, open] = propose_delete(*group, id, [this] { return is_shutting_down(); }, ms);
     if (st || is_going_away(**group)) { return false; }
     LOGE("vol={}: failed to delete its RAFT group: {}", boost::uuids::to_string(id), st.error().message());
     COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
@@ -993,6 +1005,10 @@ sisl::async::task< void > HomeBlocksImpl::do_remove_volume(volume_id_t id) {
     }
 
     vol_ptr->state_change(volume_state::DESTROYING);
+    // A CRAFT replica goes with its group: a request still waiting on a proposal can't see it commit here any more, and
+    // one without a deadline (craft_raft_propose_timeout_ms 0) would hold the destroy below forever. Ended now, as at a
+    // shutdown.
+    if (auto const dev = vol_ptr->craft_dev_ref()) { dev->stop_proposing(); }
 
     // Only the removal that claims the destroy runs it: another removal of this volume may run on another worker. One
     // that finds requests still in flight leaves the volume to the reaper thread.
@@ -1084,11 +1100,16 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
         return creating_vols_.contains(id);
     };
     // A create of this volume running here goes first, as it may still roll its group back: the delete then finds what
-    // it left, a partition to delete or nothing. Bounded by the create's own deadline.
+    // it left, a partition to delete or nothing. Bounded by the create's own deadline; a shutdown ends this wait as it
+    // ends the proposal's, nothing proposed.
     auto const create_deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(HB_DYNAMIC_CONFIG(craft_create_volume_timeout_ms));
-    while (creating() && std::chrono::steady_clock::now() < create_deadline) {
+    while (creating() && !is_shutting_down() && std::chrono::steady_clock::now() < create_deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (is_shutting_down()) {
+        LOGE("vol={}: HomeBlocks is shutting down, not deleted", id_str);
+        return std::unexpected(std::make_error_condition(std::errc::timed_out));
     }
     {
         auto lg = std::scoped_lock(vol_lock_);
@@ -1122,7 +1143,11 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
     }
 #endif
 
-    auto const [st, open] = propose_delete(*group, id, [this] { return is_shutting_down(); });
+    // Marked from before its proposal; unmarked unless its DeleteVolume may still commit.
+    mark_unfinished_delete(id);
+    auto const [st, open] = propose_delete(
+        *group, id, [this] { return is_shutting_down(); }, HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms));
+    if (!open) { unmark_unfinished_delete(id); }
     if (st) {
         LOGI("vol={}: deleted: committed in its RAFT group, each member's replica goes as the group is reaped", id_str);
     } else if (is_going_away(**group)) {
@@ -1131,15 +1156,24 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
         LOGI("vol={}: deleted meanwhile: {}", id_str, st.error().message());
         return std::unexpected(volume_error::UNKNOWN_VOLUME);
     } else {
-        LOGE("vol={}: DeleteVolume did not commit and apply here: {}", id_str, st.error().message());
         // Proposed, it may still commit: until the group goes (on_craft_group_destroyed), a create retry here doesn't
-        // hand back the replica it would remove. Marked before this delete stops counting as in flight here.
-        if (open) {
-            auto lg = std::scoped_lock(vol_lock_);
-            unfinished_deletes_.insert(id);
-        }
+        // hand back the replica it would remove (marked above).
+        LOGE("vol={}: DeleteVolume did not commit and apply here: {}", id_str, st.error().message());
     }
     return st;
+}
+
+void HomeBlocksImpl::mark_unfinished_delete(volume_id_t const& id) {
+    auto lg = std::scoped_lock(vol_lock_);
+    unfinished_deletes_.insert(id);
+}
+
+void HomeBlocksImpl::unmark_unfinished_delete(volume_id_t const& id) {
+    auto lg = std::scoped_lock(vol_lock_);
+    // This delete's mark only: another's, still open, stays. None left if the group was destroyed meanwhile.
+    if (auto const it = unfinished_deletes_.find(id); it != unfinished_deletes_.end()) {
+        unfinished_deletes_.erase(it);
+    }
 }
 
 // Every member, as DeleteVolume commits (also replayed at a restart): it leaves the group, as HomeStore's own destroy
@@ -1281,6 +1315,13 @@ void HomeBlocksImpl::on_craft_group_destroyed(volume_id_t const& id, volume_hand
         return;
     }
     LOGINFO("vol={}: its RAFT group was destroyed, removing the local replica", craft_vol_str(*(*vol)->info()));
+#ifdef _PRERELEASE
+    // Holds the removal after HomeStore dropped the group, for a test to list the partitions in between. This runs on
+    // on_craft_group_left()'s thread, which may sleep.
+    if (auto const ms = iomgr_flip::instance()->get_test_flip< long >("craft_replica_removal_delay_ms")) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{*ms});
+    }
+#endif
     // Refused while shutting down, the replica goes at the next boot (its group is gone): not a failure.
     if (!start_volume_removal(id) && !is_shutting_down()) {
         COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
@@ -1454,9 +1495,17 @@ result< std::vector< volume_id_t > > HomeBlocksImpl::partition_ids() const {
     homestore::hs()->repl_service().iterate_repl_devs([&ids, &dropped](cshared< homestore::repl_dev >& rd) {
         (is_going_away(*rd) ? dropped : ids).insert(rd->group_id());
     });
-    auto lg = std::shared_lock(vol_lock_);
-    for (auto const& [id, vol] : vol_map_) {
-        if (!vol->is_destroying() && !dropped.contains(id)) { ids.insert(id); }
+    std::vector< std::pair< volume_id_t, shared< homestore::repl_dev > > > replicas;
+    {
+        auto lg = std::shared_lock(vol_lock_);
+        for (auto const& [id, vol] : vol_map_) {
+            if (!vol->is_destroying() && !dropped.contains(id)) { replicas.emplace_back(id, vol->rd()); }
+        }
+    }
+    // So is one whose group the reaper erased already, before its removal marked the replica DESTROYING: the replica
+    // still holds the group, and its stage.
+    for (auto const& [id, rd] : replicas) {
+        if (rd && !is_going_away(*rd)) { ids.insert(id); }
     }
     return std::vector< volume_id_t >{ids.begin(), ids.end()};
 }

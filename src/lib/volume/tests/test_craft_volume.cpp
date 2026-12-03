@@ -1584,6 +1584,56 @@ TEST_F(CraftVolumeTest, ACreateVolumeAppliedDuringAPurgeMakesNoReplica) {
     EXPECT_FALSE(hb()->get_volume(id));
 }
 
+// Without a proposal deadline (craft_raft_propose_timeout_ms 0), a failed create's rollback is still bounded, by the
+// create's own deadline: here the rollback's DeleteVolume applies only long after, and the create answers within that
+// bound instead, its rollback left open.
+TEST_F(CraftVolumeTest, ARollbackWithoutAProposalDeadlineIsBounded) {
+    auto const info = craft_vol_info("craft_vol_bounded_rollback");
+    auto const id = info.id;
+    auto const create_ms = HB_DYNAMIC_CONFIG(craft_create_volume_timeout_ms);
+    auto const propose_ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.craft_create_volume_timeout_ms = 1000;
+        s.craft_raft_propose_timeout_ms = 0;
+    });
+    g_helper->set_retval_flip("craft_create_volume_apply_delay_ms", 2000 /* ms */);
+    g_helper->set_retval_flip("craft_delete_volume_apply_delay_ms", 8000 /* ms */);
+    auto const started = std::chrono::steady_clock::now();
+    auto const failed = create(clone(info));
+    auto const took_ms =
+        std::chrono::duration_cast< std::chrono::milliseconds >(std::chrono::steady_clock::now() - started).count();
+    HB_SETTINGS_FACTORY().modifiable_settings([create_ms, propose_ms](auto& s) {
+        s.craft_create_volume_timeout_ms = create_ms;
+        s.craft_raft_propose_timeout_ms = propose_ms;
+    });
+    g_helper->remove_flip("craft_create_volume_apply_delay_ms");
+    g_helper->remove_flip("craft_delete_volume_apply_delay_ms");
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), std::errc::timed_out);
+    EXPECT_LT(took_ms, 6000) << "the rollback waited for its DeleteVolume";
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+    ASSERT_TRUE(wait_for_group_gone(id));
+}
+
+// A partition whose purge applied here isn't listed any more, also once HomeStore's reaper erased its group before the
+// replica's removal started: the replica still holds the group, and its stage.
+TEST_F(CraftVolumeTest, AReapedGroupsReplicaIsNotListed) {
+    auto info = craft_vol_info("craft_vol_reaped_unlisted");
+    auto const id = info.id;
+    ASSERT_TRUE(create(std::move(info)));
+    g_helper->set_retval_flip("craft_replica_removal_delay_ms", 3000 /* ms */);
+    auto const purged = homeblocks::detail::sync_get(hb()->purge_volume(id));
+    EXPECT_TRUE(purged) << purged.error().message();
+    EXPECT_TRUE(wait_for_group_gone(id)); // not ASSERT: the removal must be waited for
+    EXPECT_TRUE(hb()->get_volume(id)) << "its removal is held";
+    auto const ids = hb()->partition_ids();
+    EXPECT_TRUE(ids);
+    bool const listed = ids && std::ranges::find(*ids, id) != ids->end();
+    EXPECT_FALSE(listed) << "a partition purged here listed again";
+    g_helper->remove_flip("craft_replica_removal_delay_ms");
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+}
+
 // A create that times out, whose rollback times out too: its DeleteVolume may still commit. Here its CreateVolume
 // applies past the create's deadline, and the rollback's DeleteVolume is held after it. A retry meanwhile answers
 // operation_in_progress rather than hand back the replica the DeleteVolume then removes; once the group is gone, the
