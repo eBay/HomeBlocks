@@ -241,7 +241,8 @@ public:
     void warn_if_create_wont_fit(int64_t lsn, sisl::blob const& key);
     // CRAFT: a volume's RAFT group was destroyed (rollback of its create, or the partition's removal): removes this
     // node's replica, if it has one. Called from HomeStore's reaper reactor: the teardown runs on a worker.
-    void on_craft_group_destroyed(volume_id_t const& id);
+    // Removes `replica`, the destroyed group's replica of volume `id`, unless a newer replica has replaced it.
+    void on_craft_group_destroyed(volume_id_t const& id, volume_handle const& replica);
     // A CRAFT group's destroy, split around HomeStore's permanent_destroy(): note_craft_group_destroyed() records it
     // from the listener's on_destroy(), which runs first, and on_craft_group_left() starts the replica's removal once
     // HomeStore has dropped the group. Because the removal forces a checkpoint, and HomeStore's checkpoint flush writes

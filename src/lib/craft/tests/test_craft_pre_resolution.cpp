@@ -1089,6 +1089,11 @@ protected:
         serialize_internal_login(key.data(), /*client_token=*/7, term, rs_commit_lsn);
         commit_entry(CraftEntryType::InternalLogin, key);
     }
+    void commit_logout(uint64_t term) {
+        std::vector< uint8_t > key(sizeof(InternalLogoutPayload));
+        serialize_internal_logout(key.data(), /*client_token=*/7, term);
+        commit_entry(CraftEntryType::InternalLogout, key);
+    }
 };
 
 // ── preconditions ─────────────────────────────────────────────────────────────
@@ -1935,6 +1940,8 @@ TEST_F(CraftAppendTest, WriteWhoseSessionEndsBeforeItsAckIsNotAcked) {
 //                 ignores it, so it fences nothing
 //   truncating_login  InternalLogin(term=5, rs=1), below this member's last_append, committed with the apply queue
 //                 paused: it also drops slot 2 at commit; settles when it applies
+//   logout        InternalLogout of session 5 (installed first, so the session term isn't 0); settles when a
+//                 replacement login (term 6) installs. Its cells call as session 5, and their "new term" is 6.
 // Outcomes that aren't errors are tested on their own: the voided slot's overlay entry
 // (QueuedSyncVerdictStopsServingVoidedSlotAtCommit) and the queued watermark (NoFreshEmptyAtOrBelowQueuedWatermark).
 // A cell that proposes (resolve, append) tests the entry point's checks up to its proposal: with the apply queue
@@ -1943,7 +1950,7 @@ TEST_F(CraftAppendTest, WriteWhoseSessionEndsBeforeItsAckIsNotAcked) {
 
 constexpr uint64_t k_new_term{5}; // the login's term
 
-enum class Fence { queued_sync, queued_login, quiesce, plain_poll, stale_login, truncating_login };
+enum class Fence { queued_sync, queued_login, quiesce, plain_poll, stale_login, truncating_login, logout };
 enum class Call { write, write_voided_slot, write_new_term, read, keep_alive, resolve, append, pre_resolve };
 
 struct FenceCell {
@@ -1998,6 +2005,17 @@ std::vector< FenceCell > fence_cells() {
         {"TruncatingLogin_Read", Fence::truncating_login, Call::read, stale, stale},
         {"TruncatingLogin_KeepAlive", Fence::truncating_login, Call::keep_alive, {}, stale},
         {"TruncatingLogin_PreResolve", Fence::truncating_login, Call::pre_resolve, stale, stale},
+        // A logout ends the session for everything its client sends, keep_alive included, because no client owns the
+        // volume after it. A replacement login's own resolution of that session (pre_resolve) is still allowed,
+        // because it is what settles the ended session for the next one. Once that login installs, the old session
+        // is replaced as by any login.
+        {"Logout_Write", Fence::logout, Call::write, stale, stale},
+        {"Logout_WriteNewTerm", Fence::logout, Call::write_new_term, stale, {}},
+        {"Logout_Read", Fence::logout, Call::read, stale, stale},
+        {"Logout_KeepAlive", Fence::logout, Call::keep_alive, stale, stale},
+        {"Logout_Resolve", Fence::logout, Call::resolve, stale, stale},
+        {"Logout_Append", Fence::logout, Call::append, stale, stale},
+        {"Logout_PreResolve", Fence::logout, Call::pre_resolve, {}, stale},
     };
 }
 
@@ -2022,6 +2040,12 @@ protected:
             commit_login(k_new_term, /*rs_commit_lsn=*/1);
             EXPECT_EQ(dev_->last_append_lsn(), 1); // slot 2 dropped at commit
             break;
+        case Fence::logout:
+            commit_login(k_new_term);
+            ASSERT_EQ(dev_->term(), k_new_term);
+            commit_logout(k_new_term);
+            ASSERT_TRUE(dev_->logged_out());
+            break;
         case Fence::quiesce:
         case Fence::plain_poll:
             ASSERT_TRUE(homeblocks::detail::sync_get(
@@ -2045,6 +2069,9 @@ protected:
             break;
         case Fence::plain_poll:
             break;
+        case Fence::logout:
+            commit_login(k_new_term + 1);
+            break;
         }
     }
 
@@ -2052,14 +2079,17 @@ protected:
     // fence is up, phase 1 once it has settled; each phase writes its own dlsn.
     std::error_condition call(int phase) {
         auto const outcome = [](auto const& r) { return r ? std::error_condition{} : r.error(); };
-        craft::client_hdr const old_session{0, -1, -1};
+        // The session the cell's calls come from, and the next one: a logout needs a real session to end.
+        uint64_t const old_term = GetParam().fence == Fence::logout ? k_new_term : 0;
+        uint64_t const new_term = GetParam().fence == Fence::logout ? k_new_term + 1 : k_new_term;
+        craft::client_hdr const old_session{old_term, -1, -1};
         switch (GetParam().call) {
         case Call::write:
-            return outcome(do_write(/*dlsn=*/8 + phase, /*term=*/0));
+            return outcome(do_write(/*dlsn=*/8 + phase, old_term));
         case Call::write_voided_slot:
-            return outcome(do_write(/*dlsn=*/4, /*term=*/0));
+            return outcome(do_write(/*dlsn=*/4, old_term));
         case Call::write_new_term:
-            return outcome(do_write(/*dlsn=*/8 + phase, k_new_term));
+            return outcome(do_write(/*dlsn=*/8 + phase, new_term));
         case Call::read: {
             static std::array< uint8_t, k_page_size > buf{};
             sisl::sg_list dest;
@@ -2071,11 +2101,11 @@ protected:
         case Call::keep_alive:
             return outcome(homeblocks::detail::sync_get(dev_->keep_alive(old_session)));
         case Call::resolve:
-            return outcome(do_resolve(/*upto=*/5, /*term=*/0));
+            return outcome(do_resolve(/*upto=*/5, old_term));
         case Call::append:
-            return outcome(homeblocks::detail::sync_get(dev_->append(/*sync_to=*/5, /*client_token=*/0, /*term=*/0)));
+            return outcome(homeblocks::detail::sync_get(dev_->append(/*sync_to=*/5, /*client_token=*/0, old_term)));
         case Call::pre_resolve:
-            return outcome(do_pre_resolve(/*upto=*/5, /*term=*/0));
+            return outcome(do_pre_resolve(/*upto=*/5, old_term));
         }
         return std::make_error_condition(std::errc::invalid_argument);
     }

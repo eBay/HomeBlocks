@@ -974,22 +974,40 @@ void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {
         std::lock_guard lk{craft_destroyed_mu_};
         if (craft_destroyed_.erase(id) == 0) return; // not a CRAFT group's destroy
     }
-    // HomeStore calls this from its GC thread before it drops the group from its map; a checkpoint flush still reaches
-    // the group until then. So the removal waits for the group to be gone, on a thread of its own (not a reactor, which
-    // it would block), holding a reference so a shutdown waits for it. Bounded, because the drop follows this call at
-    // once; past the bound the removal starts anyway, as before this split.
+    // Captured now, while HomeStore still holds the group: the group it destroyed and this member's replica of it.
+    // The wait below goes by the group, not the id, and the removal only takes that replica, because a create retried
+    // under the same id can install a new group and replica meanwhile, which must not be removed.
+    auto const group = homestore::hs()->repl_service().get_repl_dev(id);
+    void const* const destroyed = group ? group->get() : nullptr;
+    auto const vol = get_volume(id);
+    if (!vol) return; // no replica here: nothing to remove
+    volume_handle const replica = *vol;
+    // Counted before the shutdown check, as start_volume_removal() does: shutdown sets its flag before it checks the
+    // count, so either it waits for this, or this sees the flag. A replica left by a shutdown is removed at the next
+    // boot (a CRAFT volume whose group is gone).
     inc_ref();
-    std::thread([this, id]() {
-        auto const until = std::chrono::steady_clock::now() + std::chrono::seconds{10};
-        while (homestore::hs()->repl_service().get_repl_dev(id) && std::chrono::steady_clock::now() < until) {
+    if (is_shutting_down()) {
+        dec_ref();
+        return;
+    }
+    // HomeStore calls this from its GC thread before it drops the group from its map, and a checkpoint flush reaches
+    // every group still in it. So the removal waits until that group has left the map, however long that takes,
+    // because removing earlier forces a checkpoint whose flush writes the freed superblock. On a thread of its own,
+    // not a reactor, which it would block. A shutdown ends the wait, leaving the replica to the next boot.
+    std::thread([this, id, destroyed, replica]() {
+        while (!is_shutting_down()) {
+            auto const current = homestore::hs()->repl_service().get_repl_dev(id);
+            if (!current || current->get() != destroyed) {
+                on_craft_group_destroyed(id, replica);
+                break;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds{5});
         }
-        on_craft_group_destroyed(id);
         dec_ref();
     }).detach();
 }
 
-void HomeBlocksImpl::on_craft_group_destroyed(volume_id_t const& id) {
+void HomeBlocksImpl::on_craft_group_destroyed(volume_id_t const& id, volume_handle const& replica) {
     {
         // A volume created again gets a new group under this id, whose leader mustn't wait out this one's backoff.
         std::lock_guard lk{craft_handoff_mu_};
@@ -997,6 +1015,12 @@ void HomeBlocksImpl::on_craft_group_destroyed(volume_id_t const& id) {
     }
     auto const vol = get_volume(id);
     if (!vol) { return; } // never created here, or already removed
+    // Only the replica of the destroyed group, because a create retried under the same id may have replaced it.
+    if (*vol != replica) {
+        LOGINFO("vol={}: its RAFT group was destroyed, but the replica here is a newer one -- kept",
+                craft_vol_str(*(*vol)->info()));
+        return;
+    }
     LOGINFO("vol={}: its RAFT group was destroyed, removing the local replica", craft_vol_str(*(*vol)->info()));
     start_volume_removal(id);
 }

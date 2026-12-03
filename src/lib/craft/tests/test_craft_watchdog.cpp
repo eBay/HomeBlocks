@@ -150,6 +150,33 @@ protected:
         ASSERT_TRUE(do_keep_alive(term, client_commit_lsn).has_value());
     }
 
+    // Commits an entry on this member as RAFT would.
+    void commit_entry(CraftEntryType type, std::vector< uint8_t > const& key) {
+        std::vector< uint8_t > header(sizeof(CraftEntryHeader));
+        reinterpret_cast< CraftEntryHeader* >(header.data())->type = type;
+        cintrusive< homestore::repl_req_ctx > ctx{};
+        dev_->raft_listener().on_commit(1, sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
+                                        sisl::blob{key.data(), static_cast< uint32_t >(key.size())}, {}, ctx);
+    }
+    void commit_login(uint64_t term) {
+        std::vector< uint8_t > key(sizeof(InternalLoginPayload));
+        serialize_internal_login(key.data(), /*client_token=*/7, term, dev_->last_append_lsn());
+        commit_entry(CraftEntryType::InternalLogin, key);
+    }
+    void commit_logout(uint64_t term) {
+        std::vector< uint8_t > key(sizeof(InternalLogoutPayload));
+        serialize_internal_logout(key.data(), /*client_token=*/7, term);
+        commit_entry(CraftEntryType::InternalLogout, key);
+    }
+    // As arm_as_leader(), but with a committed login, so that a logout can end the session.
+    void arm_logged_in(uint64_t term, int64_t client_commit_lsn) {
+        dev_->set_peer_fetcher(&fetcher_);
+        dev_->set_raft_proposer(&proposer_);
+        commit_login(term);
+        ASSERT_EQ(dev_->term(), term);
+        ASSERT_TRUE(do_keep_alive(term, client_commit_lsn).has_value());
+    }
+
     // Stops the watchdog, then drops dev_. A tick in progress holds its own reference, so a bare reset()
     // can leave the device (and its pointers to fetcher_ and proposer_) alive after this fixture is gone.
     void destroy_dev() {
@@ -309,6 +336,50 @@ TEST_F(CraftWatchdogTest, SlowPollDoesNotOverlapRounds) {
     EXPECT_GE(fired_while_held, 2);
     EXPECT_EQ(polls_while_held, 1);
     EXPECT_GE(fetcher_.poll_calls.load(), 2); // the gate was released: later ticks poll again
+}
+
+// After a logout no round runs, because the watchdog watches a client and there is none: stale ticks fire but neither
+// poll nor propose. A newer login's traffic resumes the rounds.
+TEST_F(CraftWatchdogTest, ALogoutStopsTheRoundsAndANewerLoginResumesThem) {
+    dev_->seed_lsns(5, {});
+    fetcher_.polled = {craft::lsn_pair{.commit_lsn = -1, .last_append_lsn = 8}};
+    arm_logged_in(7, /*client_commit_lsn=*/5);
+    commit_logout(7);
+    ASSERT_TRUE(dev_->logged_out());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200)); // several stale ticks past the 300ms timeout
+    EXPECT_GE(dev_->watchdog_fire_count(), 2);
+    EXPECT_EQ(fetcher_.poll_calls.load(), 0);
+    EXPECT_TRUE(proposer_.proposed.empty());
+
+    commit_login(8);
+    ASSERT_TRUE(do_keep_alive(8, /*commit_lsn=*/5).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    destroy_dev();
+
+    EXPECT_GE(fetcher_.poll_calls.load(), 1);
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_EQ(decode(proposer_.proposed[0]).term, 8u);
+}
+
+// A round already polling when the logout commits doesn't propose once its poll returns, because append() refuses a
+// logged-out session after it waits, not only before: suppressing new ticks alone doesn't cover it.
+TEST_F(CraftWatchdogTest, ARoundPollingAcrossALogoutProposesNothing) {
+    dev_->seed_lsns(5, {});
+    fetcher_.polled = {craft::lsn_pair{.commit_lsn = -1, .last_append_lsn = 8}};
+    fetcher_.hold_first_poll = true;
+    arm_logged_in(7, /*client_commit_lsn=*/5);
+    for (int i = 0; i < 40 && fetcher_.poll_calls.load() == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_EQ(fetcher_.poll_calls.load(), 1) << "the round's poll is held";
+
+    commit_logout(7);
+    fetcher_.poll_gate.complete(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    destroy_dev();
+
+    EXPECT_EQ(fetcher_.poll_calls.load(), 1) << "no later round polls";
+    EXPECT_TRUE(proposer_.proposed.empty());
 }
 
 // N=5 needs self + 2 responders; one isn't enough to sync. Everything else is set up so the round would

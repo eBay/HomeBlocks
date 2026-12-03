@@ -1802,7 +1802,8 @@ async_status CraftReplDev::logout(craft::client_hdr hdr) {
     }
     if (raft_proposer_ == nullptr) co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     // NOT_LEADER on a follower, not login()'s term = 0 redirect, because a logout reply carries only a status
-    // (wire.md, LOGOUT): the client retries it at the leader it learns from its next login or HELO.
+    // (wire.md, LOGOUT). The client needs no redirect: it holds every member from its login, and walks them until one
+    // answers ok or STALE_TERM (craft_client's logout()).
     if (!raft_proposer_->is_leader())
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     if (!raft_proposer_->is_ready_for_traffic()) {
@@ -1823,6 +1824,14 @@ async_status CraftReplDev::logout(craft::client_hdr hdr) {
     uint64_t client_token;
     {
         std::lock_guard lk{state_mu_};
+        // The session's login committed but hasn't applied here yet: OFFLINE, so the client retries, because
+        // STALE_TERM would read as "already logged out" and leave the session it meant to end active.
+        if (hdr.term != 0 && hdr.term == login_fence_term_ && state_.term < hdr.term &&
+            !logged_out_at_locked(hdr.term)) {
+            LOGW("logout of session {} deferred: its login committed but hasn't applied yet (session {})", hdr.term,
+                 state_.term);
+            co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+        }
         // Term-fenced: only the current session's client ends it. A session already logged out, or replaced by a
         // committed login, is STALE_TERM, because the caller is no longer its owner.
         if (hdr.term == 0 || hdr.term != state_.term || hdr.term < login_fence_term_ ||

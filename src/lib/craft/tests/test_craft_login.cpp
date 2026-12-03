@@ -332,6 +332,11 @@ protected:
         dev_->set_peer_fetcher(&poller_);
         return raw;
     }
+    void commit_logout(uint64_t term) {
+        std::vector< uint8_t > key(sizeof(InternalLogoutPayload));
+        serialize_internal_logout(key.data(), /*client_token=*/7, term);
+        commit_entry(CraftEntryType::InternalLogout, key);
+    }
     void commit_aborted(uint64_t term) {
         std::vector< uint8_t > key(sizeof(LoginAbortedPayload));
         serialize_login_aborted(key.data(), /*client_token=*/7, term);
@@ -2436,6 +2441,48 @@ TEST_F(CraftLoginTest, ALogoutDuringALoginIsBusy) {
     expire_login_deadline();
     ASSERT_TRUE(login->has_value());
     dev_->resume_apply();
+}
+
+// A write admitted before the logout is still in its journal write when the logout commits: it isn't acked
+// (STALE_TERM), because its session has ended, but its slot is published, so the replacement login's resolution
+// finds it locally instead of losing it.
+TEST_F(CraftLoginTest, AWriteInFlightAcrossALogoutIsKeptButNotAcked) {
+    dev_->seed_lsns(2, {});
+    commit_login(/*term=*/1);
+    ASSERT_EQ(dev_->term(), 1u);
+    journal_->hold_write = true;
+    auto const w = start_write(/*dlsn=*/3, /*term=*/1);
+    ASSERT_FALSE(w->has_value());
+
+    commit_logout(/*term=*/1);
+    ASSERT_TRUE(dev_->logged_out());
+    journal_->write_gate.complete(true);
+
+    ASSERT_TRUE(w->has_value());
+    ASSERT_FALSE(w->value().has_value());
+    EXPECT_EQ(w->value().error(), stale_term());
+    EXPECT_EQ(dev_->last_append_lsn(), 3) << "its slot is published";
+    EXPECT_FALSE(dev_->is_missing(3));
+    EXPECT_TRUE(journal_->slots.count(3) > 0) << "journaled";
+}
+
+// The session's login has committed here but not applied yet: a logout of that session is OFFLINE (retry), not
+// STALE_TERM, because the client would read STALE_TERM as "already logged out" and leave the session active.
+TEST_F(CraftLoginTest, ALogoutBeforeItsLoginAppliesIsRetryable) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    ASSERT_EQ(dev_->term(), 0u);
+
+    auto r = homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{1, -1, -1}));
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), make_error_condition(volume_error::OFFLINE));
+    EXPECT_TRUE(proposer_.proposed.empty());
+    dev_->resume_apply();
+    ASSERT_EQ(dev_->term(), 1u);
+    loop_back_proposals();
+    EXPECT_TRUE(homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{1, -1, -1})).has_value());
+    EXPECT_TRUE(dev_->logged_out());
 }
 
 // A login after a logout goes above the kept term and admits its client again.
