@@ -63,10 +63,11 @@ add_test(NAME VolumeCraftTest COMMAND test_volume --craft=true --repl_port=47452
          --data_chunk_size_mb=128 --config_path=volume_craft_cfg
          --override_config homestore_config.generic.repl_dev_cleanup_interval_sec:1)
 # HomeStore's repl dev reaper (which runs a destroyed group's on_destroy) every second instead of every minute. Small
-# index chunks: each volume takes at least one, and these tests keep most of the volumes they create. The crash case
-# runs the binary twice more, as child processes on devices of their own and RAFT port 47453.
-add_test(NAME CraftVolumeTest COMMAND test_craft_volume --index_chunk_size_mb=32 --data_chunk_size_mb=128
-         --repl_port=47451 --crash_repl_port=47453 --config_path=craft_volume_cfg
+# index chunks on 8 GB devices (sparse files): each volume takes at least one, and these tests keep most of the volumes
+# they create, more than the 18 chunks of 4 GB devices. The crash case runs the binary twice more, as child processes
+# on devices of their own and RAFT port 47453.
+add_test(NAME CraftVolumeTest COMMAND test_craft_volume --dev_size_mb=8192 --index_chunk_size_mb=32
+         --data_chunk_size_mb=128 --repl_port=47451 --crash_repl_port=47453 --config_path=craft_volume_cfg
          --override_config homestore_config.generic.repl_dev_cleanup_interval_sec:1)
 # Three processes, one per member of each RAFT group; RAFT ports 47460..47462. Small index chunks, as above. A leader
 # keeps leadership without a quorum (standard Raft): a case stops two members and proposes on the third, however long
