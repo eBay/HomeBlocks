@@ -788,9 +788,9 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
 // Rolls a failed create back: deletes the partition through its group (DeleteVolume), so every member that joined the
 // group leaves it, whichever member the create ran on: with forwarding, a create proposes from a member that doesn't
 // lead too, where HomeStore's own destroy would fail NOT_LEADER. A member that already created its replica removes it
-// as the group is reaped (on_destroy). Bounded: without a quorum the entry can't commit, and the group stays. Returns
-// whether its DeleteVolume may delete the group without having applied here yet: accepted by the leader (forwarded),
-// or still able to commit.
+// as the group is reaped (on_craft_group_left()). Bounded: without a quorum the entry can't commit, and the group
+// stays. Returns whether its DeleteVolume may delete the group without having applied here yet: accepted by the leader
+// (forwarded), or still able to commit.
 bool HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
     if (!group || is_going_away(**group)) { return false; } // gone, or already on its way out
@@ -1059,11 +1059,11 @@ async_status HomeBlocksImpl::remove_volume(const volume_id_t& id) {
 
 // CRAFT delete, on any member, best effort as Access Manager's: replicates DeleteVolume through the partition's RAFT
 // group, which forwards it to its leader when this member doesn't lead. Every member leaves the group as it applies the
-// entry; HomeStore's reaper destroys the group a minute later, and each member's replica with it (on_destroy). Answers
-// with propose()'s answer (propose_delete()): OK once committed, or once accepted by the leader when forwarded. What a
-// delete leaves, failed or lost, the reconcile clears: OM's BM purges each partition it no longer assigns to the node
-// (partition_ids(), purge_volume()). A partition unknown here, or already deleted here, answers UNKNOWN_VOLUME: OM's
-// "not found".
+// entry; HomeStore's reaper destroys the group a minute later, and each member's replica with it
+// (on_craft_group_left()). Answers with propose()'s answer (propose_delete()): OK once committed, or once accepted by
+// the leader when forwarded. What a delete leaves, failed or lost, the reconcile clears: OM's BM purges each partition
+// it no longer assigns to the node (partition_ids(), purge_volume()). A partition unknown here, or already deleted
+// here, answers UNKNOWN_VOLUME: OM's "not found".
 async_status HomeBlocksImpl::remove_craft_volume(volume_id_t id) {
     // Counted like a create: a shutdown either waits for this delete or is seen by it, before it touches HomeStore.
     struct DeleteRef {
@@ -1138,8 +1138,8 @@ void HomeBlocksImpl::unmark_unfinished_delete(volume_id_t const& id) {
 
 // Every member, as DeleteVolume commits (also replayed at a restart): it leaves the group, as HomeStore's own destroy
 // entry makes it at the same point of the commit. From here the group is DESTROYED and its CRAFT ops are refused;
-// HomeStore's reaper destroys it repl_dev_cleanup_interval_sec later (a minute), and on_destroy() removes the replica.
-// Leaving again is a no-op: a duplicate or replayed DeleteVolume changes nothing.
+// HomeStore's reaper destroys it repl_dev_cleanup_interval_sec later (a minute), and on_craft_group_left() removes the
+// replica. Leaving again is a no-op: a duplicate or replayed DeleteVolume changes nothing.
 void HomeBlocksImpl::on_delete_volume_commit(volume_id_t const& id, int64_t lsn, sisl::blob const& key) {
     auto const id_str = boost::uuids::to_string(id);
     if (!is_delete_volume_key(key)) {
@@ -1491,7 +1491,7 @@ async_status HomeBlocksImpl::purge_volume(volume_id_t const& id) {
 // Leaves the group here only, as the apply of a DeleteVolume does on every member: no RAFT round, so it works for a
 // member its peers left behind (they deleted the partition, or moved it away, while it was down), which can no longer
 // reach a quorum. Idempotent: a group already on its way out is left alone. The reaper then destroys the group and
-// on_destroy() removes the replica; a replica whose group is already gone is removed at once.
+// on_craft_group_left() removes the replica; a replica whose group is already gone is removed at once.
 status HomeBlocksImpl::purge_craft_volume(volume_id_t const& id) {
     auto const id_str = boost::uuids::to_string(id);
     if (auto const group = homestore::hs()->repl_service().get_repl_dev(id)) {
