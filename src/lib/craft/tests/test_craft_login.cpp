@@ -28,6 +28,7 @@
 
 #include <gtest/gtest.h>
 #include <functional>
+#include <stdexcept>
 #include <latch>
 #include <map>
 #include <thread>
@@ -112,13 +113,27 @@ public:
         if (on_fetch) on_fetch();
         co_return fetched;
     }
+    int every_member_polls{0};              // of poll_calls, the ones that asked for every member's reply
+    bool throw_on_every_member_poll{false}; // a transport that throws, as an allocation failure would
+    bool throw_on_login_poll{false};
+    async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns(uint64_t term, uint32_t t) override {
+        ++every_member_polls;
+        if (throw_on_every_member_poll) throw std::runtime_error("poll_every_member_lsns threw");
+        co_return co_await poll_quorum_lsns(term, /*is_login=*/false, t);
+    }
     async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t term, bool is_login, uint32_t) override {
         ++poll_calls;
         last_term = term;
         last_is_login = is_login;
         if (on_poll) on_poll();
+        if (is_login && throw_on_login_poll) throw std::runtime_error("login poll threw");
         if (should_fail) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
-        co_return replies;
+        // A member fences at the login's term when it replies, unless the test gave it another fence.
+        auto out = replies;
+        if (is_login)
+            for (auto& r : out)
+                if (r.reply.fence_term == 0) r.reply.fence_term = term;
+        co_return out;
     }
 };
 
@@ -177,7 +192,8 @@ protected:
     }
     void TearDown() override { EXPECT_EQ(dev_->invariant_violations(), std::vector< std::string >{}); }
 
-    auto do_login_poll(uint64_t term) { return homeblocks::detail::sync_get(dev_->login_poll(term)); }
+    // Polls for the login replacing session `term`, at the new term term + 1.
+    auto do_login_poll(uint64_t term) { return homeblocks::detail::sync_get(dev_->login_poll(term, term + 1)); }
     auto do_login_resolve(int64_t rs_commit_lsn, std::vector< craft::peer_id_t > quiesced, uint64_t term = 0) {
         return homeblocks::detail::sync_get(dev_->login_resolve(rs_commit_lsn, term, std::move(quiesced)));
     }
@@ -190,7 +206,7 @@ protected:
     }
     auto do_login_install(int64_t rs_commit_lsn, uint64_t client_token, uint64_t term = 0) {
         auto lock = homeblocks::detail::sync_get(dev_->watermark_mu_.lock());
-        return homeblocks::detail::sync_get(dev_->login_install(lock, rs_commit_lsn, client_token, term));
+        return homeblocks::detail::sync_get(dev_->login_install(lock, rs_commit_lsn, client_token, term, term + 1));
     }
     // Proposals commit and apply on this member, as RAFT would, and return the apply's outcome.
     void loop_back_proposals() {
@@ -265,7 +281,8 @@ protected:
     void start_wait_then(uint64_t term, std::function< void() > then) {
         homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, uint64_t term,
                                       std::function< void() > then) -> sisl::async::task< void > {
-            (void)co_await dev->wait_login_applied(term);
+            Canceller never;
+            (void)co_await dev->wait_login_applied(term, never);
             then();
         }(dev_, term, std::move(then)));
     }
@@ -273,10 +290,61 @@ protected:
     std::unique_ptr< HeldTask > hold_wait(uint64_t term) {
         return std::make_unique< HeldTask >(
             [](std::shared_ptr< CraftReplDev > dev, uint64_t term) -> sisl::async::task< void > {
-                (void)co_await dev->wait_login_applied(term);
+                Canceller never;
+                (void)co_await dev->wait_login_applied(term, never);
             }(dev_, term));
     }
     AsyncMutex::Lock hold_watermark() { return homeblocks::detail::sync_get(dev_->watermark_mu_.lock()); }
+    bool watermark_locked() const { return dev_->watermark_mu_.locked(); }
+    // As the timer would once the login's deadline passed.
+    void expire_login_deadline() {
+        dev_->expire_login_deadline(std::chrono::steady_clock::now() + std::chrono::hours{1});
+    }
+    // The unfinished-login cleanups requested and not yet done.
+    uint64_t cleanups_pending() const {
+        return dev_->unfinished_login_requested_.load() - dev_->unfinished_login_done_.load();
+    }
+    bool cleanup_running() {
+        std::lock_guard lk{dev_->state_mu_};
+        return dev_->unfinished_login_running_;
+    }
+    // As if the cleanup's backoff had passed.
+    void end_cleanup_backoff() { dev_->end_unfinished_login_backoff(); }
+    // Fences this member at `term`, as a login's poll does.
+    void fence_at(uint64_t term) {
+        ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(term, /*is_login=*/true)).has_value());
+    }
+    bool login_proposal_deadline_set() const { return dev_->login_proposal_deadline_.has_value(); }
+    // A device with a state store, so a persist can be held: replaces dev_ and journal_.
+    MockCraftStateStore* with_store() {
+        auto store = std::make_unique< MockCraftStateStore >();
+        auto* raw = store.get();
+        auto mock = std::make_unique< MockCraftJournalBackend >();
+        journal_ = mock.get();
+        dev_ = CraftReplDev::create(volume_id_t{}, std::move(mock), k_page_size, nullptr, std::move(store));
+        dev_->set_raft_proposer(&proposer_);
+        dev_->set_peer_fetcher(&poller_);
+        return raw;
+    }
+    void commit_aborted(uint64_t term) {
+        std::vector< uint8_t > key(sizeof(LoginAbortedPayload));
+        serialize_login_aborted(key.data(), /*client_token=*/7, term);
+        commit_entry(CraftEntryType::LoginAborted, key);
+    }
+    bool drain_upto(uint64_t term) {
+        Canceller never;
+        return homeblocks::detail::sync_get(dev_->drain_writes(term, never));
+    }
+    // Starts drain_writes(term) and sets the returned flag once it returns.
+    std::shared_ptr< bool > start_drain_upto(uint64_t term) {
+        auto done = std::make_shared< bool >(false);
+        homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, uint64_t term,
+                                      std::shared_ptr< bool > done) -> sisl::async::task< void > {
+            Canceller never;
+            *done = co_await dev->drain_writes(term, never);
+        }(dev_, term, done));
+        return done;
+    }
     size_t login_apply_waiters() {
         std::lock_guard lk{dev_->apply_mu_};
         return dev_->login_apply_waiters_.size();
@@ -360,7 +428,7 @@ TEST_F(CraftLoginTest, PollTakesMaxLastAppendOverEveryReply) {
     ASSERT_TRUE(r.has_value());
     EXPECT_EQ(r->rs_commit_lsn, 9);
     EXPECT_EQ(r->quiesced.size(), 4u);
-    EXPECT_EQ(poller_.last_term, 0u);
+    EXPECT_EQ(poller_.last_term, 1u);
     EXPECT_TRUE(poller_.last_is_login);
 }
 
@@ -685,7 +753,7 @@ TEST_F(CraftLoginTest, ResolveWaitsForTheLeadersInFlightWrite) {
     dev_->seed_lsns(2, {});
     journal_->hold_write = true;
     auto const w = start_write(/*dlsn=*/3, /*term=*/0);
-    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/true)).has_value());
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/1, /*is_login=*/true)).has_value());
 
     auto const resolved = start_login_resolve(/*rs_commit_lsn=*/3, {test_member_id(1), test_member_id(2)});
     EXPECT_FALSE(resolved->has_value()); // waiting for the write
@@ -1489,7 +1557,7 @@ TEST_F(CraftLoginTest, LoginInstallsTheNextSession) {
         EXPECT_EQ(r->members[i].id, test_member_id(i));
         EXPECT_TRUE(r->members[i].addr.empty());
     }
-    EXPECT_EQ(poller_.last_term, 0u);
+    EXPECT_EQ(poller_.last_term, 1u);
     EXPECT_TRUE(poller_.last_is_login);
 
     ASSERT_EQ(proposer_.proposed.size(), 2u);
@@ -1543,7 +1611,7 @@ TEST_F(CraftLoginTest, ASecondLoginMovesToTheNextTerm) {
 
     ASSERT_TRUE(r.has_value()) << r.error().message();
     EXPECT_EQ(r->term, 2u);
-    EXPECT_EQ(poller_.last_term, 1u);
+    EXPECT_EQ(poller_.last_term, 2u);
     EXPECT_EQ(dev_->term(), 2u);
     EXPECT_EQ(dev_->client_token(), 43u);
 }
@@ -1610,7 +1678,7 @@ TEST_F(CraftLoginTest, LoginWaitsForACommittedLoginToApply) {
     ASSERT_FALSE(r->value().has_value());
     EXPECT_EQ(r->value().error(), std::make_error_condition(std::errc::io_error));
     EXPECT_EQ(poller_.poll_calls, 1);
-    EXPECT_EQ(poller_.last_term, 1u);
+    EXPECT_EQ(poller_.last_term, 2u);
     EXPECT_EQ(login_apply_waiters(), 0u);
     EXPECT_EQ(dev_->term(), 1u);
 }
@@ -1737,7 +1805,17 @@ TEST_F(CraftLoginTest, LoginThatLosesLeadershipDuringTheInstallIsNotLeader) {
     EXPECT_EQ(dev_->term(), 1u);
 }
 
-// Each step's failure ends the login with nothing installed, and the client retries.
+// Each step's failure ends the login with nothing installed: it proposes LoginAborted for its term, which lifts its
+// fence, and the client retries.
+CraftEntryType type_of(std::pair< std::vector< uint8_t >, std::vector< uint8_t > > const& entry) {
+    return reinterpret_cast< CraftEntryHeader const* >(entry.first.data())->type;
+}
+std::optional< LoginAbortedEntry > aborted(std::pair< std::vector< uint8_t >, std::vector< uint8_t > > const& entry) {
+    if (type_of(entry) != CraftEntryType::LoginAborted) return std::nullopt;
+    return parse_login_aborted(
+        sisl::blob{const_cast< uint8_t* >(entry.second.data()), static_cast< uint32_t >(entry.second.size())});
+}
+
 TEST_F(CraftLoginTest, LoginFailsWhenThePollFallsShortOfAQuorum) {
     loop_back_proposals();
     proposer_.members = 5;
@@ -1747,7 +1825,10 @@ TEST_F(CraftLoginTest, LoginFailsWhenThePollFallsShortOfAQuorum) {
 
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), no_quorum());
-    EXPECT_TRUE(proposer_.proposed.empty());
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    auto const abort = aborted(proposer_.proposed[0]);
+    ASSERT_TRUE(abort);
+    EXPECT_EQ(abort->term, 1u);
     EXPECT_EQ(dev_->term(), 0u);
 }
 
@@ -1761,12 +1842,13 @@ TEST_F(CraftLoginTest, LoginFailsWhenASlotStaysUnresolved) {
 
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), no_quorum());
-    EXPECT_TRUE(proposer_.proposed.empty());
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(aborted(proposer_.proposed[0]));
     EXPECT_EQ(dev_->term(), 0u);
 }
 
 TEST_F(CraftLoginTest, LoginFailsWhenItsSyncDoesNotCommit) {
-    proposer_.fail = true;
+    proposer_.fail = true; // the LoginAborted too: a new leader or the next login ends the fence then
     dev_->seed_lsns(4, {});
     poller_.replies = {reply(1, 4), reply(2, 4)};
     poller_.fetched = {holding(1), holding(2)};
@@ -1779,22 +1861,755 @@ TEST_F(CraftLoginTest, LoginFailsWhenItsSyncDoesNotCommit) {
     EXPECT_EQ(dev_->term(), 0u);
 }
 
-// The InternalLogin's proposal times out after the Sync committed: login fails, and no new session is installed.
+// The InternalLogin's proposal times out after the Sync committed: login fails, no new session is installed, and the
+// LoginAborted it proposes (which may lose to the InternalLogin, should that still commit) is recorded too.
 TEST_F(CraftLoginTest, LoginFailsWhenItsInstallTimesOut) {
     dev_->seed_lsns(4, {});
     poller_.replies = {reply(1, 4), reply(2, 4)};
     poller_.fetched = {holding(1), holding(2)};
     proposer_.on_commit = [this](sisl::blob const& h, sisl::blob const& k) {
         loop_back(proposer_, *dev_, h, k);
-        proposer_.time_out = true; // the next proposal, the InternalLogin
+        proposer_.time_out = true; // the next proposals, the InternalLogin and the LoginAborted
     };
 
     auto r = do_login(/*client_token=*/42);
 
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
-    EXPECT_EQ(proposer_.proposed.size(), 2u);
+    ASSERT_EQ(proposer_.proposed.size(), 3u);
+    EXPECT_EQ(type_of(proposer_.proposed[1]), CraftEntryType::InternalLogin);
+    EXPECT_TRUE(aborted(proposer_.proposed[2]));
     EXPECT_EQ(dev_->term(), 0u);
+}
+
+// ── login(): abort, busy, the deadline (SDSTOR-22910) ─────────────────────────
+
+// The abort lifts the login's fence: the old session writes again.
+TEST_F(CraftLoginTest, AnAbortedLoginReadmitsTheOldSession) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})};
+
+    ASSERT_FALSE(do_login(/*client_token=*/42).has_value());
+
+    auto const w = start_write(/*dlsn=*/3, /*term=*/0);
+    ASSERT_TRUE(w->has_value());
+    EXPECT_TRUE(w->value().has_value()) << w->value().error().message();
+}
+
+// No login takes an aborted term again: the next one goes above it.
+TEST_F(CraftLoginTest, ALoginAfterAnAbortTakesATermAboveIt) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4)};
+    proposer_.members = 5; // one reply short of a quorum: the first login aborts term 1
+    ASSERT_FALSE(do_login(/*client_token=*/42).has_value());
+    proposer_.members = 3;
+    poller_.fetched = {holding(1), holding(2)};
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+
+    auto r = do_login(/*client_token=*/43);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->term, 2u);
+    EXPECT_EQ(poller_.last_term, 2u);
+    EXPECT_EQ(dev_->term(), 2u);
+}
+
+// A late InternalLogin for an aborted term installs nothing: the abort is final.
+TEST_F(CraftLoginTest, AnInternalLoginForAnAbortedTermIsIgnored) {
+    dev_->seed_lsns(4, {});
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/1, /*is_login=*/true)).has_value());
+    commit_aborted(/*term=*/1);
+
+    commit_login(/*term=*/1);
+
+    EXPECT_EQ(dev_->term(), 0u);
+    EXPECT_TRUE(start_write(/*dlsn=*/5, /*term=*/0)->value().has_value()) << "the old session is still the session";
+}
+
+// A member already fenced above the new term (another leader's unfinished login there) fails the poll, and the retry
+// goes above that fence.
+TEST_F(CraftLoginTest, ALoginGoesAboveAFenceItFoundOnAMember) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.fetched = {holding(1), holding(2)};
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.replies[1].reply.fence_term = 5; // member 2 is fenced at 5
+
+    auto first = do_login(/*client_token=*/42);
+    ASSERT_FALSE(first.has_value());
+    EXPECT_EQ(first.error(), stale_term());
+    poller_.replies[1].reply.fence_term = 0;
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->term, 6u);
+}
+
+// The login's term is aborted while it resolves (it lost leadership, the next leader aborted it, it leads again): it
+// mustn't commit verdicts that rest on a fence the abort lifted. It fails before proposing its Sync.
+TEST_F(CraftLoginTest, ALoginAbortedWhileItResolvesProposesNoSync) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 3), reply(2, 3)};
+    poller_.fetched = {holding(1), holding(2)}; // both lack 3: it would be Empty
+    poller_.on_fetch = [this] { commit_aborted(/*term=*/1); };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), stale_term());
+    for (auto const& entry : proposer_.proposed)
+        EXPECT_NE(type_of(entry), CraftEntryType::SyncRSCommitLSN);
+    EXPECT_EQ(dev_->term(), 0u);
+    EXPECT_FALSE(dev_->is_empty_slot(3));
+}
+
+// The deadline passes while the InternalLogin is out: the session is installed (an abort would be ignored now), but the
+// login reports timed_out, not success. The client's next login replaces the session.
+TEST_F(CraftLoginTest, ALoginInstalledPastItsDeadlineTimesOut) {
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1), holding(2)};
+    proposer_.on_commit = [this](sisl::blob const& h, sisl::blob const& k) {
+        if (reinterpret_cast< CraftEntryHeader const* >(h.cbytes())->type == CraftEntryType::InternalLogin)
+            expire_login_deadline();
+        loop_back(proposer_, *dev_, h, k);
+    };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(dev_->term(), 1u);
+    EXPECT_EQ(proposer_.proposed.size(), 2u) << "no LoginAborted for an installed session";
+}
+
+// A login committed and applied while this one waited for the watermark lock (an earlier attempt's timed-out
+// InternalLogin, say): this one replaces that session, not the one it saw before the wait.
+TEST_F(CraftLoginTest, ALoginReplacesTheSessionThatAppliedWhileItWaitedForTheLock) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.fetched = {holding(1), holding(2)};
+    poller_.replies = {reply(1, 4, /*term=*/1), reply(2, 4, /*term=*/1)};
+    auto held = std::make_optional(hold_watermark());
+    auto const r = start_login(/*client_token=*/42);
+    ASSERT_FALSE(r->has_value());
+    commit_login(/*term=*/1);
+    ASSERT_EQ(dev_->term(), 1u);
+
+    held.reset();
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_TRUE(r->value().has_value()) << r->value().error().message();
+    EXPECT_EQ(r->value()->term, 2u);
+    EXPECT_EQ(poller_.last_term, 2u);
+    EXPECT_EQ(dev_->term(), 2u);
+}
+
+// A new leader's cleanup while a login of its own runs stays pending: that login may end before it polls anyone
+// (here its deadline passes while it waits for the lock), and the timer's retry then ends the fence it found.
+TEST_F(CraftLoginTest, ACleanupDuringALoginIsRetriedAfterIt) {
+    loop_back_proposals();
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/1, /*is_login=*/true)).has_value());
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto held = std::make_optional(hold_watermark());
+    auto const login = start_login(/*client_token=*/42);
+    ASSERT_FALSE(login->has_value());
+
+    dev_->on_become_leader();
+    EXPECT_EQ(dev_->fence_term(), 1u) << "a login is running: not yet";
+
+    expire_login_deadline();
+    ASSERT_TRUE(login->has_value());
+    held.reset();
+    dev_->expire_overdue(); // the timer's retry
+
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(dev_->aborted_upto(), 1u);
+}
+
+// One login at a time: a second, while the first waits, is turned away at once.
+TEST_F(CraftLoginTest, ASecondConcurrentLoginIsBusy) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    auto const first = start_login(/*client_token=*/42); // waits for login 1 to apply
+    ASSERT_FALSE(first->has_value());
+
+    auto r = do_login(/*client_token=*/43);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::device_or_resource_busy));
+    expire_login_deadline();
+    ASSERT_TRUE(first->has_value());
+    dev_->resume_apply();
+}
+
+// The deadline ends a login waiting for a committed login to apply: timed_out, no waiter left, and nothing proposed
+// (it fenced nobody yet).
+TEST_F(CraftLoginTest, TheDeadlineEndsAWaitForALoginToApply) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    auto const r = start_login(/*client_token=*/42);
+    ASSERT_EQ(login_apply_waiters(), 1u);
+
+    expire_login_deadline();
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(login_apply_waiters(), 0u);
+    EXPECT_TRUE(proposer_.proposed.empty());
+    dev_->resume_apply(); // resumes nobody
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
+// ...and one waiting for the watermark lock: the lock it never took passes on as usual.
+TEST_F(CraftLoginTest, TheDeadlineEndsAWaitForTheWatermarkLock) {
+    auto held = std::make_optional(hold_watermark());
+    auto const r = start_login(/*client_token=*/42);
+    ASSERT_FALSE(r->has_value());
+
+    expire_login_deadline();
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), std::make_error_condition(std::errc::timed_out));
+    held.reset();
+    EXPECT_FALSE(watermark_locked());
+    EXPECT_EQ(poller_.poll_calls, 0);
+}
+
+// ...and one draining the replaced session's writes after its poll: it then aborts its term.
+TEST_F(CraftLoginTest, TheDeadlineEndsTheDrainAndAborts) {
+    loop_back_proposals();
+    dev_->seed_lsns(3, {3});
+    dev_->seed_in_flight(3); // a fill: it counts for every session
+    poller_.replies = {reply(1, 3), reply(2, 3)};
+    auto const r = start_login(/*client_token=*/42);
+    ASSERT_FALSE(r->has_value());
+    ASSERT_EQ(drain_waiters(), 1u);
+
+    expire_login_deadline();
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(drain_waiters(), 0u);
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(aborted(proposer_.proposed[0]));
+    dev_->release_in_flight(3); // resumes nobody
+}
+
+// C2: the login's drain waits for the replaced session's writes only. A newer session's write in flight (one admitted
+// after a newer login applied, between the resolve's session check and its drain) doesn't hold it.
+TEST_F(CraftLoginTest, TheLoginDrainWaitsForTheReplacedSessionsWritesOnly) {
+    commit_login(/*term=*/1);
+    journal_->hold_write = true;
+    auto const w = start_write(/*dlsn=*/0, /*term=*/1); // parked mid-journal
+    ASSERT_FALSE(w->has_value());
+
+    EXPECT_TRUE(drain_upto(/*term=*/0)) << "session 0 has nothing in flight";
+    auto const waited = start_drain_upto(/*term=*/1);
+    EXPECT_FALSE(*waited) << "session 1's write holds a drain for it";
+
+    journal_->write_gate.complete(true);
+    EXPECT_TRUE(*waited);
+    ASSERT_TRUE(w->has_value());
+}
+
+// A login's proposals end with its deadline too, and its Sync carries the login's own term; neither outlives it.
+TEST_F(CraftLoginTest, ALoginsProposalsCarryItsDeadlineAndItsTerm) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1), holding(2)};
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(proposer_.proposed.size(), 2u);
+    EXPECT_EQ(decode(proposer_.proposed[0]).login_term, 1u);
+    EXPECT_TRUE(proposer_.last_deadline.has_value()) << "the InternalLogin";
+    EXPECT_FALSE(login_proposal_deadline_set()) << "cleared before the lock was given back";
+}
+
+// The deadline passes during the poll: the login proposes nothing but its abort, and fails timed_out.
+TEST_F(CraftLoginTest, TheDeadlinePassingDuringThePollProposesOnlyTheAbort) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1), holding(2)};
+    poller_.on_poll = [this] { expire_login_deadline(); };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(aborted(proposer_.proposed[0]));
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(dev_->aborted_upto(), 1u);
+}
+
+// ...and during a resolution that then fails: timed_out, not the resolution's own error.
+TEST_F(CraftLoginTest, TheDeadlinePassingDuringAFailedResolutionIsTimedOut) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})};
+    poller_.on_fetch = [this] { expire_login_deadline(); };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(aborted(proposer_.proposed[0]));
+}
+
+// A login whose LoginAborted didn't commit leaves the cleanup pending: the timer ends the fence once proposals do.
+TEST_F(CraftLoginTest, AFailedLoginAbortIsRetriedByTheCleanup) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})};
+    proposer_.fail = true;
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(dev_->fence_term(), 1u);
+    EXPECT_EQ(cleanups_pending(), 1u);
+    proposer_.fail = false;
+    poller_.replies = {reply(1, 2), reply(2, 2)};
+    dev_->expire_overdue();
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(dev_->aborted_upto(), 1u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// Leadership noticed before the peer fetcher is wired: the request is kept, and the timer runs it once it is.
+TEST_F(CraftLoginTest, ACleanupRequestedBeforeTheFetcherIsWiredRunsOnceItIs) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    dev_->set_peer_fetcher(nullptr);
+
+    dev_->on_become_leader();
+    EXPECT_EQ(dev_->fence_term(), 1u);
+    EXPECT_EQ(cleanups_pending(), 1u);
+
+    dev_->set_peer_fetcher(&poller_);
+    dev_->expire_overdue();
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// A login installs session 1 while the cleanup polls, and a fence at 2 stays (commit keeps the highest): the cleanup
+// isn't done, and the retry ends that fence against the new session.
+TEST_F(CraftLoginTest, ACleanupThatSeesTheSessionChangeLooksAgain) {
+    loop_back_proposals();
+    fence_at(2);
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    poller_.on_poll = [this] {
+        if (dev_->term() == 0) commit_login(/*term=*/1);
+    };
+
+    dev_->on_become_leader();
+    ASSERT_EQ(dev_->term(), 1u);
+    EXPECT_EQ(dev_->fence_term(), 2u);
+    EXPECT_EQ(cleanups_pending(), 1u);
+
+    dev_->expire_overdue();
+    EXPECT_EQ(dev_->aborted_upto(), 2u);
+    EXPECT_EQ(dev_->fence_term(), 1u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// The cleanup asks every member, and before it takes the watermark lock: a slow poll doesn't hold Syncs and logins.
+TEST_F(CraftLoginTest, TheCleanupPollsEveryMemberBeforeTakingTheLock) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto held = std::make_optional(hold_watermark());
+
+    dev_->on_become_leader();
+    EXPECT_EQ(poller_.every_member_polls, 1);
+    EXPECT_EQ(poller_.poll_calls, 1);
+    EXPECT_TRUE(cleanup_running());
+    EXPECT_EQ(dev_->fence_term(), 1u);
+
+    held.reset();
+    EXPECT_FALSE(cleanup_running());
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// A voter that doesn't reply leaves the cleanup pending, retried after a backoff rather than every second.
+TEST_F(CraftLoginTest, AVoterThatDoesNotReplyBacksTheCleanupOff) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1)}; // member 2 is down
+
+    dev_->on_become_leader();
+    EXPECT_EQ(dev_->fence_term(), 0u) << "the fence it found is ended";
+    EXPECT_EQ(cleanups_pending(), 1u) << "member 2's fence is unknown";
+    dev_->expire_overdue();
+    EXPECT_EQ(poller_.every_member_polls, 1) << "backed off";
+
+    end_cleanup_backoff();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    dev_->expire_overdue();
+    EXPECT_EQ(poller_.every_member_polls, 2);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// The deadline passed by the time the login holds the lock (a hand-off wins over a later cancel): it fences nobody,
+// so it polls nobody and has nothing to abort.
+TEST_F(CraftLoginTest, ALoginPastItsDeadlineAtThePollFencesNobody) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    proposer_.on_ready_check = [this] { expire_login_deadline(); }; // the check after the lock
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(poller_.poll_calls, 0);
+    EXPECT_TRUE(proposer_.proposed.empty());
+    EXPECT_EQ(dev_->fence_term(), 0u);
+}
+
+// The deadline passes during a poll that also fails: timed_out wins over the poll's own error.
+TEST_F(CraftLoginTest, TheDeadlineWinsOverAFailedPoll) {
+    loop_back_proposals();
+    poller_.should_fail = true;
+    poller_.on_poll = [this] { expire_login_deadline(); };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+}
+
+// The deadline passes once the fetch returned: the resolution starts no slot I/O, it aborts.
+TEST_F(CraftLoginTest, TheDeadlineStopsTheResolutionsSlotWrites) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1, {zeros(3), zeros(4)}), holding(2, {zeros(3), zeros(4)})};
+    poller_.on_fetch = [this] { expire_login_deadline(); };
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(dev_->last_append_lsn(), 2) << "no slot was journalled past the deadline";
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(aborted(proposer_.proposed[0]));
+}
+
+// The InternalLogin applies after the deadline but before the timer's sweep: still timed_out, the session stands.
+TEST_F(CraftLoginTest, AnInstallPastTheDeadlineBeforeTheSweepTimesOut) {
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1), holding(2)};
+    auto const timeout = HB_DYNAMIC_CONFIG(craft_login_timeout_ms);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_login_timeout_ms = 50; });
+    proposer_.on_commit = [this](sisl::blob const& h, sisl::blob const& k) {
+        if (reinterpret_cast< CraftEntryHeader const* >(h.cbytes())->type == CraftEntryType::InternalLogin)
+            std::this_thread::sleep_for(std::chrono::milliseconds{60});
+        loop_back(proposer_, *dev_, h, k);
+    };
+
+    auto r = do_login(/*client_token=*/42);
+    HB_SETTINGS_FACTORY().modifiable_settings([timeout](auto& s) { s.craft_login_timeout_ms = timeout; });
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(dev_->term(), 1u);
+}
+
+// A login that lost leadership and whose LoginAborted didn't commit keeps retrying it as a follower (forwarded to the
+// leader): an old leader's poll still in flight can fence a member after the new leader's cleanup looked.
+TEST_F(CraftLoginTest, AFollowerRetriesItsOwnFailedAbort) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})};
+    proposer_.fail = true;
+    ASSERT_FALSE(do_login(/*client_token=*/42).has_value());
+    ASSERT_EQ(dev_->fence_term(), 1u);
+
+    proposer_.leader = false;
+    proposer_.fail = false;
+    dev_->expire_overdue();
+
+    EXPECT_EQ(dev_->aborted_upto(), 1u);
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// Leadership moves just before the poll: it fails NOT_LEADER having fenced nobody, so it proposes no abort, because
+// a LoginAborted for its term could end the new leader's login at that same term.
+TEST_F(CraftLoginTest, ALoginThatFencedNobodyProposesNoAbort) {
+    loop_back_proposals();
+    proposer_.on_ready_check = [this] { proposer_.leader = false; }; // after the lock, before the poll
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    EXPECT_TRUE(proposer_.proposed.empty());
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// The deadline passes while this member's fence is persisted: the poll isn't broadcast, and the local fence is
+// aborted.
+TEST_F(CraftLoginTest, TheDeadlinePassingDuringTheFencesPersistBroadcastsNothing) {
+    auto* store = with_store();
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    store->hold = true;
+    auto const r = start_login(/*client_token=*/42);
+    ASSERT_FALSE(r->has_value());
+
+    expire_login_deadline();
+    store->gate.complete(true);
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(poller_.poll_calls, 0) << "not broadcast";
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(aborted(proposer_.proposed[0]));
+    EXPECT_EQ(dev_->fence_term(), 0u);
+}
+
+// The deadline passes while the login waits for the lock, and it's handed the lock before the timer's sweep: the
+// deadline itself stops it, so it fences nobody.
+TEST_F(CraftLoginTest, ALoginHandedTheLockPastItsDeadlineBeforeTheSweepPollsNobody) {
+    auto const timeout = HB_DYNAMIC_CONFIG(craft_login_timeout_ms);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_login_timeout_ms = 20; });
+    auto held = std::make_optional(hold_watermark());
+    auto const r = start_login(/*client_token=*/42);
+    HB_SETTINGS_FACTORY().modifiable_settings([timeout](auto& s) { s.craft_login_timeout_ms = timeout; });
+    std::this_thread::sleep_for(std::chrono::milliseconds{40});
+
+    held.reset(); // handed over: no sweep has run
+
+    ASSERT_TRUE(r->has_value());
+    ASSERT_FALSE(r->value().has_value());
+    EXPECT_EQ(r->value().error(), std::make_error_condition(std::errc::timed_out));
+    EXPECT_EQ(poller_.poll_calls, 0);
+    EXPECT_EQ(dev_->fence_term(), 0u);
+}
+
+// A higher term's abort doesn't end this member's own pending one, because it doesn't lift a fence at this term.
+TEST_F(CraftLoginTest, AHigherAbortLeavesAnOwnPendingAbort) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})};
+    proposer_.fail = true;
+    ASSERT_FALSE(do_login(/*client_token=*/42).has_value());
+    ASSERT_EQ(dev_->fence_term(), 1u);
+    proposer_.fail = false;
+    commit_aborted(/*term=*/2); // another leader's login, aborted
+    ASSERT_EQ(dev_->aborted_upto(), 2u);
+    ASSERT_EQ(dev_->fence_term(), 1u);
+
+    proposer_.leader = false;
+    dev_->expire_overdue();
+
+    EXPECT_EQ(dev_->fence_term(), 0u) << "its own abort was retried";
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// A cleanup that loses leadership while it polls proposes nothing, because the fence it sees may be the new leader's
+// login's.
+TEST_F(CraftLoginTest, ACleanupThatLosesLeadershipProposesNothing) {
+    loop_back_proposals();
+    fence_at(1); // the new leader's login, in progress
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    poller_.on_poll = [this] { proposer_.leader = false; };
+
+    dev_->on_become_leader();
+
+    EXPECT_TRUE(proposer_.proposed.empty());
+    EXPECT_EQ(dev_->fence_term(), 1u);
+    EXPECT_FALSE(cleanup_running());
+}
+
+// The login's poll throws once this member's fence is up: the exception skips give_up(), so login() records the
+// fence as an own pending abort, and the cleanup ends it.
+TEST_F(CraftLoginTest, ALoginThatThrowsAfterFencingLeavesItsAbortPending) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    poller_.throw_on_login_poll = true;
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(dev_->fence_term(), 1u);
+    EXPECT_EQ(cleanups_pending(), 1u);
+    poller_.throw_on_login_poll = false;
+    dev_->expire_overdue();
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// The login's own abort throws: counted as not applied, so it is left to the cleanup like a failed one.
+TEST_F(CraftLoginTest, AnAbortThatThrowsIsRetried) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})}; // unresolved: the login gives up and proposes only its abort
+    proposer_.throw_on_propose = true;
+
+    auto r = do_login(/*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), no_quorum());
+    EXPECT_EQ(cleanups_pending(), 1u);
+    proposer_.throw_on_propose = false;
+    poller_.replies = {reply(1, 2), reply(2, 2)};
+    dev_->expire_overdue();
+    EXPECT_EQ(dev_->fence_term(), 0u);
+}
+
+// The cleanup's abort has a deadline, because with craft_raft_propose_timeout_ms 0 it would otherwise hold
+// watermark_mu_ for as long as a quorum is missing.
+TEST_F(CraftLoginTest, TheCleanupsAbortHasADeadline) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+
+    dev_->on_become_leader();
+
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(proposer_.last_deadline.has_value());
+    EXPECT_FALSE(login_proposal_deadline_set()) << "cleared once the cleanup is done";
+}
+
+// A leader's own pending abort is retried even when the peer plane fails, because it needs no poll.
+TEST_F(CraftLoginTest, AnOwnAbortIsRetriedWhenThePeerPollFails) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4)};
+    poller_.fetched = {holding(2, {zeros(3)})};
+    proposer_.fail = true;
+    ASSERT_FALSE(do_login(/*client_token=*/42).has_value());
+    ASSERT_EQ(dev_->fence_term(), 1u);
+    proposer_.fail = false;
+    poller_.should_fail = true; // the peer plane is down; RAFT works
+
+    dev_->expire_overdue();
+
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(dev_->aborted_upto(), 1u);
+}
+
+// The clock passes the deadline during the resolution, before any sweep: the deadline itself stops the login, so it
+// proposes no Sync or InternalLogin, only its abort, and installs nothing.
+TEST_F(CraftLoginTest, ALoginPastItsDeadlineMidwayBeforeTheSweepInstallsNothing) {
+    loop_back_proposals();
+    dev_->seed_lsns(2, {});
+    poller_.replies = {reply(1, 4), reply(2, 4)};
+    poller_.fetched = {holding(1, {zeros(3), zeros(4)}), holding(2, {zeros(3), zeros(4)})};
+    auto const timeout = HB_DYNAMIC_CONFIG(craft_login_timeout_ms);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_login_timeout_ms = 20; });
+    poller_.on_fetch = [] { std::this_thread::sleep_for(std::chrono::milliseconds{40}); }; // no sweep runs
+
+    auto r = do_login(/*client_token=*/42);
+    HB_SETTINGS_FACTORY().modifiable_settings([timeout](auto& s) { s.craft_login_timeout_ms = timeout; });
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::timed_out));
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(aborted(proposer_.proposed[0]));
+    EXPECT_EQ(dev_->term(), 0u);
+    EXPECT_EQ(dev_->last_append_lsn(), 2) << "no slot journalled past the deadline";
+}
+
+// A new election ends the cleanup's backoff: the new leader's first try runs at once.
+TEST_F(CraftLoginTest, ANewElectionEndsTheCleanupsBackoff) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1)}; // member 2 is down: the cleanup backs off
+    dev_->on_become_leader();
+    ASSERT_EQ(poller_.every_member_polls, 1);
+    ASSERT_EQ(cleanups_pending(), 1u);
+
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    dev_->on_become_leader();
+
+    EXPECT_EQ(poller_.every_member_polls, 2) << "not deferred by the backoff";
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// An election while an earlier cleanup still polls: that cleanup then fails for a voter that didn't reply, and must
+// not set the backoff again, because the election cleared it and its first try would wait 30 s behind this failure.
+TEST_F(CraftLoginTest, AnElectionDuringACleanupKeepsItsBackoffCleared) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1)}; // member 2 is down
+    bool elected = false;
+    poller_.on_poll = [&] {
+        if (std::exchange(elected, true)) return;
+        dev_->on_become_leader(); // the cleanup is running: this one is recorded, not started
+    };
+
+    dev_->on_become_leader();
+    ASSERT_FALSE(cleanup_running());
+    ASSERT_EQ(poller_.every_member_polls, 1);
+
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    dev_->expire_overdue(); // the timer's next tick
+
+    EXPECT_EQ(poller_.every_member_polls, 2) << "not deferred by the failed cleanup's backoff";
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// A cleanup whose poll throws counts as failed: it isn't left running, and the timer retries it.
+TEST_F(CraftLoginTest, ACleanupThatThrowsIsRetried) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    poller_.throw_on_every_member_poll = true;
+
+    dev_->on_become_leader();
+    EXPECT_FALSE(cleanup_running());
+    EXPECT_EQ(cleanups_pending(), 1u);
+
+    poller_.throw_on_every_member_poll = false;
+    dev_->expire_overdue();
+    EXPECT_EQ(dev_->fence_term(), 0u);
+    EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// stop() ends a running cleanup's wait and starts no new one.
+TEST_F(CraftLoginTest, StopEndsARunningCleanupAndStartsNoOther) {
+    loop_back_proposals();
+    fence_at(1);
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto held = std::make_optional(hold_watermark());
+    dev_->on_become_leader();
+    ASSERT_TRUE(cleanup_running());
+
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->stop(/*keep_queued=*/false)).has_value());
+
+    EXPECT_FALSE(cleanup_running());
+    EXPECT_EQ(dev_->fence_term(), 1u) << "it ended before proposing";
+    held.reset();
+    dev_->on_become_leader();
+    EXPECT_EQ(poller_.every_member_polls, 1);
 }
 
 } // namespace

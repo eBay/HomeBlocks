@@ -124,9 +124,10 @@ won). Postconditions: the leader has `commit_lsn == rs_commit_lsn` and has adopt
 session term. Other members reach both as they apply the two entries, in the background; the client admits
 IO once a quorum accepts the new term and at least one member has `commit_lsn ≥ dLSN`.
 
-As implemented (S7 PR 9, SDSTOR-22893):
-- The session it replaces is T = the latest committed `InternalLogin`'s term (replicated state, never a local
-  counter), and the new session is T+1. Login first waits for that login to apply on the leader.
+As implemented (S7 PR 9, SDSTOR-22893; PR 10, SDSTOR-22910):
+- The session it replaces is T = the latest committed `InternalLogin`'s term, and login first waits for that login
+  to apply on the leader. The new session's term is above every session, fence and aborted login the leader
+  knows of (replicated state, never a local counter): T+1 unless a login was aborted or left unfinished.
 - `dLSN` is the last durable dLSN, `rs_commit_lsn`: every member holds it or will catch up to it, and the client's
   next write takes `dLSN + 1`.
 - `members` are the RAFT voters' ids, with `addr` empty: HomeBlocks doesn't know the CRAFT client endpoints, so the
@@ -134,12 +135,40 @@ As implemented (S7 PR 9, SDSTOR-22893):
   `max_tx` = `craft_max_io_len_mb`).
 - Before the group is ready for traffic (right after an election) login fails `OFFLINE`, as on a restart that is
   still rebuilding; retry.
-- Where this departs from [resync.md](resync.md) §4.6 (in #198): no unfenced pre-sync phase (the fenced poll runs first);
-  a slot left unresolved or a step that fails fails the login and the client retries, instead of repeating the
-  final round and then proposing `LoginAborted`; no `aborted_upto` in the term; the quiesce is in memory and lifts
-  when the next `InternalLogin` applies, not on a committed abort; no login deadline, and logins are serialized per
-  leader only (by the watermark mutex). `LoginAborted`, the `NOT_LEADER` error in place of the redirect, the busy
-  status and the deadline are S7 PR 10; logout is PR 11.
+- A login that fails after its poll proposes `LoginAborted` for its term, which lifts its fence everywhere: the old
+  session writes again. A new leader does the same for a login another leader left unfinished, after polling every
+  member (not just a majority). An abort that doesn't commit is retried by HomeBlocks' 1 s timer, every 30 s while a
+  voter doesn't reply. A login's `SyncRSCommitLSN` carries the login's term, so one that commits behind its abort is
+  rejected. The fence is persisted, and lifts only through that or the login's `InternalLogin`.
+- One login at a time on a leader: a second fails `std::errc::device_or_resource_busy` at once; retry.
+- `craft_login_timeout_ms` (default 30 s) bounds the waits that have no deadline of their own (the watermark lock,
+  the drain of the replaced session's writes, the wait for a committed login to apply) and the login's proposals,
+  even with `craft_raft_propose_timeout_ms` 0; past it login fails `timed_out`, aborting its term if it had polled.
+- While a login's fence is up, the old session's writes get `STALE_TERM`. craft_client today treats that as
+  "deposed" and surfaces it to its caller; automatic re-login on `STALE_TERM` is deferred there
+  (craft_client docs/transport.md). So a login attempt, even one that aborts, ends the owner's session as far as the
+  client knows; once `LoginAborted` has lifted the fence, the old session's term is admitted again, but the owner only
+  benefits if it keeps going: its own re-login (or, once craft_client does it, the automatic one) succeeds.
+- Where this still departs from [resync.md](resync.md) §4.6 (in #198): no unfenced pre-sync phase (the fenced poll
+  runs first), and a failed final round fails the login (the client retries) rather than being repeated. A
+  follower answers with the `term = 0` redirect, not a `NOT_LEADER` error (C1, dropped). Logout is PR 11.
+- A poll isn't tied to its leader's RAFT term: a poll from a leader that has since crashed, delivered after the next
+  leader's cleanup looked, fences its member with nobody left to abort it, until the next login. A login whose own
+  `LoginAborted` didn't commit keeps retrying it, as a follower too (the proposal is forwarded), until that abort
+  commits or a session at or above its term is installed.
+- Nor is an abort: a former leader proposes only its own login's abort, and a cleanup rechecks leadership right before
+  proposing, but leadership can still move between that check and the append, and `propose()` then forwards it. It
+  could end a login the new leader has just fenced; that login fails and the client retries.
+- Where this differs from the S7 handoff's PR 10 notes:
+  - the fence is persisted (`CraftDurableState` v4), where the handoff left the quiesce in memory: §4.6 I8 needs a
+    restart not to lift it;
+  - there is no quiesce timeout: only a committed `InternalLogin` or `LoginAborted` lifts the fence;
+  - the deadline ends a wait by completing it, not by destroying its coroutine frame (that races a release in
+    `drain_writes()`);
+  - busy is `std::errc::device_or_resource_busy`; craft_client's wire has no busy status yet, so a CRAFT server maps it
+    to the closest one until it does.
+- The CRAFT-Design wiki's "a failed login never wedges the owner" no longer holds: a fenced write gets `STALE_TERM`,
+  which craft_client surfaces as "deposed" (above); the wiki now says so.
 
 ---
 

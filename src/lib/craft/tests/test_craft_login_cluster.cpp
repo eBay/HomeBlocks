@@ -142,6 +142,8 @@ public:
     }
 
     Member& operator[](uint32_t i) { return members_[i]; }
+    bool fail_fetches{false}; // a pre-resolution broadcast gets no answer
+    bool fail_polls{false};   // a GetRSCommitLSN broadcast fails
     CraftReplDev& dev(uint32_t i) { return *members_[i].dev; }
 
     void down(uint32_t i) { members_[i].up = false; }
@@ -191,6 +193,20 @@ public:
     }
 
     auto login(uint32_t i, uint64_t client_token) { return homeblocks::detail::sync_get(dev(i).login(client_token)); }
+    // A client write that must be admitted, or refused STALE_TERM.
+    bool admitted(uint32_t i, int64_t dlsn, uint64_t term) {
+        auto r = homeblocks::detail::sync_get(dev(i).write(craft::client_hdr{term, -1, -1}, dlsn,
+                                                           static_cast< uint64_t >(dlsn) * k_page_size, k_page_size,
+                                                           sisl::sg_list{}));
+        return r.has_value();
+    }
+    // Leadership moves to member i.
+    void elect(uint32_t i) {
+        for (uint32_t j = 0; j < k_members; ++j) {
+            members_[j].proposer.leader = j == i;
+            members_[j].proposer.leader_hint = test_member_id(i);
+        }
+    }
 
 private:
     void commit_on(uint32_t j, int64_t raft_idx, std::vector< uint8_t > const& header,
@@ -218,6 +234,7 @@ async_result< std::vector< JournalSlot > > ClusterFetcher::fetch_data(const std:
 async_result< std::vector< QuorumSlotResponse > > ClusterFetcher::fetch_from_quorum(std::vector< int64_t > lsns,
                                                                                     uint32_t) {
     std::vector< QuorumSlotResponse > out;
+    if (cluster_.fail_fetches) co_return out; // nobody answers
     for (uint32_t j = 0; j < k_members; ++j) {
         if (j == self_ || !cluster_[j].up) continue;
         auto r = co_await cluster_.dev(j).fetch_data(lsns);
@@ -229,6 +246,7 @@ async_result< std::vector< QuorumSlotResponse > > ClusterFetcher::fetch_from_quo
 async_result< std::vector< QuorumLsnResponse > > ClusterFetcher::poll_quorum_lsns(uint64_t term, bool is_login,
                                                                                   uint32_t) {
     std::vector< QuorumLsnResponse > out;
+    if (cluster_.fail_polls) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
     for (uint32_t j = 0; j < k_members; ++j) {
         if (j == self_ || !cluster_[j].up) continue;
         auto r = co_await cluster_.dev(j).get_rs_commit_lsn(term, is_login);
@@ -305,7 +323,9 @@ TEST_F(CraftLoginClusterTest, LoginSucceedsWithOneMemberDown) {
     cluster_.expect_converged({0, 1, 2}, /*dlsn=*/4, /*term=*/1);
 }
 
-// The leader alone is no quorum: the poll fails, nothing is proposed, and the session stays.
+// The leader alone is no quorum: the poll fails, and the session stays. The poll fenced the leader itself, so it
+// proposes LoginAborted, and nothing else. (This mock commits it at once; a real group commits it once a quorum is
+// back, the trade-off resync.md Case 5 accepts.)
 TEST_F(CraftLoginClusterTest, LoginFailsNoQuorumWithTwoMembersDown) {
     for (auto i : {0u, 1u, 2u})
         cluster_.write(i, 0, /*lba=*/0);
@@ -316,8 +336,11 @@ TEST_F(CraftLoginClusterTest, LoginFailsNoQuorumWithTwoMembersDown) {
 
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), no_quorum());
-    EXPECT_TRUE(cluster_[0].proposer.proposed.empty());
+    ASSERT_EQ(cluster_[0].proposer.proposed.size(), 1u);
+    EXPECT_EQ(reinterpret_cast< CraftEntryHeader const* >(cluster_[0].proposer.proposed[0].first.data())->type,
+              CraftEntryType::LoginAborted);
     EXPECT_EQ(cluster_.dev(0).term(), 0u);
+    EXPECT_TRUE(cluster_.admitted(0, /*dlsn=*/1, /*term=*/0)) << "the leader's own fence lifted";
 }
 
 // Member 2 acked 4..6 for the old session but was down for the login, so the watermark (3) doesn't cover them. When
@@ -363,6 +386,119 @@ TEST_F(CraftLoginClusterTest, ASecondLoginConvergesAgain) {
     EXPECT_EQ(r->term, 2u);
     EXPECT_EQ(r->dLSN, 2);
     cluster_.expect_converged({0, 1, 2}, /*dlsn=*/2, /*term=*/2);
+}
+
+// A login that gives up after its poll (here: no member answers its pre-resolution fetch) commits LoginAborted: every
+// member lifts the fence, and the old session writes again. The next login goes above the aborted term and converges.
+TEST_F(CraftLoginClusterTest, AnAbortedLoginLiftsTheFenceEverywhere) {
+    for (int64_t l : {0, 1})
+        cluster_.write(0, l, /*lba=*/l);
+    for (auto i : {1u, 2u})
+        for (int64_t l : {0, 1, 2})
+            cluster_.write(i, l, /*lba=*/l); // the leader must fetch 2
+    cluster_.fail_fetches = true;
+
+    auto r = cluster_.login(0, /*client_token=*/42);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::NO_QUORUM));
+    for (auto i : {0u, 1u, 2u}) {
+        SCOPED_TRACE("member " + std::to_string(i));
+        EXPECT_EQ(cluster_.dev(i).term(), 0u);
+        EXPECT_TRUE(cluster_.admitted(i, /*dlsn=*/3, /*term=*/0)) << "the old session is admitted again";
+    }
+
+    cluster_.fail_fetches = false;
+    auto again = cluster_.login(0, /*client_token=*/43);
+    ASSERT_TRUE(again.has_value()) << again.error().message();
+    EXPECT_EQ(again->term, 2u) << "above the aborted term 1";
+    cluster_.expect_converged({0, 1, 2}, /*dlsn=*/3, /*term=*/2);
+}
+
+// The leader fences every member for a login, then "crashes" before committing anything. The old session is refused
+// everywhere until the new leader, once elected, finds the fence above the session and commits LoginAborted for it.
+TEST_F(CraftLoginClusterTest, ANewLeaderEndsALoginTheOldOneLeftUnfinished) {
+    for (auto i : {0u, 1u, 2u})
+        cluster_.write(i, 0, /*lba=*/0);
+    for (auto i : {0u, 1u, 2u})
+        ASSERT_TRUE(
+            homeblocks::detail::sync_get(cluster_.dev(i).get_rs_commit_lsn(/*term=*/1, /*is_login=*/true)).has_value());
+    for (auto i : {0u, 1u, 2u})
+        EXPECT_FALSE(cluster_.admitted(i, /*dlsn=*/1, /*term=*/0)) << "member " << i << " is fenced";
+
+    cluster_.elect(1);
+    cluster_.dev(1).on_become_leader();
+
+    for (auto i : {0u, 1u, 2u}) {
+        SCOPED_TRACE("member " + std::to_string(i));
+        EXPECT_EQ(cluster_.dev(i).term(), 0u);
+        EXPECT_TRUE(cluster_.admitted(i, /*dlsn=*/1, /*term=*/0)) << "the fence lifted";
+    }
+    auto r = cluster_.login(1, /*client_token=*/42);
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->term, 2u);
+    cluster_.expect_converged({0, 1, 2}, /*dlsn=*/1, /*term=*/2);
+}
+
+// Two interrupted logins left the members fenced at different terms ({1, 2, 1}). The new leader aborts every one of
+// them, not only the highest: an abort lowers only its own term's fence.
+TEST_F(CraftLoginClusterTest, ANewLeaderEndsEveryUnfinishedLogin) {
+    for (auto i : {0u, 1u, 2u})
+        cluster_.write(i, 0, /*lba=*/0);
+    for (auto [i, fence] : {std::pair{0u, 1u}, std::pair{1u, 2u}, std::pair{2u, 1u}})
+        ASSERT_TRUE(
+            homeblocks::detail::sync_get(cluster_.dev(i).get_rs_commit_lsn(fence, /*is_login=*/true)).has_value());
+
+    cluster_.elect(0);
+    cluster_.dev(0).on_become_leader();
+
+    for (auto i : {0u, 1u, 2u}) {
+        SCOPED_TRACE("member " + std::to_string(i));
+        EXPECT_EQ(cluster_.dev(i).fence_term(), 0u);
+        EXPECT_TRUE(cluster_.admitted(i, /*dlsn=*/1, /*term=*/0));
+    }
+}
+
+// The new leader's cleanup can't poll at first: it stays pending, and HomeBlocks' timer retries it until it succeeds.
+TEST_F(CraftLoginClusterTest, ANewLeadersCleanupIsRetriedUntilItSucceeds) {
+    for (auto i : {0u, 1u, 2u})
+        ASSERT_TRUE(
+            homeblocks::detail::sync_get(cluster_.dev(i).get_rs_commit_lsn(/*term=*/1, /*is_login=*/true)).has_value());
+    cluster_.elect(1);
+    cluster_.fail_polls = true;
+
+    cluster_.dev(1).on_become_leader();
+    EXPECT_EQ(cluster_.dev(0).fence_term(), 1u) << "the poll failed: nothing aborted yet";
+
+    cluster_.fail_polls = false;
+    cluster_.dev(1).expire_overdue(); // the timer's retry
+
+    for (auto i : {0u, 1u, 2u})
+        EXPECT_EQ(cluster_.dev(i).fence_term(), 0u) << "member " << i;
+}
+
+// A member that misses the cleanup's poll may be fenced at a term no reply showed: the cleanup stays pending, and once
+// the member is back the retry finds and ends that fence too.
+TEST_F(CraftLoginClusterTest, ACleanupLooksAgainForAMemberThatDidntReply) {
+    for (auto [i, fence] : {std::pair{0u, 1u}, std::pair{1u, 1u}, std::pair{2u, 2u}})
+        ASSERT_TRUE(
+            homeblocks::detail::sync_get(cluster_.dev(i).get_rs_commit_lsn(fence, /*is_login=*/true)).has_value());
+    cluster_.elect(0);
+    cluster_.down(2);
+
+    cluster_.dev(0).on_become_leader();
+    EXPECT_EQ(cluster_.dev(0).fence_term(), 0u);
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 0u);
+
+    cluster_.up(2);
+    EXPECT_EQ(cluster_.dev(2).fence_term(), 2u) << "the replayed abort was term 1's";
+    cluster_.dev(0).expire_overdue();
+    EXPECT_EQ(cluster_.dev(2).fence_term(), 2u) << "backed off: a member didn't reply";
+    cluster_.dev(0).end_unfinished_login_backoff();
+    cluster_.dev(0).expire_overdue(); // the timer's retry
+
+    EXPECT_EQ(cluster_.dev(2).fence_term(), 0u);
+    EXPECT_TRUE(cluster_.admitted(2, /*dlsn=*/0, /*term=*/0));
 }
 
 // A follower answers with a redirect to the leader.

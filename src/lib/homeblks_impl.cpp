@@ -676,6 +676,11 @@ sisl::async::task< void > HomeBlocksImpl::reattach_craft_volume(volume_handle vo
         RELEASE_ASSERT(false, "CRAFT volume {}: its reattach threw: {}", vol->id_str(), e.what());
     } catch (...) { RELEASE_ASSERT(false, "CRAFT volume {}: its reattach threw", vol->id_str()); }
     if (!r) { COUNTER_INCREMENT(metrics_, craft_recoveries_failed, 1); }
+    // A leadership notice that came while the device was being reattached found no device and was dropped: if this
+    // member leads, end any login the previous leader left unfinished now (it checks leadership itself).
+    if (r) {
+        if (auto const dev = vol->craft_dev_ref()) { dev->on_become_leader(); }
+    }
     end_craft_reattach();
 }
 

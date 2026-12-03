@@ -107,9 +107,10 @@ protected:
         journal_->slots[lsn] = JournalSlot{.lsn = lsn, .all_zeros = all_zeros, .lba_off_bytes = lba, .len_bytes = len};
     }
 
-    // A login poll at term: quiesces this member's writes at or below it.
+    // A login poll replacing session `term` (the poll carries the new term, term + 1): quiesces this member's writes at
+    // or below it.
     auto do_quiesce(uint64_t term) {
-        return homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(term, /*is_login=*/true));
+        return homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(term + 1, /*is_login=*/true));
     }
     // A one-block all_zeros write at dlsn (no payload needed).
     auto do_write(int64_t dlsn, uint64_t term) {

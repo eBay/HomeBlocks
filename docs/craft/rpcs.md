@@ -202,8 +202,13 @@ HomeBlocks handler: `CraftReplDev::logout()`
 
 ```
 Request:  { term: uint64, is_login: bool }
-Response: { term: uint64, commit_lsn: int64, last_append_lsn: int64 }
+Response: { term: uint64, commit_lsn: int64, last_append_lsn: int64, fence_term: uint64 }
 ```
+
+`fence_term` is the peer's login fence after the poll (a login poll at term N raises it to N, persisted before the
+reply). The leader counts a peer toward a login's quorum only if it is fenced at that login's term, and a peer fenced
+above it fails the login `STALE_TERM` (another leader's login, unfinished there); a new leader's cleanup reads it to
+find unfinished logins.
 
 Leader polls peers for their LSN state before a `SyncRSCommitLSN` proposal (login and on timeout).
 `is_login=true` makes the peer **quiesce prior-session writes** before reporting `last_append` (the
@@ -216,10 +221,18 @@ before the poll timeout (not just the first majority to reply), counting each me
 contiguity certificate that bounds the leader's hole-resolution window, seeds `all_committed_lsn`, and
 carries the reconfig promotion gate.
 
-The request's `term` is the current session term T. A login poll fences writes whose term is ≤ T: the
-request's term, not the peer's own, which may lag behind an `InternalLogin` it hasn't applied yet. The
-response's `term` is the peer's own session term, counting an `InternalLogin` it has committed but not yet
-applied; a responder already past T makes the leader abort the login with `STALE_TERM`. The leader counts itself locally rather than polling itself, but it quiesces its own
+A login poll's `term` is the new session's term N, above every session, fence and aborted login the leader
+knows of. The peer raises its fence to N, persisted before it replies (a restart doesn't lift it), and refuses
+writes below N from then on: the old session's, and the new one's too until its `InternalLogin` applies there.
+The fence is the request's term, not the peer's own, which may lag behind an `InternalLogin` it hasn't applied
+yet. A poll at or below the peer's fence or an aborted term leaves it unchanged: after `LoginAborted` lowered it,
+a delayed poll for that login must not raise it again. The fence lifts only through a committed outcome: the
+login's `InternalLogin` (the session reaches N), or its `LoginAborted` (lowered back to the session).
+
+The response's `term` is the peer's own session term, counting an `InternalLogin` it has committed but not yet
+applied; a responder already past the replaced session T makes the leader abort the login with `STALE_TERM`.
+It also reports the peer's fence term: a responder fenced above N (another leader's login, unfinished there)
+fails the login with `STALE_TERM`, and the retry goes above that fence. One not fenced at N doesn't count. The leader counts itself locally rather than polling itself, but it quiesces its own
 prior-session writes the same way before reading its own LSNs: otherwise an old write acked by the leader and
 a member the poll missed could land above the watermark, and `InternalLogin` would truncate it. The leader
 identifies each responder by the connection it sent the request on, so the response carries no peer id.
@@ -265,10 +278,17 @@ Dispatched by: `CraftConnector` (inter-node channel, non-RAFT)
 
 ```
 RAFT entry payload: { version: uint8, rs_commit_lsn: int64, client_token: uint64, term: uint64, empty_slots: [int64] }
+                    then, for a login's Sync only (version 2): { login_term: uint64 }
 ```
 
 `term` is the session the entry was proposed in: the caller's session for a background or Resolve round, the
 session being replaced for a login's. A replica rejects a key of another `version` rather than misreading it.
+
+A login's Sync is version 2 and carries `login_term`, the new term of the login that proposed it; any other Sync is
+version 1, without it. At commit, a Sync whose `login_term` is at or below `aborted_upto` (a `LoginAborted` for that
+login, or a later one, committed ahead of it) is rejected `STALE_TERM`. That's needed because the Sync can be
+forwarded or delayed and commit behind its login's abort, which re-admitted the old session: its `Empty` verdicts rest
+on the fence the abort lifted and would void writes acked since, and its `term` (the old session's) can't tell.
 
 Proposed by the leader via `CraftReplDev::append()` — triggered by login, the watchdog, the periodic
 checkpoint, or the client-requested **Resolve** RPC (#5). **Before proposing**, the leader resolves
@@ -336,6 +356,25 @@ Two entries are turned away, each decided in log order so every replica agrees:
   leader can have moved the watermark (a leadership change mid-login), the session would start below
   committed slots, and logins' watermarks must never decrease (#8 relies on it). It doesn't fence the old
   session it no longer replaces, and its proposer gets `NO_QUORUM`.
+
+An `InternalLogin` whose term a committed `LoginAborted` ended is rejected at commit with `STALE_TERM`: an abort is
+final for its term.
+
+---
+
+### 10a. LoginAborted (RAFT proposal, from leader)
+
+```
+RAFT entry payload: { version: uint8, client_token: uint64, term: uint64 }
+```
+
+Ends a login that won't install its session (resync.md §4.6, "Abort"). Proposed by the login's leader when it
+gives up after its poll (no poll quorum, an unresolved slot, a failed Sync or install, its deadline), and by a
+newly elected leader that finds a fence above its session (a login another leader left unfinished). When it
+commits, in log order, each replica records `term` as aborted (`aborted_upto`, persisted: no login takes it again)
+and, if its fence is `term`, lowers the fence back to its session, which re-admits the old session. A newer
+login's fence is left alone. An entry committed behind its login's `InternalLogin` (or a newer one) is ignored,
+and its proposer gets `STALE_TERM`: RAFT orders the two, and exactly one outcome wins per term.
 
 ---
 

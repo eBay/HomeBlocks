@@ -1892,7 +1892,7 @@ TEST_F(CraftAppendTest, WriteQuiescedBeforeItsAckIsNotAcked) {
     ASSERT_TRUE(do_write(0, 0).has_value());
     ASSERT_TRUE(do_write(2, 0).has_value());
     fetcher_.on_fetch = [this] {
-        ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/true)).has_value());
+        ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/1, /*is_login=*/true)).has_value());
     };
 
     auto w = do_write(3, 0, /*commit_lsn=*/2);
@@ -2025,8 +2025,9 @@ protected:
         case Fence::quiesce:
         case Fence::plain_poll:
             ASSERT_TRUE(homeblocks::detail::sync_get(
-                            dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/GetParam().fence == Fence::quiesce))
+                            dev_->get_rs_commit_lsn(/*term=*/1, /*is_login=*/GetParam().fence == Fence::quiesce))
                             .has_value());
+            if (GetParam().fence == Fence::quiesce) { ASSERT_EQ(dev_->fence_term(), 1u); }
             break;
         }
     }

@@ -15,6 +15,7 @@
 #pragma once
 
 #include <functional>
+#include <stdexcept>
 #include <optional>
 #include <utility>
 
@@ -69,7 +70,11 @@ public:
     bool is_leader() const override { return leader; }
     bool ready{true}; // is_ready_for_traffic()
     craft::peer_id_t leader_hint{};
-    bool is_ready_for_traffic() const override { return ready; }
+    mutable std::function< void() > on_ready_check; // runs inside is_ready_for_traffic(), to act at that point
+    bool is_ready_for_traffic() const override {
+        if (on_ready_check) on_ready_check();
+        return ready;
+    }
     craft::peer_id_t leader_id() const override { return leader ? self : leader_hint; }
     craft::peer_id_t my_id() const override { return self; }
     // Voters are test_member_id(0..members-1); members = 0 is an unknown membership. Any other id is a learner.
@@ -80,8 +85,13 @@ public:
         return ids;
     }
 
-    async_status propose(sisl::blob header, sisl::blob key) override {
+    std::optional< std::chrono::steady_clock::time_point > last_deadline; // the deadline the last proposal was given
+    bool throw_on_propose{false}; // a proposal that throws, as an allocation failure would
+    async_status propose(sisl::blob header, sisl::blob key,
+                         std::optional< std::chrono::steady_clock::time_point > deadline = std::nullopt) override {
+        last_deadline = deadline;
         if (on_propose) on_propose();
+        if (throw_on_propose) throw std::runtime_error("propose threw");
         if (fail) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
         proposed.emplace_back(std::vector< uint8_t >(header.cbytes(), header.cbytes() + header.size()),
                               std::vector< uint8_t >(key.cbytes(), key.cbytes() + key.size()));
@@ -107,6 +117,7 @@ struct ProposedSync {
     uint64_t client_token;
     uint64_t term;
     std::vector< int64_t > empty_slots;
+    uint64_t login_term{0}; // a login's Sync: its own term
 };
 
 // A header or key that doesn't parse fails the test, so an assertion on what it returns ({rs_commit_lsn = -1, no Empty
@@ -124,7 +135,7 @@ inline ProposedSync decode(std::pair< std::vector< uint8_t >, std::vector< uint8
                       << " bytes)";
         return {type, -1, 0, 0, {}};
     }
-    return {type, sync->rs_commit_lsn, sync->client_token, sync->term, std::move(sync->empty_slots)};
+    return {type, sync->rs_commit_lsn, sync->client_token, sync->term, std::move(sync->empty_slots), sync->login_term};
 }
 
 // In-memory CraftStateStore. Keeps the last image persisted and hands it back through the real codec on load(), so

@@ -42,13 +42,18 @@
 //     of the login sequence; applied by every replica. All subsequent IO with a
 //     mismatched term is rejected STALE_TERM.
 //
+//   LoginAborted — ends a login that won't install its session: lifts that login's
+//     fence (the old session is admitted again) and makes its term final, so a late
+//     InternalLogin for it is ignored. Proposed by the login's leader when it gives up,
+//     or by a new leader that finds a login unfinished; applied by every replica.
+//
 //   CreateVolume — the partition's first entry: proposed by the member that formed
 //     the RAFT group; every member creates its local volume when it commits.
 //     Applied by the volume layer (the partition has no CraftReplDev before it).
 //
 // Wire layout:
 //   header blob → CraftEntryHeader  (type, request id)
-//   key blob    → SyncRSCommitLSNPayload | InternalLoginPayload | CreateVolumeHeader
+//   key blob    → SyncRSCommitLSNPayload | InternalLoginPayload | CreateVolumeHeader | LoginAbortedPayload
 //
 // Proposed through repl_dev::propose() as one message, the header followed by the key, which every member receives
 // as the header with an empty key: split_craft_message() splits it again.
@@ -62,15 +67,16 @@
 // are fixed (append new types, never reorder them), and the request id. All of these are persisted in the
 // RAFT log: a layout change is a format change.
 //
-// Parsing: parse_sync_rs_commit_lsn, parse_internal_login and parse_create_volume
+// Parsing: parse_sync_rs_commit_lsn, parse_internal_login, parse_create_volume and parse_login_aborted
 // below, which validate the persisted key before trusting it.
 
 namespace homeblocks {
 
-ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN, InternalLogin, CreateVolume);
+ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN, InternalLogin, CreateVolume, LoginAborted);
 static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogin) == 1 &&
-                  static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2,
+                  static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2 &&
+                  static_cast< uint8_t >(CraftEntryType::LoginAborted) == 3,
               "CraftEntryType values are persisted in the RAFT log: append new types, never reorder them");
 
 // ─── header blob ─────────────────────────────────────────────────────────────
@@ -124,8 +130,13 @@ inline std::pair< sisl::blob, sisl::blob > split_craft_message(sisl::blob const&
 // Fixed prefix. Immediately followed by num_empty_slots × int64_t. `version` comes first, as in InternalLoginPayload.
 // term is the session the entry was proposed in: one that commits behind a newer InternalLogin is rejected.
 #pragma pack(push, 1)
+// Version 2 adds a trailer after the Empty slots: the login attempt's term (uint64_t), for a login's Sync. It's needed
+// because a login's Sync can be forwarded or delayed and commit behind that login's LoginAborted, which re-admitted the
+// old session: its Empty verdicts would then void writes acked after the abort, and the session term it also carries
+// (the old one's) can't tell. A Sync that isn't a login's is written as version 1, because it has no login to check.
 struct SyncRSCommitLSNPayload {
     static constexpr uint8_t VERSION{1};
+    static constexpr uint8_t VERSION_LOGIN{2};
     uint8_t version;
     int64_t rs_commit_lsn;
     uint64_t client_token;
@@ -143,6 +154,17 @@ struct InternalLoginPayload {
     uint64_t client_token;
     uint64_t term;
     int64_t rs_commit_lsn;
+};
+
+// ─── key blob: LoginAborted ───────────────────────────────────────────────────
+
+// `version` comes first, as in InternalLoginPayload. term is the aborted login's (new) session term; client_token is
+// the client that asked for it, for the log.
+struct LoginAbortedPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint64_t client_token;
+    uint64_t term;
 };
 
 // ─── key blob: CreateVolume ───────────────────────────────────────────────────
@@ -164,6 +186,10 @@ static_assert(sizeof(boost::uuids::uuid) == 16, "CreateVolumeHeader persists a v
 static_assert(sizeof(SyncRSCommitLSNPayload) == 1 + 3 * sizeof(uint64_t) + sizeof(uint32_t),
               "SyncRSCommitLSNPayload must stay packed");
 static_assert(sizeof(InternalLoginPayload) == 1 + 3 * sizeof(uint64_t), "InternalLoginPayload must stay packed");
+static_assert(sizeof(LoginAbortedPayload) == 1 + 2 * sizeof(uint64_t), "LoginAbortedPayload must stay packed");
+static_assert(offsetof(LoginAbortedPayload, version) == 0 && offsetof(LoginAbortedPayload, client_token) == 1 &&
+                  offsetof(LoginAbortedPayload, term) == 9,
+              "LoginAbortedPayload's fields are persisted in this order: reordering them is a format change");
 static_assert(sizeof(CreateVolumeHeader) ==
                   1 + sizeof(boost::uuids::uuid) + sizeof(uint64_t) + sizeof(uint32_t) + 2 * sizeof(uint16_t),
               "CreateVolumeHeader must stay packed");
@@ -183,26 +209,31 @@ static_assert(offsetof(CreateVolumeHeader, version) == 0 && offsetof(CreateVolum
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
-inline size_t sync_rs_commit_lsn_key_size(size_t num_empty) {
-    return sizeof(SyncRSCommitLSNPayload) + num_empty * sizeof(int64_t);
+inline size_t sync_rs_commit_lsn_key_size(size_t num_empty, bool login = false) {
+    return sizeof(SyncRSCommitLSNPayload) + num_empty * sizeof(int64_t) + (login ? sizeof(uint64_t) : 0);
 }
 
-// Writes the fixed payload followed by a packed int64_t array into buf. Caller must size buf via
-// sync_rs_commit_lsn_key_size(empty_slots.size()) first.
+// Writes the fixed payload followed by a packed int64_t array into buf, and for a login's Sync (login_term != 0) the
+// login's term after it. Caller must size buf via sync_rs_commit_lsn_key_size(empty_slots.size(), login_term != 0)
+// first.
 inline void serialize_sync_rs_commit_lsn(uint8_t* buf, int64_t rs_commit_lsn, uint64_t client_token, uint64_t term,
-                                         const std::vector< int64_t >& empty_slots) {
+                                         const std::vector< int64_t >& empty_slots, uint64_t login_term = 0) {
     // Zero the whole fixed prefix first so that any padding, which rides along as part of the persisted/replicated
     // entry, doesn't leak prior buffer contents or make equivalent entries byte-different.
     std::memset(buf, 0, sizeof(SyncRSCommitLSNPayload));
 
     auto* p = reinterpret_cast< SyncRSCommitLSNPayload* >(buf);
-    p->version = SyncRSCommitLSNPayload::VERSION;
+    p->version = login_term != 0 ? SyncRSCommitLSNPayload::VERSION_LOGIN : SyncRSCommitLSNPayload::VERSION;
     p->rs_commit_lsn = rs_commit_lsn;
     p->client_token = client_token;
     p->term = term;
     p->num_empty_slots = static_cast< uint32_t >(empty_slots.size());
     // empty_slots.data() may be null when empty; memcpy(dest, nullptr, 0) is UB regardless of count.
     if (!empty_slots.empty()) { std::memcpy(p + 1, empty_slots.data(), empty_slots.size() * sizeof(int64_t)); }
+    if (login_term != 0) {
+        std::memcpy(buf + sizeof(SyncRSCommitLSNPayload) + empty_slots.size() * sizeof(int64_t), &login_term,
+                    sizeof(login_term));
+    }
 }
 
 // A parsed SyncRSCommitLSN: the payload's fields, unpacked, and its Empty verdicts.
@@ -211,6 +242,7 @@ struct SyncRSCommitLSNEntry {
     uint64_t client_token;
     uint64_t term;
     std::vector< int64_t > empty_slots;
+    uint64_t login_term{0}; // the login attempt's term, for a login's Sync; 0 otherwise
 };
 
 // `key` is persisted RAFT log data replayed on apply -- a truncated or corrupt entry must not be trusted, so its
@@ -221,16 +253,22 @@ inline std::optional< SyncRSCommitLSNEntry > parse_sync_rs_commit_lsn(sisl::blob
     if (key.size() < sizeof(SyncRSCommitLSNPayload)) { return std::nullopt; }
     SyncRSCommitLSNPayload p;
     std::memcpy(&p, key.cbytes(), sizeof(p));
-    if (p.version != SyncRSCommitLSNPayload::VERSION || p.rs_commit_lsn < -1) { return std::nullopt; }
+    bool const login = p.version == SyncRSCommitLSNPayload::VERSION_LOGIN;
+    if ((p.version != SyncRSCommitLSNPayload::VERSION && !login) || p.rs_commit_lsn < -1) { return std::nullopt; }
     // The size needs to match exactly. This restriction can be lifted later
-    if (key.size() != sync_rs_commit_lsn_key_size(p.num_empty_slots)) { return std::nullopt; }
+    if (key.size() != sync_rs_commit_lsn_key_size(p.num_empty_slots, login)) { return std::nullopt; }
 
     // Copied rather than cast: the slots follow an odd-sized prefix, so they aren't int64_t-aligned.
     std::vector< int64_t > empty_slots(p.num_empty_slots);
     if (!empty_slots.empty()) {
         std::memcpy(empty_slots.data(), key.cbytes() + sizeof(p), empty_slots.size() * sizeof(int64_t));
     }
-    return SyncRSCommitLSNEntry{p.rs_commit_lsn, p.client_token, p.term, std::move(empty_slots)};
+    uint64_t login_term = 0;
+    if (login) {
+        std::memcpy(&login_term, key.cbytes() + sizeof(p) + empty_slots.size() * sizeof(int64_t), sizeof(login_term));
+        if (login_term == 0) { return std::nullopt; } // version 2 is a login's
+    }
+    return SyncRSCommitLSNEntry{p.rs_commit_lsn, p.client_token, p.term, std::move(empty_slots), login_term};
 }
 
 // Writes an InternalLogin key into buf, which must hold sizeof(InternalLoginPayload) bytes.
@@ -257,6 +295,29 @@ inline std::optional< InternalLoginEntry > parse_internal_login(sisl::blob const
     std::memcpy(&p, key.cbytes(), sizeof(p));
     if (p.version != InternalLoginPayload::VERSION || p.rs_commit_lsn < -1) { return std::nullopt; }
     return InternalLoginEntry{p.client_token, p.term, p.rs_commit_lsn};
+}
+
+// Writes a LoginAborted key into buf, which must hold sizeof(LoginAbortedPayload) bytes.
+inline void serialize_login_aborted(uint8_t* buf, uint64_t client_token, uint64_t term) {
+    auto* p = reinterpret_cast< LoginAbortedPayload* >(buf);
+    p->version = LoginAbortedPayload::VERSION;
+    p->client_token = client_token;
+    p->term = term;
+}
+
+struct LoginAbortedEntry {
+    uint64_t client_token;
+    uint64_t term;
+};
+
+// `key` is persisted RAFT log data, as for parse_internal_login. Returns std::nullopt if its size or version is wrong,
+// or its term is 0 (no login has term 0).
+inline std::optional< LoginAbortedEntry > parse_login_aborted(sisl::blob const& key) {
+    if (key.size() != sizeof(LoginAbortedPayload)) { return std::nullopt; }
+    LoginAbortedPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    if (p.version != LoginAbortedPayload::VERSION || p.term == 0) { return std::nullopt; }
+    return LoginAbortedEntry{p.client_token, p.term};
 }
 
 inline size_t create_volume_key_size(size_t num_members, size_t name_len) {

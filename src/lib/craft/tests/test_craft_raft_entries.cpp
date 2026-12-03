@@ -238,9 +238,10 @@ std::vector< uint8_t > make_header(CraftEntryType type) {
 
 // term is the session the Sync was proposed in: the initial session unless a test logs in ahead of it.
 std::vector< uint8_t > make_sync_rs_commit_lsn_key(int64_t rs_commit_lsn, uint64_t client_token,
-                                                   const std::vector< int64_t >& empty_slots, uint64_t term = 0) {
-    std::vector< uint8_t > buf(sync_rs_commit_lsn_key_size(empty_slots.size()));
-    serialize_sync_rs_commit_lsn(buf.data(), rs_commit_lsn, client_token, term, empty_slots);
+                                                   const std::vector< int64_t >& empty_slots, uint64_t term = 0,
+                                                   uint64_t login_term = 0) {
+    std::vector< uint8_t > buf(sync_rs_commit_lsn_key_size(empty_slots.size(), login_term != 0));
+    serialize_sync_rs_commit_lsn(buf.data(), rs_commit_lsn, client_token, term, empty_slots, login_term);
     return buf;
 }
 
@@ -1304,6 +1305,48 @@ TEST_F(CraftRaftEntriesTest, SyncFromAReplacedSessionIsRejected) {
     EXPECT_EQ(dev_->term(), 1u);
 }
 
+// A login's Sync forwarded before its leader gave up commits behind the LoginAborted for its term: the abort
+// re-admitted the old session, whose Sync term the stale one carries too, and a write acknowledged after the abort
+// would be voided by its Empty verdicts. The login term it carries rejects it.
+TEST_F(CraftRaftEntriesTest, ALoginsSyncBehindItsAbortIsRejected) {
+    dev_->seed_lsns(2, {});
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/1, /*is_login=*/true)).has_value());
+    auto abort_hdr = make_header(CraftEntryType::LoginAborted);
+    std::vector< uint8_t > abort_key(sizeof(LoginAbortedPayload));
+    serialize_login_aborted(abort_key.data(), /*client_token=*/0, /*term=*/1);
+    dev_->raft_listener().on_commit(1, as_blob(abort_hdr), as_blob(abort_key), {}, {});
+    ASSERT_EQ(dev_->fence_term(), 0u) << "the old session is admitted again";
+    auto sync_hdr = make_header(CraftEntryType::SyncRSCommitLSN);
+    auto stale = make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/3, /*client_token=*/42, {3}, /*term=*/0,
+                                             /*login_term=*/1);
+    auto const ctx = make_test_proposal_ctx();
+
+    dev_->raft_listener().on_commit(2, as_blob(sync_hdr), as_blob(stale), {}, ctx);
+
+    auto const outcome = take_test_proposal_outcome(ctx);
+    ASSERT_TRUE(outcome.has_value());
+    ASSERT_FALSE(outcome->has_value());
+    EXPECT_EQ(outcome->error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    EXPECT_FALSE(dev_->is_empty_slot(3)) << "its verdict wasn't applied";
+    EXPECT_EQ(dev_->last_append_lsn(), 2);
+}
+
+// A login's Sync for a term not aborted applies as any Sync of its session does.
+TEST_F(CraftRaftEntriesTest, ALoginsSyncNotAbortedApplies) {
+    dev_->seed_lsns(2, {});
+    auto sync_hdr = make_header(CraftEntryType::SyncRSCommitLSN);
+    auto key = make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/3, /*client_token=*/42, {3}, /*term=*/0,
+                                           /*login_term=*/1);
+    auto const ctx = make_test_proposal_ctx();
+
+    dev_->raft_listener().on_commit(1, as_blob(sync_hdr), as_blob(key), {}, ctx);
+
+    auto const outcome = take_test_proposal_outcome(ctx);
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_TRUE(outcome->has_value());
+    EXPECT_TRUE(dev_->is_empty_slot(3));
+}
+
 // A Sync from the new session goes through.
 TEST_F(CraftRaftEntriesTest, SyncFromTheNewSessionInstalls) {
     dev_->seed_lsns(5, {});
@@ -1480,6 +1523,39 @@ TEST(SyncRSCommitLSNCodecTest, RoundTrip) {
     EXPECT_EQ(out->empty_slots, (std::vector< int64_t >{3, 7}));
 }
 
+// A login's Sync carries the login's own term after its slots (version 2); any other Sync is version 1, without it.
+TEST(SyncRSCommitLSNCodecTest, RoundTripsALoginsTerm) {
+    auto buf = make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/9, /*client_token=*/42, {3, 7}, /*term=*/5,
+                                           /*login_term=*/8);
+    EXPECT_EQ(reinterpret_cast< SyncRSCommitLSNPayload const* >(buf.data())->version,
+              SyncRSCommitLSNPayload::VERSION_LOGIN);
+    EXPECT_EQ(buf.size(), sync_rs_commit_lsn_key_size(2) + sizeof(uint64_t));
+
+    auto const out = parse_sync_rs_commit_lsn(as_blob(buf));
+
+    ASSERT_TRUE(out);
+    EXPECT_EQ(out->term, 5u);
+    EXPECT_EQ(out->empty_slots, (std::vector< int64_t >{3, 7}));
+    EXPECT_EQ(out->login_term, 8u);
+    auto v1 = make_sync_rs_commit_lsn_key(9, 42, {3, 7}, 5);
+    auto const plain = parse_sync_rs_commit_lsn(as_blob(v1));
+    ASSERT_TRUE(plain);
+    EXPECT_EQ(plain->login_term, 0u);
+}
+
+// Version 2 without its trailer, with a zero login term, or a version 1 key with one: none parses.
+TEST(SyncRSCommitLSNCodecTest, RejectsALoginsSyncMalformed) {
+    auto login = make_sync_rs_commit_lsn_key(9, 42, {3}, 5, /*login_term=*/8);
+    auto no_trailer = std::vector< uint8_t >(login.begin(), login.end() - sizeof(uint64_t));
+    EXPECT_FALSE(parse_sync_rs_commit_lsn(as_blob(no_trailer)));
+    auto zero = login;
+    std::memset(zero.data() + zero.size() - sizeof(uint64_t), 0, sizeof(uint64_t));
+    EXPECT_FALSE(parse_sync_rs_commit_lsn(as_blob(zero)));
+    auto v1_with_trailer = login;
+    reinterpret_cast< SyncRSCommitLSNPayload* >(v1_with_trailer.data())->version = SyncRSCommitLSNPayload::VERSION;
+    EXPECT_FALSE(parse_sync_rs_commit_lsn(as_blob(v1_with_trailer)));
+}
+
 TEST(SyncRSCommitLSNCodecTest, RoundTripsNoEmptySlots) {
     auto buf = make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/9, /*client_token=*/42, {}, /*term=*/5);
     auto const out = parse_sync_rs_commit_lsn(as_blob(buf));
@@ -1510,7 +1586,7 @@ TEST(SyncRSCommitLSNCodecTest, RejectsAWatermarkBelowMinusOne) {
 
 TEST(SyncRSCommitLSNCodecTest, RejectsAnotherVersion) {
     auto buf = make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/9, /*client_token=*/42, {7}, /*term=*/5);
-    for (int const version : {0, SyncRSCommitLSNPayload::VERSION + 1}) {
+    for (int const version : {0, SyncRSCommitLSNPayload::VERSION_LOGIN + 1}) {
         reinterpret_cast< SyncRSCommitLSNPayload* >(buf.data())->version = static_cast< uint8_t >(version);
         EXPECT_FALSE(parse_sync_rs_commit_lsn(as_blob(buf))) << "version " << version;
     }
@@ -2448,7 +2524,120 @@ status replace_on_delete(lba_t, lba_t, std::vector< homestore::blk_id >& freed) 
     return ok();
 }
 
+// ── LoginAborted (SDSTOR-22910) ──────────────────────────────────────────────
+
+std::vector< uint8_t > make_login_aborted_key(uint64_t client_token, uint64_t term) {
+    std::vector< uint8_t > buf(sizeof(LoginAbortedPayload));
+    serialize_login_aborted(buf.data(), client_token, term);
+    return buf;
+}
+
+TEST(LoginAbortedCodecTest, RoundTrip) {
+    auto buf = make_login_aborted_key(/*client_token=*/42, /*term=*/5);
+    EXPECT_EQ(buf[0], LoginAbortedPayload::VERSION);
+    auto const out = parse_login_aborted(as_blob(buf));
+    ASSERT_TRUE(out);
+    EXPECT_EQ(out->client_token, 42u);
+    EXPECT_EQ(out->term, 5u);
+}
+
+TEST(LoginAbortedCodecTest, RejectsAnotherSizeVersionOrTermZero) {
+    auto buf = make_login_aborted_key(/*client_token=*/42, /*term=*/5);
+    auto truncated = std::vector< uint8_t >(buf.begin(), buf.end() - 1);
+    EXPECT_FALSE(parse_login_aborted(as_blob(truncated)));
+    auto padded = buf;
+    padded.push_back(0);
+    EXPECT_FALSE(parse_login_aborted(as_blob(padded)));
+    auto other = buf;
+    other[0] = LoginAbortedPayload::VERSION + 1;
+    EXPECT_FALSE(parse_login_aborted(as_blob(other)));
+    auto zero = make_login_aborted_key(42, /*term=*/0);
+    EXPECT_FALSE(parse_login_aborted(as_blob(zero)));
+}
+
+// Committed, it ends its login: the term is final, and the fence that login raised here lifts. A newer login's fence
+// is left alone.
+TEST_F(CraftRaftEntriesTest, LoginAbortedLiftsOnlyItsOwnLoginsFence) {
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/2, /*is_login=*/true)).has_value());
+    commit(1, make_header(CraftEntryType::LoginAborted), make_login_aborted_key(7, /*term=*/1)); // an older login's
+    EXPECT_EQ(dev_->fence_term(), 2u);
+    EXPECT_EQ(dev_->aborted_upto(), 1u);
+
+    commit(2, make_header(CraftEntryType::LoginAborted), make_login_aborted_key(7, /*term=*/2));
+    EXPECT_EQ(dev_->fence_term(), 0u) << "back to the session";
+    EXPECT_EQ(dev_->aborted_upto(), 2u);
+
+    // D6: a delayed poll for the aborted login doesn't fence again.
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/2, /*is_login=*/true)).has_value());
+    EXPECT_EQ(dev_->fence_term(), 0u);
+}
+
+// An abort that commits behind its login's InternalLogin loses: the session is installed, and stays.
+TEST_F(CraftRaftEntriesTest, LoginAbortedBehindItsInternalLoginIsIgnored) {
+    commit(1, make_header(CraftEntryType::InternalLogin), make_internal_login_key(7, /*term=*/1, /*rs=*/-1));
+    commit(2, make_header(CraftEntryType::LoginAborted), make_login_aborted_key(7, /*term=*/1));
+    EXPECT_EQ(dev_->term(), 1u);
+    EXPECT_EQ(dev_->aborted_upto(), 0u);
+}
+
+// A repeated poll for the same login waits for the fence to be durable too: when the first poll's persist failed, it
+// fails the same way rather than counting as fenced.
+TEST_F(CraftRaftEntriesTest, ARepeatedPollWaitsForADurableFence) {
+    auto* store = with_store();
+    store->fail_persist = true;
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/3, /*is_login=*/true)).has_value());
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/3, /*is_login=*/true)).has_value())
+        << "the fence isn't durable yet";
+    store->fail_persist = false;
+    auto const r = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/3, /*is_login=*/true));
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(r->fence_term, 3u);
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->fence_term, 3u);
+}
+
+// The fence and aborted_upto survive a restart: a restart must not lift a fence, nor let a login reuse an aborted term.
+TEST_F(CraftRaftEntriesTest, TheFenceAndAbortsSurviveARestart) {
+    auto* store = with_store();
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/3, /*is_login=*/true)).has_value());
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->fence_term, 3u) << "persisted before the poll's reply";
+    commit(1, make_header(CraftEntryType::LoginAborted), make_login_aborted_key(7, /*term=*/2));
+    ASSERT_TRUE(store->saved);
+    auto image = *store->saved;
+    EXPECT_EQ(image.aborted_upto, 2u);
+
+    restart(image, {});
+
+    EXPECT_EQ(dev_->fence_term(), 3u);
+    EXPECT_EQ(dev_->aborted_upto(), 2u);
+}
+
 // ── codec ──
+
+// v4 carries the fence and aborted_upto; a v3 image (without them) still decodes, with both 0.
+TEST(CraftDurableStateCodec, CarriesTheFenceAndDecodesAV3Image) {
+    auto s = sample_state();
+    s.fence_term = 4;
+    s.aborted_upto = 3;
+    auto const v4 = encode_durable_state(s);
+    auto const d4 = decode_durable_state(v4.data(), v4.size());
+    ASSERT_TRUE(d4);
+    EXPECT_EQ(*d4, s);
+
+    // v3: the header without its last two fields, version 3.
+    constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
+    std::vector< uint8_t > v3(v4.begin(), v4.begin() + k_v3_header);
+    v3.insert(v3.end(), v4.begin() + k_v3_header + 2 * sizeof(uint64_t), v4.end());
+    uint32_t const three = 3;
+    std::memcpy(v3.data() + 8, &three, sizeof(three));
+    auto const d3 = decode_durable_state(v3.data(), v3.size());
+    ASSERT_TRUE(d3);
+    auto expected = s;
+    expected.fence_term = 0;
+    expected.aborted_upto = 0;
+    EXPECT_EQ(*d3, expected);
+}
 
 TEST(CraftDurableStateCodec, RoundTrips) {
     for (auto const& s : {sample_state(), CraftDurableState{}}) {

@@ -295,9 +295,11 @@ async_result< volume_handle > HomeBlocksImpl::create_craft_volume(volume_info in
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.erase(creating_vols_.find(id));
     }
-    // Failed, it leaves no replica here, while the group may live on (a create retried on a member without one): an
-    // election while it ran left leadership alone, so whether to hand it off is checked again.
-    if (!ret) on_craft_group_leader(id);
+    // An election while it ran was dropped (creating_vols_), so leadership is checked again either way, because each
+    // outcome has its own follow-up. Failed, it leaves no replica here while the group may live on (a create retried
+    // on a member without one): whether to hand leadership off. Succeeded, the replica is published: a login the
+    // previous leader left unfinished elsewhere must still be ended (CraftReplDev::on_become_leader()).
+    on_craft_group_leader(id);
     co_return ret;
 }
 
@@ -542,8 +544,9 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
             auto lg = std::scoped_lock(vol_lock_);
             creating_vols_.erase(creating_vols_.find(id));
         }
-        // Failed, it leaves no replica here: an election meanwhile left leadership alone, so it is checked again.
-        if (!st) on_craft_group_leader(id);
+        // An election meanwhile was dropped, so leadership is checked again whatever the outcome, because each needs
+        // its follow-up: failed, whether to hand leadership off; succeeded, the unfinished-login cleanup.
+        on_craft_group_leader(id);
     }
     dec_ref();
     if (!st) { LOGE("vol={} lsn={}: failed to create the volume locally: {}", vol_str, lsn, st.error().message()); }
@@ -779,7 +782,11 @@ void HomeBlocksImpl::hand_off_craft_leadership(volume_id_t const& id) {
         if (creating_vols_.contains(id)) { return forget(); }
         if (auto const it = vol_map_.find(id); it != vol_map_.end()) { vol = it->second; }
     }
-    if (vol && vol->serves_craft() && !is_restricted()) { return forget(); }
+    if (vol && vol->serves_craft() && !is_restricted()) {
+        // A login the previous leader left unfinished would keep the old session fenced: this leader ends it.
+        if (auto const dev = vol->craft_dev_ref()) { dev->on_become_leader(); }
+        return forget();
+    }
     auto const rd = homestore::hs()->repl_service().get_repl_dev(id);
     // Its stage before its RAFT server: once a destroyed group's reaper has run, the server is freed, and is_leader()
     // would read freed memory.

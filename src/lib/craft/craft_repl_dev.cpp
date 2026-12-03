@@ -708,14 +708,16 @@ public:
     // The entry carries a request id, under which the group's listener finds ctx when the entry commits here and
     // completes it with the apply's outcome. A leader without quorum would wait out the outage: expire_overdue()
     // completes it with timed_out instead, and the caller then resumes inside it.
-    async_status propose(sisl::blob header, sisl::blob key) override {
+    async_status propose(sisl::blob header, sisl::blob key,
+                         std::optional< std::chrono::steady_clock::time_point > until) override {
         auto const type = craft_entry_type(header);
         if (!type) co_return std::unexpected(make_error_condition(volume_error::INVALID_ENTRY));
         auto ctx = intrusive< craft_propose_ctx >{new craft_propose_ctx()};
         // Tracked even without a deadline, for stop() to complete it.
         auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
-        auto const deadline = ms > 0 ? ProposalDeadlines::clock::now() + std::chrono::milliseconds{ms}
-                                     : ProposalDeadlines::clock::time_point::max();
+        auto deadline = ms > 0 ? ProposalDeadlines::clock::now() + std::chrono::milliseconds{ms}
+                               : ProposalDeadlines::clock::time_point::max();
+        if (until) deadline = std::min(deadline, *until);
         if (!deadlines_.add(ctx, deadline))
             co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
         auto const group = rd_->group_id();
@@ -813,24 +815,44 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
     RsCommitLsnReply reply;
+    bool raised = false;
     {
         std::lock_guard lk{state_mu_};
         // Fence, then read, under the one lock: a write past write()'s check has already moved last_append_lsn, and
-        // every later one is turned away.
-        if (is_login && !write_quiesced_locked(term)) {
-            LOGI("login poll: quiescing writes at term <= {} (session term {})", term, state_.term);
-            quiesce_term_ = term;
+        // every later one is turned away. `term` is the new session's: writes below it are refused until its login
+        // installs or aborts. A poll at or below the fence or an aborted term leaves it (D6): after LoginAborted
+        // lowered it, a delayed poll for that login must not raise it again, since nothing would lower it a second
+        // time.
+        if (is_login && term > std::max(fence_term_, aborted_upto_)) {
+            LOGI("login poll: fencing writes below term {} (session term {})", term, state_.term);
+            fence_term_ = term;
+            durable_.fence_term = term;
         }
+        // A repeated poll for the same login counts as fenced too, so it waits for the fence to be durable as well: the
+        // first poll's persist may still be running, or may have failed.
+        raised = is_login && fence_term_ == term;
         // The term counts a login committed but not yet applied: a leader that hasn't learned of that commit mustn't
         // pass a poll at the replaced session's term.
-        reply = {.lsns = {state_.commit_lsn, state_.last_append_lsn}, .term = std::max(state_.term, login_fence_term_)};
+        reply = {.lsns = {state_.commit_lsn, state_.last_append_lsn},
+                 .term = std::max(state_.term, login_fence_term_),
+                 .fence_term = fence_term_};
+    }
+    // Durable before the reply: a restart must not lift the fence (resync.md §4.6, I8). The fence holds in memory
+    // meanwhile; a persist that fails answers nothing, so this member doesn't count toward the login's quorum. A
+    // persist round always writes the current image, so a later one makes up for an earlier failure.
+    if (raised) {
+        if (auto r = co_await persist_state(); !r) {
+            LOGE("login poll: persisting the fence at term {} failed: {}", term, r.error().message());
+            co_return std::unexpected(r.error());
+        }
     }
     co_return reply;
 }
 
 // ─── login poll (S7 / SDSTOR-22889) ───────────────────────────────────────────
 
-async_result< CraftReplDev::LoginPoll > CraftReplDev::login_poll(uint64_t term) {
+async_result< CraftReplDev::LoginPoll > CraftReplDev::login_poll(uint64_t term, uint64_t new_term,
+                                                                 std::function< bool() > const& expired, bool* fenced) {
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login_poll rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -843,14 +865,21 @@ async_result< CraftReplDev::LoginPoll > CraftReplDev::login_poll(uint64_t term) 
 
     // This member quiesces too: otherwise an old write acked by it and a member the poll misses could land above the
     // watermark, and the login's truncation would drop an acked write.
-    auto own = co_await get_rs_commit_lsn(term, /*is_login=*/true);
+    // From here this member may be fenced (in memory first, even if the persist below fails).
+    if (fenced != nullptr) *fenced = true;
+    auto own = co_await get_rs_commit_lsn(new_term, /*is_login=*/true);
     if (!own) co_return std::unexpected(own.error());
+    if (expired && expired()) {
+        LOGW("login_poll: the login's deadline passed while its fence was persisted -- not broadcasting term={}",
+             new_term);
+        co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
+    }
     // Already past this round's term here: the poll can only fail STALE_TERM, so don't wait for every member.
     if (own->term > term) {
         LOGW("login_poll: this member is already at term {}, past {} -- a newer login exists", own->term, term);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
     }
-    auto polled = co_await peer_fetcher_->poll_quorum_lsns(term, /*is_login=*/true, peer_fetch_timeout_ms_);
+    auto polled = co_await peer_fetcher_->poll_quorum_lsns(new_term, /*is_login=*/true, peer_fetch_timeout_ms_);
     if (!polled) {
         LOGE("login_poll: quorum poll failed: {}", polled.error().message());
         co_return std::unexpected(polled.error());
@@ -878,10 +907,14 @@ async_result< CraftReplDev::LoginPoll > CraftReplDev::login_poll(uint64_t term) 
         result.rs_commit_lsn = state_.last_append_lsn;
     }
     uint64_t newest_term = own->term;
+    uint64_t highest_fence = own->fence_term;
     // Only distinct voters other than this leader count toward quorum; every other reply still feeds the watermark
-    // (VoterTally).
+    // (VoterTally). A member that isn't fenced at new_term (it kept a fence above it, or applied an abort of new_term
+    // this leader hasn't) could still ack an old-session write: it neither counts nor feeds the watermark.
     VoterTally tally{"login_poll", raft_proposer_->my_id(), raft_proposer_->voters()};
     for (auto const& p : *polled) {
+        highest_fence = std::max(highest_fence, p.reply.fence_term);
+        if (p.reply.fence_term != new_term) continue;
         if (tally.add(p.member) == VoterTally::Reply::drop) continue;
         newest_term = std::max(newest_term, p.reply.term);
         result.rs_commit_lsn = std::max(result.rs_commit_lsn, p.reply.lsns.last_append_lsn);
@@ -892,18 +925,28 @@ async_result< CraftReplDev::LoginPoll > CraftReplDev::login_poll(uint64_t term) 
         LOGW("login_poll: a member is already at term {}, past {} -- a newer login exists", newest_term, term);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
     }
+    if (highest_fence > new_term) {
+        // Another leader's login fenced it above this one and hasn't finished: the next attempt goes above that fence.
+        LOGW("login_poll: a member is fenced at term {}, past {} -- an unfinished login exists", highest_fence,
+             new_term);
+        std::lock_guard lk{state_mu_};
+        seen_fence_term_ = std::max(seen_fence_term_, highest_fence);
+        co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+    }
     if (!tally.has_quorum()) {
         LOGW("login_poll: {} distinct voter(s) + self < quorum {} -- login fails", tally.counted(),
              tally.quorum_size());
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NO_QUORUM));
     }
-    LOGI("login_poll: term={} rs_commit_lsn={} from {} quiesced member(s)", term, result.rs_commit_lsn,
-         result.quiesced.size());
+    LOGI("login_poll: session {} -> {}, rs_commit_lsn={} from {} quiesced member(s)", term, new_term,
+         result.rs_commit_lsn, result.quiesced.size());
     co_return result;
 }
 
 async_result< std::vector< int64_t > > CraftReplDev::login_resolve(int64_t rs_commit_lsn, uint64_t term,
-                                                                   std::vector< craft::peer_id_t > quiesced) {
+                                                                   std::vector< craft::peer_id_t > quiesced,
+                                                                   Canceller* cancel,
+                                                                   std::function< bool() > const& expired) {
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login_resolve rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -918,8 +961,14 @@ async_result< std::vector< int64_t > > CraftReplDev::login_resolve(int64_t rs_co
     }
     // The poll quiesced this member's writes; one still in flight would leave its slot unresolved, so wait for each to
     // land (published, not acked).
-    co_await drain_writes();
-    auto pre = co_await pre_resolve_slots(rs_commit_lsn, term, std::move(quiesced));
+    // Only the replaced session's writes, which the poll fenced: a newer login applying meanwhile lets its own session
+    // write, and those must not hold this drain (C2). The session check above and this wait aren't atomic.
+    Canceller never;
+    if (!co_await drain_writes(term, cancel ? *cancel : never)) {
+        LOGW("login_resolve: deadline passed waiting for session {}'s writes in flight", term);
+        co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
+    }
+    auto pre = co_await pre_resolve_slots(rs_commit_lsn, term, std::move(quiesced), expired);
     if (!pre) co_return std::unexpected(pre.error());
     // Rechecked after the await: a partition that faulted meanwhile can't vouch for these verdicts (a Sync that
     // faulted it never raised the settled floor, say).
@@ -936,7 +985,7 @@ async_result< std::vector< int64_t > > CraftReplDev::login_resolve(int64_t rs_co
 }
 
 async_status CraftReplDev::login_sync(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
-                                      std::vector< int64_t > empty_slots, uint64_t term) {
+                                      std::vector< int64_t > empty_slots, uint64_t term, uint64_t login_term) {
     DEBUG_ASSERT(watermark_mu_.holds(lock), "login_sync without holding watermark_mu_");
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login_sync rejected: partition permanently faulted");
@@ -945,7 +994,7 @@ async_status CraftReplDev::login_sync(AsyncMutex::Lock const& lock, int64_t rs_c
     auto self = shared_from_this();
     // Proposed even if rs_commit_lsn is already covered: the entry carries the new client's token and the verdicts,
     // each member's apply re-runs its catch-up up to rs_commit_lsn, and the check below is then about this entry.
-    auto const proposed = co_await propose_sync(lock, rs_commit_lsn, client_token, empty_slots, term);
+    auto const proposed = co_await propose_sync(lock, rs_commit_lsn, client_token, empty_slots, term, login_term);
     // Checked whatever the outcome: a fault during the proposal outranks its failure or timeout.
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login_sync: partition faulted during SyncRSCommitLSN({})", rs_commit_lsn);
@@ -990,7 +1039,7 @@ async_status CraftReplDev::login_sync(AsyncMutex::Lock const& lock, int64_t rs_c
 }
 
 async_status CraftReplDev::login_install(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
-                                         uint64_t term) {
+                                         uint64_t term, uint64_t new_term) {
     DEBUG_ASSERT(watermark_mu_.holds(lock), "login_install without holding watermark_mu_");
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login_install rejected: partition permanently faulted");
@@ -998,25 +1047,25 @@ async_status CraftReplDev::login_install(AsyncMutex::Lock const& lock, int64_t r
     }
     auto self = shared_from_this();
     std::vector< uint8_t > key(sizeof(InternalLoginPayload));
-    serialize_internal_login(key.data(), client_token, term + 1, rs_commit_lsn);
+    serialize_internal_login(key.data(), client_token, new_term, rs_commit_lsn);
 
     // The proposal completes once the entry has applied here: ok means the new session is installed, and STALE_TERM
     // that an earlier InternalLogin for the same term applied first, so this one was ignored.
     auto const proposed = co_await propose_entry(lock, CraftEntryType::InternalLogin, key, term);
     // Checked whatever the outcome: a fault during the proposal outranks its failure or timeout.
     if (faulted_.load(std::memory_order_acquire)) {
-        LOGE("login_install: partition faulted during InternalLogin(term={})", term + 1);
+        LOGE("login_install: partition faulted during InternalLogin(term={})", new_term);
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
     if (!proposed) {
-        log_unapplied_proposal(fmt::format("InternalLogin(term={})", term + 1), proposed.error());
+        log_unapplied_proposal(fmt::format("InternalLogin(term={})", new_term), proposed.error());
         co_return proposed;
     }
     // Installed, but a newer login (another leader's, after a leadership change) may have committed behind it while it
     // waited in the apply queue: that fenced the new session already.
     std::lock_guard lk{state_mu_};
-    if (!session_current_locked(term + 1)) {
-        LOGW("login_install: session {} was replaced as it was installed (login fence {})", term + 1,
+    if (!session_current_locked(new_term)) {
+        LOGW("login_install: session {} was replaced as it was installed (login fence {})", new_term,
              login_fence_term_);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
     }
@@ -1149,7 +1198,7 @@ void CraftReplDev::seed_empty(std::initializer_list< int64_t > empty) {
 
 // ─── stubs (login/logout are separate scope, not part of S3's commit/read path) ──────────────────
 
-async_status CraftReplDev::wait_login_applied(uint64_t term) {
+async_status CraftReplDev::wait_login_applied(uint64_t term, Canceller& cancel) {
     auto self = shared_from_this();
     while (true) {
         auto applied = std::make_shared< sisl::async::value_awaitable< bool > >();
@@ -1164,16 +1213,26 @@ async_status CraftReplDev::wait_login_applied(uint64_t term) {
             if (apply_stopped_) co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
             login_apply_waiters_.push_back(applied);
         }
-        // A frame destroyed while it waits (its caller gave up) leaves the list, so nothing resumes it.
-        struct AbandonGuard {
+        // Off the list and disarmed however the wait ends: a wake, the login deadline's cancel, or a frame destroyed
+        // while it waits (its caller gave up), which nothing must resume then.
+        struct Guard {
             CraftReplDev* dev;
+            Canceller& cancel;
             std::shared_ptr< sisl::async::value_awaitable< bool > > const& waiter;
-            ~AbandonGuard() {
+            ~Guard() {
+                cancel.disarm();
                 std::lock_guard lk{dev->apply_mu_};
                 std::erase(dev->login_apply_waiters_, waiter);
             }
-        } const guard{this, applied};
-        co_await *applied;
+        } const guard{this, cancel, applied};
+        // Taken off the list under apply_mu_ by whichever comes first, a wake pass or the cancel.
+        bool const armed = cancel.arm(
+            [this, applied] {
+                std::lock_guard lk{apply_mu_};
+                return std::erase(login_apply_waiters_, applied) > 0;
+            },
+            [applied] { applied->complete(false); });
+        if (!armed || !co_await *applied) co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
     }
 }
 
@@ -1216,20 +1275,39 @@ void CraftReplDev::wake_login_waiters() {
 // (login_resolve), the login's SyncRSCommitLSN (login_sync) and the InternalLogin that installs the new session
 // (login_install), all under watermark_mu_.
 //
-// Where this differs from docs/craft/resync.md §4.6 (HomeBlocks #198; the design this converges to):
-//   - Phase 0: the new term is the latest committed login's term + 1 (login_fence_term_, replicated state), without
-//     §4.6's aborted_upto: LoginAborted doesn't exist yet (S7 PR 10).
+// How it follows docs/craft/resync.md §4.6 (HomeBlocks #198; the design this converges to):
+//   - Phase 0: the new term is above every session, fence and aborted login this member knows of, and above any fence
+//     an earlier poll found on another member (next_login_term_locked()).
+//   - Phase 2: the fenced poll fences at the new term, persisted on every member before it replies.
+//   - Phase 3: an unresolved slot or a failed step ends the login, and it proposes LoginAborted for its term (§4.6
+//     repeats the final round first; here the client's retry does).
+//   - Abort: the fence lifts only through a committed InternalLogin or LoginAborted. A new leader aborts a login
+//     another leader left unfinished (on_become_leader()); a login whose own abort didn't commit retries it, as a
+//     follower too (forwarded).
+//   - The deadline (craft_login_timeout_ms) ends the waits that have none of their own and bounds the login's
+//     proposals; one login at a time on this member (busy).
+// Where it still differs:
 //   - Phase 1, the pre-sync rounds without a fence, is not implemented: the fenced poll runs first, so the leader's
 //     catch-up happens inside the fenced window. A follow-up.
-//   - Phase 3: §4.6 repeats the final round until it reaches the watermark, then proposes LoginAborted. Here any
-//     unresolved slot or failed step fails the login (NO_QUORUM, STALE_TERM, ...) and the client retries.
-//   - The fence: §4.6's fence_term is persisted and lifts only on a committed outcome (InternalLogin or LoginAborted).
-//     Here the quiesce is in memory (quiesce_term_): it lifts when an InternalLogin applies, and a failed login leaves
-//     it up until the next login or a restart. Accepted until LoginAborted (PR 10).
-//   - No deadline, and one login at a time only through watermark_mu_ on this member: the login deadline and the
-//     busy reply are PR 10's.
-//   - A follower answers with a redirect (term = 0, leader_hint), as home_blocks.hpp specifies; the NOT_LEADER error
-//     carrying the hint is PR 10's.
+//   - A follower answers with a redirect (term = 0, leader_hint), as home_blocks.hpp specifies, not NOT_LEADER (C1).
+//   - A poll isn't tied to its leader's RAFT term: a poll from a leader that has since crashed, delivered after the
+//     next leader's cleanup looked, fences its member with nobody left to abort it, until the next login.
+//   - Nor is an abort: a cleanup rechecks leadership right before proposing and a former leader proposes only its own
+//     login's abort, but leadership can still move between that check and the append, and propose() then forwards it.
+//     It could end a login the new leader has just fenced; that login fails and the client retries. Closing it needs
+//     the abort tied to the RAFT term it was decided in.
+// Where it differs from the S7 handoff ("Handoff: S7 CRAFT login (SDSTOR-22744), PRs 8b to 11", PR 10 notes):
+//   - The fence is persisted (CraftDurableState v4), where the handoff left the quiesce in memory, because §4.6 I8
+//     needs a restart not to lift it: a member that restarted unfenced would ack an old-session write the login's
+//     watermark doesn't cover.
+//   - There is no quiesce timeout, because only a committed entry may lift the fence (§4.6 (a)): a fence that expired
+//     on its own could re-admit the old session while the login still commits, and its truncation would drop writes
+//     acked in between.
+//   - The deadline ends a wait by completing it (Canceller), not by destroying its coroutine frame as the handoff
+//     suggested, because destroying drain_writes()'s frame races a release on another thread resuming it.
+//   - A busy login is std::errc::device_or_resource_busy, which craft_client's wire has no status for yet (handoff
+//     craft_client 3.4); until it does, a CRAFT server maps it to the closest one, because the client must retry
+//     rather than treat the member as down.
 async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login rejected: partition permanently faulted");
@@ -1260,24 +1338,93 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         LOGW("login rejected: the RAFT group isn't ready for traffic yet");
         co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     }
+    // One login at a time on this member; another leader's runs are ordered against it by RAFT (aborts, terms).
+    if (login_running_.exchange(true, std::memory_order_acq_rel)) {
+        LOGW("login rejected: another login is running on this member");
+        co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
+    }
     auto self = shared_from_this();
+    // The deadline ends the waits that have none of their own (the lock, the drain, the wait for a login's apply);
+    // proposals and peer calls have theirs.
+    auto const cancel = std::make_shared< Canceller >();
+    std::optional< std::chrono::steady_clock::time_point > deadline;
+    if (auto const ms = HB_DYNAMIC_CONFIG(craft_login_timeout_ms); ms > 0) {
+        deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{ms};
+        std::lock_guard lk{login_deadline_mu_};
+        login_deadline_ = LoginDeadline{cancel, *deadline};
+    }
+    struct Running {
+        CraftReplDev* dev;
+        ~Running() {
+            {
+                std::lock_guard lk{dev->login_deadline_mu_};
+                dev->login_deadline_.reset();
+            }
+            dev->login_running_.store(false, std::memory_order_release);
+        }
+    } const running{this};
+    login_attempt_term_ = 0;
+    login_fenced_ = false;
+    try {
+        co_return co_await run_login(client_token, *cancel, deadline);
+    } catch (std::exception const& e) { LOGE("login: threw: {}", e.what()); } catch (...) {
+        LOGE("login: threw");
+    }
+    // The exception skipped give_up(): a fence its poll raised is ended by the unfinished-login cleanup instead,
+    // because nothing else would end it before the next login or election.
+    if (login_fenced_) {
+        {
+            std::lock_guard lk{state_mu_};
+            own_aborts_pending_.insert(login_attempt_term_);
+        }
+        unfinished_login_requested_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    co_return std::unexpected(std::make_error_condition(std::errc::io_error));
+}
 
-    // The session this login replaces: the latest committed login, from replicated state (resync.md §4.6 phase 0,
-    // without aborted_upto -- see above). Committed may not mean applied here yet; the steps below check the session
-    // is current, so wait for its apply first.
+async_result< craft::LoginResult >
+CraftReplDev::run_login(uint64_t client_token, Canceller& cancel,
+                        std::optional< std::chrono::steady_clock::time_point > deadline) {
+    auto const timed_out = [] { return std::unexpected(std::make_error_condition(std::errc::timed_out)); };
+    // The session this login replaces: the latest committed login, from replicated state. Committed may not mean
+    // applied here yet; the steps below check the session is current, so wait for its apply first.
     uint64_t term;
     {
         std::lock_guard lk{state_mu_};
         term = std::max(state_.term, login_fence_term_);
     }
-    if (auto r = co_await wait_login_applied(term); !r) {
+    if (auto r = co_await wait_login_applied(term, cancel); !r) {
         LOGW("login: waiting for the login at term {} to apply failed: {}", term, r.error().message());
         co_return std::unexpected(r.error());
     }
 
-    // Held from the poll through the InternalLogin: no background round, Resolve or other login on this member
-    // proposes in between.
-    auto lock = co_await watermark_mu_.lock();
+    // Held from the poll through the InternalLogin (or the LoginAborted): no background round, Resolve or other login
+    // on this member proposes in between.
+    auto lock = co_await watermark_mu_.lock(cancel);
+    if (!lock) {
+        LOGW("login: deadline passed waiting for the watermark lock");
+        co_return timed_out();
+    }
+    // The deadline bounds this login's proposals too, even with craft_raft_propose_timeout_ms 0, because the cancel
+    // ends only the waits: a proposal without quorum would otherwise hold login_running_ and turn every later login
+    // away as busy. Set while the lock is held, because only the lock holder proposes, so no other proposal gets it.
+    login_proposal_deadline_ = deadline;
+    struct ProposalDeadline {
+        CraftReplDev* dev;
+        ~ProposalDeadline() { dev->login_proposal_deadline_.reset(); } // before the lock is given back
+    } const proposal_deadline{this};
+    // A login may have committed while this one waited for the lock (an earlier attempt's timed-out InternalLogin,
+    // say): the session to replace is the latest one, applied here first, and the new term goes above it.
+    while (true) {
+        uint64_t latest;
+        {
+            std::lock_guard lk{state_mu_};
+            latest = std::max(state_.term, login_fence_term_);
+        }
+        if (latest == term) break;
+        term = latest;
+        if (auto r = co_await wait_login_applied(term, cancel); !r) co_return std::unexpected(r.error());
+    }
     // Leadership may have moved while this waited (lost and won again, say): checked again before polling, as before.
     if (!raft_proposer_->is_leader())
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
@@ -1285,19 +1432,118 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         LOGW("login rejected: the RAFT group isn't ready for traffic yet");
         co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     }
-    auto const poll = co_await login_poll(term);
-    if (!poll) co_return std::unexpected(poll.error());
-    auto empty_slots = co_await login_resolve(poll->rs_commit_lsn, term, poll->quiesced);
-    if (!empty_slots) co_return std::unexpected(empty_slots.error());
-    if (auto r = co_await login_sync(lock, poll->rs_commit_lsn, client_token, std::move(*empty_slots), term); !r)
-        co_return std::unexpected(r.error());
-    if (auto r = co_await login_install(lock, poll->rs_commit_lsn, client_token, term); !r)
-        co_return std::unexpected(r.error());
+    uint64_t new_term;
+    {
+        std::lock_guard lk{state_mu_};
+        new_term = next_login_term_locked(term);
+    }
+    login_attempt_term_ = new_term;
+    // Past the deadline: the canceller, or the deadline itself, because the timer sweeps only once a second and a
+    // step finishing in between must not act (fence, propose) or report its own error for a login its caller left.
+    auto const expired = [&] {
+        return cancel.cancelled() || (deadline && std::chrono::steady_clock::now() >= *deadline);
+    };
+    // From the poll on, members may be fenced at new_term: a login that gives up ends it with LoginAborted, so the
+    // fence lifts and the old session is admitted again (resync.md §4.6, "Abort").
+    auto const give_up = [&](std::error_condition const& cause) -> async_result< craft::LoginResult > {
+        // Past the deadline the login reports timed_out, whatever step noticed, because the caller gave up at the
+        // deadline and must learn that, not a step's error (which may read as retryable). A fault still reports itself,
+        // because the partition is lost either way.
+        auto const e = expired() && cause != make_error_condition(volume_error::INTERNAL_ERROR)
+            ? std::make_error_condition(std::errc::timed_out)
+            : cause;
+        LOGW("login: session {} -> {} failed ({}): proposing LoginAborted", term, new_term, e.message());
+        // Proposed in the session current now: one installed meanwhile still has this login's fence to lift.
+        uint64_t session;
+        {
+            std::lock_guard lk{state_mu_};
+            session = state_.term;
+        }
+        // The abort gets a deadline of its own, because the login's may have passed already, and an abort that times
+        // out at once would leave the fence up.
+        if (auto const ms = HB_DYNAMIC_CONFIG(craft_login_timeout_ms); ms > 0)
+            login_proposal_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds{ms};
+        // An abort that throws counts as not applied, because it must be retried like one that failed.
+        status r = ok();
+        try {
+            r = co_await propose_login_aborted(*lock, client_token, session, new_term, /*own=*/true);
+        } catch (std::exception const& ex) {
+            LOGE("login: LoginAborted(term={}) threw: {}", new_term, ex.what());
+            r = std::unexpected(std::make_error_condition(std::errc::io_error));
+        } catch (...) {
+            LOGE("login: LoginAborted(term={}) threw", new_term);
+            r = std::unexpected(std::make_error_condition(std::errc::io_error));
+        }
+        login_fenced_ = false; // dealt with here: proposed, or recorded below
+        if (!r) {
+            // Not applied (no quorum, or a committed login not yet applied here). Recorded for the unfinished-login
+            // cleanup, which retries it from the timer, because otherwise nothing ends the fence until another login
+            // or election, and the old session stays out.
+            LOGW("login: LoginAborted(term={}) not applied: {} -- the unfinished-login cleanup retries it", new_term,
+                 r.error().message());
+            {
+                std::lock_guard lk{state_mu_};
+                own_aborts_pending_.insert(new_term);
+            }
+            unfinished_login_requested_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        co_return std::unexpected(e);
+    };
+    // Past the deadline already, because a lock hand-off wins over a later cancel: don't poll, because polling fences
+    // every member, ending the owner's session for a login nobody waits for.
+    if (expired()) co_return timed_out();
+    // A member, not a local, because login() reads it if a step throws (login_fenced_).
+    auto const poll = co_await login_poll(term, new_term, expired, &login_fenced_);
+    if (!poll) {
+        // Nothing to abort if it failed before raising a fence (leadership moved first, say), because an abort for
+        // new_term would also end another leader's login that picked the same term.
+        if (!login_fenced_) co_return expired() ? timed_out() : std::unexpected(poll.error());
+        co_return co_await give_up(poll.error());
+    }
+    // The resolution's verdicts rest on the fence: a login that lost leadership while it waited, was aborted by the
+    // next leader (the old session writing again), then led again, must not commit them. Once this member is ready for
+    // traffic again, every abort committed meanwhile has taken effect here, lowering this login's fence.
+    auto const still_fenced = [&]() -> std::optional< std::error_condition > {
+        if (!raft_proposer_->is_leader()) return craft::make_error_condition(craft::craft_error::NOT_LEADER);
+        if (!raft_proposer_->is_ready_for_traffic()) return make_error_condition(volume_error::OFFLINE);
+        std::lock_guard lk{state_mu_};
+        if (aborted_upto_ >= new_term || fence_term_ != new_term) {
+            LOGW("login: session {} -> {} was aborted or its fence lifted while it ran (fence {}, aborted up to {})",
+                 term, new_term, fence_term_, aborted_upto_);
+            return craft::make_error_condition(craft::craft_error::STALE_TERM);
+        }
+        return std::nullopt;
+    };
+    // The deadline may pass during the poll or the resolution. Checked before each step that would act on them,
+    // because a late login must propose nothing but its abort: its caller has given up on it.
+    // expired(), not the canceller alone, because the canceller is set only by the 1 s sweep.
+    if (expired()) co_return co_await give_up(std::make_error_condition(std::errc::timed_out));
+    auto empty_slots = co_await login_resolve(poll->rs_commit_lsn, term, poll->quiesced, &cancel, expired);
+    if (expired()) co_return co_await give_up(std::make_error_condition(std::errc::timed_out));
+    if (!empty_slots) co_return co_await give_up(empty_slots.error());
+    if (auto e = still_fenced()) co_return co_await give_up(*e);
+    if (auto r = co_await login_sync(*lock, poll->rs_commit_lsn, client_token, std::move(*empty_slots), term, new_term);
+        !r)
+        co_return co_await give_up(r.error());
+    if (expired()) co_return co_await give_up(std::make_error_condition(std::errc::timed_out));
+    if (auto e = still_fenced()) co_return co_await give_up(*e);
+    if (auto r = co_await login_install(*lock, poll->rs_commit_lsn, client_token, term, new_term); !r) {
+        // An install that timed out may still commit: the abort and it are ordered by RAFT, and one of them wins.
+        co_return co_await give_up(r.error());
+    }
+    // Installed, but past the deadline: the caller gave up on this login, so it doesn't report success. The session
+    // stands (an abort would be ignored now); the client's next login replaces it.
+    // The deadline itself is checked too, because the timer sweeps only once a second: an install that finished in
+    // between would otherwise report success to a caller that has given up.
+    if (expired()) {
+        LOGW("login: session {} installed past craft_login_timeout_ms -- timed_out", new_term);
+        co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
+    }
     // The member list is the leader's view: a member that stepped down while the InternalLogin applied may see none, or
     // count learners as voters. The session is installed either way; the client logs in again at the new leader.
     if (!raft_proposer_->is_leader()) {
         LOGW("login: lost leadership while session {} installed -- NOT_LEADER, the client retries at the new leader",
-             term + 1);
+             new_term);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     }
 
@@ -1306,14 +1552,239 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
     // The geometry comes from homeblocks::login(), which has the volume.
     craft::LoginResult result;
     result.dLSN = poll->rs_commit_lsn;
-    result.term = term + 1;
+    result.term = new_term;
     for (auto const& id : raft_proposer_->voters()) {
         craft::replica_endpoint member;
         member.id = id; // addr empty: the caller fills it in
         result.members.push_back(std::move(member));
     }
-    LOGI("login: session {} installed, dLSN={}, {} member(s)", term + 1, result.dLSN, result.members.size());
+    LOGI("login: session {} installed, dLSN={}, {} member(s)", new_term, result.dLSN, result.members.size());
     co_return result;
+}
+
+async_status CraftReplDev::propose_login_aborted(AsyncMutex::Lock const& lock, uint64_t client_token,
+                                                 uint64_t session_term, uint64_t aborted_term, bool own) {
+    std::vector< uint8_t > key(sizeof(LoginAbortedPayload));
+    serialize_login_aborted(key.data(), client_token, aborted_term);
+    // Proposed in the session it re-admits: a login that installed meanwhile makes it STALE_TERM before it is sent.
+    auto const r = co_await propose_entry(lock, CraftEntryType::LoginAborted, key, session_term, /*forward=*/own);
+    if (!r) log_unapplied_proposal(fmt::format("LoginAborted(term={})", aborted_term), r.error());
+    co_return r;
+}
+
+CraftReplDev::LoginProposalDeadline::LoginProposalDeadline(CraftReplDev* d) : dev{d} {
+    if (auto const ms = HB_DYNAMIC_CONFIG(craft_login_timeout_ms); ms > 0)
+        dev->login_proposal_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds{ms};
+}
+
+void CraftReplDev::on_become_leader() {
+    // A new election ends any backoff, because it is new information: the backoff only keeps the 1 s timer from
+    // re-polling a voter that's down, and mustn't delay a new leader's first try, which would keep a fence up and
+    // the old session out for the rest of it.
+    // The request is published together with the reset, under state_mu_, because a cleanup still running from before
+    // the election checks for a newer request under the same lock before it backs off (try_unfinished_login_cleanup()).
+    // Recorded even before the peer fetcher is wired, because it is set after construction and a leadership notice
+    // can come first: dropped here, the request would be lost. The timer runs it once the fetcher is wired.
+    {
+        std::lock_guard lk{state_mu_};
+        unfinished_login_retry_at_ = {};
+        unfinished_login_requested_.fetch_add(1, std::memory_order_acq_rel);
+    }
+    try_unfinished_login_cleanup();
+}
+
+// Pending until a cleanup succeeds: right after the election the group may not be ready for traffic yet, and a poll or
+// an abort proposal can fail. HomeBlocks' timer (expire_overdue()) tries again every second, or after
+// k_unfinished_login_backoff once a voter didn't reply.
+void CraftReplDev::try_unfinished_login_cleanup() {
+    auto const requested = unfinished_login_requested_.load(std::memory_order_acquire);
+    // Done for every request made up to `upto`; a newer one stays pending.
+    auto const mark_done = [this](uint64_t upto) {
+        auto done = unfinished_login_done_.load(std::memory_order_acquire);
+        while (done < upto && !unfinished_login_done_.compare_exchange_weak(done, upto, std::memory_order_acq_rel)) {}
+    };
+    if (requested <= unfinished_login_done_.load(std::memory_order_acquire)) return;
+    if (raft_proposer_ == nullptr || peer_fetcher_ == nullptr) return; // pending until both are wired
+    bool own_pending;
+    {
+        std::lock_guard lk{state_mu_};
+        own_pending = !own_aborts_pending_.empty();
+    }
+    if (!raft_proposer_->is_leader()) {
+        if (!own_pending) { // the next election asks again
+            mark_done(requested);
+            return;
+        }
+    } else if (!raft_proposer_->is_ready_for_traffic()) {
+        return;
+    }
+    std::shared_ptr< Canceller > cancel;
+    {
+        std::lock_guard lk{state_mu_};
+        if (unfinished_login_stopped_ || unfinished_login_running_ ||
+            std::chrono::steady_clock::now() < unfinished_login_retry_at_)
+            return;
+        unfinished_login_running_ = true;
+        cancel = unfinished_login_cancel_ = std::make_shared< Canceller >();
+    }
+    detail::detach([](std::shared_ptr< CraftReplDev > dev, uint64_t requested, std::shared_ptr< Canceller > cancel,
+                      auto mark_done) -> sisl::async::task< void > {
+        // An exception (a peer call or a proposal that throws) counts as a failure, because escaping here would skip
+        // the bookkeeping below: unfinished_login_running_ would stay set, no retry would run, and stop() would wait
+        // forever.
+        status r = ok();
+        try {
+            r = co_await dev->abort_unfinished_login(*cancel);
+        } catch (std::exception const& e) {
+            LOGE("on_become_leader: ending an unfinished login threw: {}", e.what());
+            r = std::unexpected(std::make_error_condition(std::errc::io_error));
+        } catch (...) {
+            LOGE("on_become_leader: ending an unfinished login threw");
+            r = std::unexpected(std::make_error_condition(std::errc::io_error));
+        }
+        if (r)
+            mark_done(requested);
+        else
+            LOGW("on_become_leader: ending an unfinished login failed ({}) -- retried", r.error().message());
+        shared< sisl::async::value_awaitable< bool > > idle;
+        {
+            std::lock_guard lk{dev->state_mu_};
+            dev->unfinished_login_running_ = false;
+            dev->unfinished_login_cancel_.reset();
+            // Backed off only if no request came after the one this run served, because a newer one is an election
+            // that cleared the backoff (on_become_leader()), and its first try mustn't wait 30 s behind this failure.
+            if (!r && r.error() == std::errc::host_unreachable &&
+                dev->unfinished_login_requested_.load(std::memory_order_acquire) == requested)
+                dev->unfinished_login_retry_at_ = std::chrono::steady_clock::now() + k_unfinished_login_backoff;
+            idle = std::exchange(dev->unfinished_login_idle_, nullptr);
+        }
+        if (idle) idle->complete(true); // outside the lock: resumes stop()
+    }(shared_from_this(), requested, std::move(cancel), mark_done));
+}
+
+async_status CraftReplDev::abort_unfinished_login(Canceller& cancel) {
+    // A login of this member's own is running: retried once it ends, as it may end before it polls anyone.
+    if (login_running_.load(std::memory_order_acquire))
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+    if (faulted_.load(std::memory_order_acquire) || recovering_.load(std::memory_order_acquire))
+        co_return ok(); // recover() ends before any entry applies; a faulted partition does nothing more
+    // This member's own failed abort, kept until it commits or a login moves the session past it, because only this
+    // member knows its login fenced members: a new leader's cleanup may have looked before that login's poll landed.
+    auto const own_pending = [this] {
+        std::lock_guard lk{state_mu_};
+        std::erase_if(own_aborts_pending_, [this](uint64_t t) { return state_.term >= t; }); // superseded
+        return own_aborts_pending_;
+    };
+    auto const own_done = [this](uint64_t t) {
+        std::lock_guard lk{state_mu_};
+        own_aborts_pending_.erase(t);
+    };
+    // Pending own aborts keep the request pending, because only this member retries them.
+    auto const finished = [&]() -> status {
+        if (own_pending().empty()) return ok();
+        return std::unexpected(std::make_error_condition(std::errc::resource_unavailable_try_again));
+    };
+    // Retries this member's own pending aborts, needing neither leadership nor the peer plane, because they need no
+    // poll: this member knows those fences exist.
+    auto const retry_own = [&]() -> async_status {
+        auto lock = co_await watermark_mu_.lock(cancel);
+        if (!lock) co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled)); // stop()
+        LoginProposalDeadline const bounded{this};
+        uint64_t session;
+        {
+            std::lock_guard lk{state_mu_};
+            session = state_.term;
+        }
+        for (uint64_t const own : own_pending()) {
+            LOGI("login: retrying LoginAborted(term={}) of a login this member led", own);
+            if (auto r = co_await propose_login_aborted(*lock, /*client_token=*/0, session, own, /*own=*/true); !r)
+                co_return r;
+            own_done(own);
+        }
+        co_return ok();
+    };
+    if (!raft_proposer_->is_leader()) {
+        if (own_pending().empty()) co_return ok(); // the next election asks again
+        if (auto r = co_await retry_own(); !r) co_return r;
+        co_return finished();
+    }
+    if (!raft_proposer_->is_ready_for_traffic()) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    // The latest committed login applied first: its fence isn't an unfinished login's.
+    uint64_t term;
+    {
+        std::lock_guard lk{state_mu_};
+        term = std::max(state_.term, login_fence_term_);
+    }
+    if (auto r = co_await wait_login_applied(term, cancel); !r) co_return r;
+    // Polled before taking watermark_mu_, because it only looks, and with a voter down it lasts its whole timeout,
+    // which under the lock would hold back the Syncs, logins and Resolves waiting for it. Every member's reply, not a
+    // majority's, because a fence only a slower member holds must be found too.
+    auto polled = co_await peer_fetcher_->poll_every_member_lsns(term, peer_fetch_timeout_ms_);
+    if (!polled) {
+        // Retried: it can't see the other members' fences. This member's own aborts don't need them, so they're
+        // retried now, because a peer plane that stays down would otherwise keep a known fence up while RAFT works.
+        if (!own_pending().empty()) {
+            if (auto r = co_await retry_own(); !r) co_return r;
+        }
+        co_return std::unexpected(polled.error());
+    }
+    auto lock = co_await watermark_mu_.lock(cancel);
+    if (!lock) co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled)); // stop()
+    if (login_running_.load(std::memory_order_acquire)) // started while this waited: retried once it ends
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+    // Leadership may have moved during the poll or the wait, and a new leader's login may now be fencing members: its
+    // fence must not be aborted, so a former leader proposes nothing here (propose_entry() refuses a follower's abort
+    // that isn't its own login's). Left to the new leader, which runs its own cleanup.
+    // ponytail: the check and the proposal aren't atomic, and propose() forwards once leadership moves; closing that
+    // needs the abort tied to the RAFT term it was decided in.
+    if (!raft_proposer_->is_leader()) co_return finished();
+    // Every distinct fence above the session: successive interrupted logins can leave members fenced at different
+    // terms, and an abort lowers only the fence of its own term.
+    std::set< uint64_t > fences;
+    {
+        std::lock_guard lk{state_mu_};
+        // A login installed meanwhile. Retried against the current session rather than counted as done, because the
+        // poll's fences were measured against a session that's gone, and a fence above the new one may remain
+        // (commit keeps the highest fence).
+        if (!session_current_locked(term))
+            co_return std::unexpected(std::make_error_condition(std::errc::resource_unavailable_try_again));
+        if (fence_term_ > term) fences.insert(fence_term_);
+    }
+    for (uint64_t const own : own_pending())
+        if (own > term) fences.insert(own);
+    std::set< craft::peer_id_t > replied;
+    for (auto const& p : *polled) {
+        replied.insert(p.member);
+        if (p.reply.fence_term > term) fences.insert(p.reply.fence_term);
+    }
+    LoginProposalDeadline const bounded{this};
+    for (uint64_t const fence : fences) {
+        LOGI("on_become_leader: a login at term {} is unfinished (session {}): proposing LoginAborted", fence, term);
+        if (auto r = co_await propose_login_aborted(*lock, /*client_token=*/0, term, fence); !r) co_return r;
+        own_done(fence); // ended, if it was this member's own
+    }
+    // A voter that didn't reply may be fenced at a term no reply showed: look again until each has. Backed off,
+    // because each retry polls every member and a voter that's down makes it last its whole timeout.
+    for (auto const& v : raft_proposer_->voters()) {
+        if (v != raft_proposer_->my_id() && !replied.contains(v)) {
+            LOGI("on_become_leader: voter {} didn't reply -- its fence is unknown, looking again later",
+                 boost::uuids::to_string(v));
+            co_return std::unexpected(std::make_error_condition(std::errc::host_unreachable));
+        }
+    }
+    co_return finished();
+}
+
+void CraftReplDev::expire_login_deadline(std::chrono::steady_clock::time_point now) {
+    std::shared_ptr< Canceller > overdue;
+    {
+        std::lock_guard lk{login_deadline_mu_};
+        if (!login_deadline_ || login_deadline_->at > now) return;
+        overdue = std::move(login_deadline_->cancel);
+        login_deadline_.reset();
+    }
+    LOGW("login: craft_login_timeout_ms passed -- ending its waits");
+    overdue->cancel(); // outside the lock: it may resume the login here
 }
 
 async_status CraftReplDev::logout(craft::client_hdr /* hdr */) {
@@ -1383,7 +1854,7 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
         if (write_quiesced_locked(hdr.term)) { // a login is replacing this session
-            LOGW("write rejected: term={} quiesced by a login poll (term {}) dlsn={}", hdr.term, *quiesce_term_, dlsn);
+            LOGW("write rejected: term={} fenced by a login poll (term {}) dlsn={}", hdr.term, fence_term_, dlsn);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
         // I/O raises the reclaim floor too: a partition without keep_alives still reclaims (expire_overdue()).
@@ -1444,6 +1915,7 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         // No data is lost; the only cost is an avoidable Empty verdict.
         state_.last_append_lsn = std::max(state_.last_append_lsn, dlsn);
         in_flight_write_dlsns_.insert(dlsn);
+        in_flight_write_terms_[dlsn] = hdr.term;
     }
     // Released on every exit, success or failure (see the in_flight_write_dlsns_ check above). Not until write()
     // returns, piggybacked commit included, so a drain waits for the whole write; the release resumes it here.
@@ -1562,6 +2034,12 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         if (!session_current_locked(hdr.term) || write_quiesced_locked(hdr.term)) {
             LOGW("write kept but not acked: session fenced or quiesced before the ack dlsn={}", dlsn);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+        }
+        // A login's Sync may have voted the slot Empty while commit() awaited, and its abort lifted the fence since:
+        // the session checks pass again, but the slot is unreadable, so the write isn't acked, as at the check above.
+        if (empty_lsns_.contains(dlsn)) {
+            LOGW("write not acked: slot {} was voted Empty before the ack", dlsn);
+            co_return std::unexpected(make_error_condition(volume_error::EMPTY_SLOT));
         }
         snapshot = {state_.commit_lsn, state_.last_append_lsn};
     }
@@ -2025,14 +2503,25 @@ CraftReplDev::SlotClaim CraftReplDev::claim_slot_write_locked(int64_t lsn) {
     return claim;
 }
 
+bool CraftReplDev::writes_in_flight_locked(std::optional< uint64_t > upto_term) const {
+    if (!upto_term) return !in_flight_write_dlsns_.empty();
+    for (int64_t lsn : in_flight_write_dlsns_) {
+        auto const it = in_flight_write_terms_.find(lsn);
+        if (it == in_flight_write_terms_.end() || it->second <= *upto_term)
+            return true; // a fill counts for every session
+    }
+    return false;
+}
+
 void CraftReplDev::release_slot_write(int64_t lsn) {
     {
         std::lock_guard lk{state_mu_};
         in_flight_write_dlsns_.erase(lsn);
+        in_flight_write_terms_.erase(lsn);
         truncated_in_flight_.erase(lsn);
         // Only one release resumes waiters at a time; the one doing so rechecks after each. Two could each take a
         // waiter off the list before either ran, and the first resumed could then destroy the other's caller.
-        if (resuming_drains_ || !in_flight_write_dlsns_.empty() || drain_waiters_.empty()) return;
+        if (resuming_drains_ || drain_waiters_.empty()) return;
         resuming_drains_ = true;
     }
     // Waiters come off the list one at a time, each just before it resumes: one resumed ahead of it may have started a
@@ -2041,12 +2530,14 @@ void CraftReplDev::release_slot_write(int64_t lsn) {
         std::shared_ptr< sisl::async::value_awaitable< bool > > next;
         {
             std::lock_guard lk{state_mu_};
-            if (!in_flight_write_dlsns_.empty() || drain_waiters_.empty()) {
+            auto const it = std::ranges::find_if(
+                drain_waiters_, [this](DrainWaiter const& w) { return !writes_in_flight_locked(w.upto_term); });
+            if (it == drain_waiters_.end()) {
                 resuming_drains_ = false;
                 return;
             }
-            next = std::move(drain_waiters_.front());
-            drain_waiters_.erase(drain_waiters_.begin());
+            next = std::move(it->drained);
+            drain_waiters_.erase(it);
         }
         next->complete(true); // outside the lock: resumes its caller here
     }
@@ -2059,7 +2550,7 @@ sisl::async::task< void > CraftReplDev::drain_writes() {
         {
             std::lock_guard lk{state_mu_};
             if (in_flight_write_dlsns_.empty()) co_return;
-            drain_waiters_.push_back(drained);
+            drain_waiters_.push_back({drained, std::nullopt});
         }
         // If this frame is destroyed while it waits (its caller gave up), the waiter leaves the list, so no release
         // resumes it. Destroying it while another thread releases it is a race the caller must avoid, as for
@@ -2069,10 +2560,42 @@ sisl::async::task< void > CraftReplDev::drain_writes() {
             std::shared_ptr< sisl::async::value_awaitable< bool > > const& waiter;
             ~AbandonGuard() {
                 std::lock_guard lk{dev->state_mu_};
-                std::erase(dev->drain_waiters_, waiter);
+                std::erase_if(dev->drain_waiters_, [this](DrainWaiter const& w) { return w.drained == waiter; });
             }
         } const guard{this, drained};
         co_await *drained;
+    }
+}
+
+sisl::async::task< bool > CraftReplDev::drain_writes(uint64_t upto_term, Canceller& cancel) {
+    while (true) {
+        auto drained = std::make_shared< sisl::async::value_awaitable< bool > >();
+        {
+            std::lock_guard lk{state_mu_};
+            if (!writes_in_flight_locked(upto_term)) co_return true;
+            drain_waiters_.push_back({drained, upto_term});
+        }
+        // Taken off the list under state_mu_ by whichever comes first, a release or the cancel: only that one resumes
+        // it.
+        bool const armed = cancel.arm(
+            [this, drained] {
+                std::lock_guard lk{state_mu_};
+                return std::erase_if(drain_waiters_, [&](DrainWaiter const& w) { return w.drained == drained; }) > 0;
+            },
+            [drained] { drained->complete(false); });
+        // Off the list and disarmed however the wait ends, a destroyed frame included.
+        struct Guard {
+            CraftReplDev* dev;
+            Canceller& cancel;
+            std::shared_ptr< sisl::async::value_awaitable< bool > > const& waiter;
+            ~Guard() {
+                cancel.disarm();
+                std::lock_guard lk{dev->state_mu_};
+                std::erase_if(dev->drain_waiters_, [this](DrainWaiter const& w) { return w.drained == waiter; });
+            }
+        } const guard{this, cancel, drained};
+        if (!armed) co_return false;
+        if (!co_await *drained) co_return false;
     }
 }
 
@@ -2762,9 +3285,9 @@ async_result< craft::resolution_result > CraftReplDev::append(int64_t sync_to, u
 }
 
 async_status CraftReplDev::propose_sync(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,
-                                        std::vector< int64_t > const& empty_slots, uint64_t term) {
-    std::vector< uint8_t > key(sync_rs_commit_lsn_key_size(empty_slots.size()));
-    serialize_sync_rs_commit_lsn(key.data(), rs_commit_lsn, client_token, term, empty_slots);
+                                        std::vector< int64_t > const& empty_slots, uint64_t term, uint64_t login_term) {
+    std::vector< uint8_t > key(sync_rs_commit_lsn_key_size(empty_slots.size(), login_term != 0));
+    serialize_sync_rs_commit_lsn(key.data(), rs_commit_lsn, client_token, term, empty_slots, login_term);
 
     if (auto r = co_await propose_entry(lock, CraftEntryType::SyncRSCommitLSN, key, term); !r) {
         log_unapplied_proposal(fmt::format("SyncRSCommitLSN({})", rs_commit_lsn), r.error());
@@ -2777,11 +3300,14 @@ async_status CraftReplDev::propose_sync(AsyncMutex::Lock const& lock, int64_t rs
 }
 
 async_status CraftReplDev::propose_entry([[maybe_unused]] AsyncMutex::Lock const& lock, CraftEntryType type,
-                                         std::vector< uint8_t >& key, uint64_t term) {
+                                         std::vector< uint8_t >& key, uint64_t term, bool forward) {
     DEBUG_ASSERT(watermark_mu_.holds(lock), "proposing without holding watermark_mu_");
     // The caller awaited (pre-resolution at least): re-check right before proposing. Advisory: if leadership moves
     // before the append, propose() forwards the entry to the new leader.
-    if (!raft_proposer_->is_leader())
+    // A login's own LoginAborted is proposed from a follower too, because a login that lost leadership must still end
+    // its own fence (nobody else may know of it); propose() forwards it to the leader. Nothing else is, because a
+    // former leader's view (a cleanup's poll, say) may be of a fence the new leader's login has just raised.
+    if (!forward && !raft_proposer_->is_leader())
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     {
         std::lock_guard lk{state_mu_};
@@ -2791,8 +3317,11 @@ async_status CraftReplDev::propose_entry([[maybe_unused]] AsyncMutex::Lock const
 
     std::vector< uint8_t > header(sizeof(CraftEntryHeader));
     reinterpret_cast< CraftEntryHeader* >(header.data())->type = type;
+    // A login's proposals end with its deadline, even with craft_raft_propose_timeout_ms 0 (see run_login()). Safe to
+    // read here, because only watermark_mu_'s holder proposes, and the login holds it while the deadline is set.
     co_return co_await raft_proposer_->propose(sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
-                                               sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
+                                               sisl::blob{key.data(), static_cast< uint32_t >(key.size())},
+                                               login_proposal_deadline_);
 }
 
 // ─── fetch_data (S6) ──────────────────────────────────────────────────────────
@@ -2969,6 +3498,7 @@ void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& h
         entry.rs_commit_lsn = sync->rs_commit_lsn;
         entry.client_token = sync->client_token;
         entry.term = sync->term;
+        entry.login_term = sync->login_term;
         empty_slots = std::move(sync->empty_slots);
         break;
     }
@@ -2981,6 +3511,16 @@ void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& h
         entry.client_token = login->client_token;
         entry.term = login->term;
         entry.rs_commit_lsn = login->rs_commit_lsn;
+        break;
+    }
+    case CraftEntryType::LoginAborted: {
+        auto const aborted = parse_login_aborted(key);
+        if (!aborted) {
+            LOGE("on_commit lsn={} LoginAborted key malformed ({} bytes)", lsn, key.size());
+            return invalid();
+        }
+        entry.client_token = aborted->client_token;
+        entry.term = aborted->term;
         break;
     }
     default:
@@ -3015,11 +3555,20 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
             // in log order, so every replica decides them the same way.
             if (entry.type == CraftEntryType::SyncRSCommitLSN) {
                 bool replaced;
+                bool aborted;
                 {
                     std::lock_guard sl{state_mu_};
                     replaced = entry.term < login_fence_term_;
+                    aborted = entry.login_term != 0 && entry.login_term <= aborted_upto_;
                 }
-                if (replaced) {
+                if (aborted) {
+                    // A login's Sync committing behind its login's LoginAborted (forwarded, or delayed). Rejected,
+                    // because its verdicts rest on the fence the abort lifted, and the old session may have written,
+                    // and been acked, since.
+                    LOGW("SyncRSCommitLSN({}) lsn={}: its login (term {}) was aborted -- rejected", entry.rs_commit_lsn,
+                         entry.lsn, entry.login_term);
+                    rejected = craft::make_error_condition(craft::craft_error::STALE_TERM);
+                } else if (replaced) {
                     // Proposed in a session that a committed InternalLogin has since replaced (another leader's round
                     // after a leadership change, or one behind a timed-out login): the new session starts at that
                     // login's watermark, so this entry mustn't settle slots past it.
@@ -3039,7 +3588,13 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                 // only a newer one is checked, or acts, here.
                 int64_t const floor =
                     std::max(applied_sync_lsn_, login_rs_.empty() ? int64_t{-1} : login_rs_.rbegin()->second);
-                if (entry.term > login_fence_term_ && entry.rs_commit_lsn < floor) {
+                if (entry.term > login_fence_term_ && entry.term <= aborted_upto_) {
+                    // A committed LoginAborted ended this login's term: an abort is final, so the late InternalLogin is
+                    // ignored and installs nothing (resync.md §4.6, "Abort").
+                    LOGW("InternalLogin(term={}) lsn={}: the term was aborted (aborted up to {}) -- rejected",
+                         entry.term, entry.lsn, aborted_upto_);
+                    rejected = craft::make_error_condition(craft::craft_error::STALE_TERM);
+                } else if (entry.term > login_fence_term_ && entry.rs_commit_lsn < floor) {
                     // A Sync or a login committed ahead of it moved the watermark past this login's, which only another
                     // leader can do (a leadership change mid-login): the session would start below committed slots,
                     // and logins' watermarks must never decrease (dropped_by_login_locked() relies on it). It doesn't
@@ -3055,6 +3610,9 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                         entry.republish = dropped->overlay_dropped;
                         // The old session can't write while the login waits for its turn; the login applies in order.
                         login_fence_term_ = entry.term;
+                        // Its own poll's fence, on a member it reached, is now satisfied; one it missed takes it here.
+                        fence_term_ = std::max(fence_term_, entry.term);
+                        durable_.fence_term = fence_term_;
                         // A peer that missed this login can still hand over a slot it dropped, and after a restart
                         // this member's journal still holds them: the image keeps it too.
                         login_rs_.emplace(entry.term, entry.rs_commit_lsn);
@@ -3066,6 +3624,26 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                         faulted_.store(true, std::memory_order_release);
                         fault_pending = true; // the record is marked once the locks are released
                         rejected = make_error_condition(volume_error::INTERNAL_ERROR);
+                    }
+                }
+            }
+            if (entry.type == CraftEntryType::LoginAborted) {
+                std::lock_guard sl{state_mu_};
+                if (entry.term <= login_fence_term_) {
+                    // That login installed first (or a newer one did): RAFT ordered the two, and the install won.
+                    LOGW("LoginAborted(term={}) lsn={}: a login at term {} already committed -- ignored", entry.term,
+                         entry.lsn, login_fence_term_);
+                    rejected = craft::make_error_condition(craft::craft_error::STALE_TERM);
+                } else {
+                    // Final for its term: an InternalLogin for it is rejected from now on, and no login takes it again.
+                    aborted_upto_ = std::max(aborted_upto_, entry.term);
+                    durable_.aborted_upto = aborted_upto_;
+                    // Lifts the login's own fence, re-admitting the old session; a newer login's fence is left alone.
+                    if (fence_term_ == entry.term) {
+                        LOGI("LoginAborted(term={}) lsn={}: fence lifted back to session {}", entry.term, entry.lsn,
+                             state_.term);
+                        fence_term_ = state_.term;
+                        durable_.fence_term = fence_term_;
                     }
                 }
             }
@@ -3174,6 +3752,10 @@ async_status CraftReplDev::apply_one(PendingApply const& entry) {
         // Its fence and truncation were made at commit. An ignored login fails STALE_TERM, which tells its proposer
         // that it lost the term.
         co_return co_await apply_internal_login(entry.client_token, entry.term, entry.to_free, entry.republish);
+    case CraftEntryType::LoginAborted:
+        // Its effects were made at commit. Applied, it's recorded in the image, which keeps the lowered fence and
+        // aborted_upto (written by this apply's persist, or a later one).
+        co_return ok();
     default: // on_commit() queues only the types above
         co_return std::unexpected(make_error_condition(volume_error::INVALID_ENTRY));
     }
@@ -3198,6 +3780,16 @@ async_status CraftReplDev::stop_apply() {
 }
 
 async_status CraftReplDev::stop(bool keep_queued) {
+    // No new unfinished-login cleanup; the running one's waits end now, and it is waited for below, once the proposer
+    // has ended its proposals, because its peer fetcher and proposer aren't the device's to keep alive: a cleanup
+    // resuming after teardown would use them freed.
+    std::shared_ptr< Canceller > cleanup;
+    {
+        std::lock_guard lk{state_mu_};
+        unfinished_login_stopped_ = true;
+        cleanup = unfinished_login_cancel_;
+    }
+    if (cleanup) cleanup->cancel();
     if (keep_queued) {
         bool wait;
         {
@@ -3229,6 +3821,13 @@ async_status CraftReplDev::stop(bool keep_queued) {
     if (reclaimed) co_await *reclaimed;
     watchdog_token_.cancel(/* wait = */ true);
     if (raft_proposer_) raft_proposer_->stop(); // the pending proposals of its rounds end
+    shared< sisl::async::value_awaitable< bool > > cleaned;
+    {
+        std::lock_guard lk{state_mu_};
+        if (unfinished_login_running_)
+            cleaned = unfinished_login_idle_ = std::make_shared< sisl::async::value_awaitable< bool > >();
+    }
+    if (cleaned) co_await *cleaned;
     co_return ok();
 }
 
@@ -3280,8 +3879,10 @@ std::vector< std::string > CraftReplDev::invariant_violations() {
     for (int64_t lsn : truncated_in_flight_)
         if (!in_flight_write_dlsns_.contains(lsn))
             found.push_back(fmt::format("lsn {} marked dropped in flight, but no write is in flight", lsn));
-    if (!drain_waiters_.empty() && in_flight_write_dlsns_.empty())
-        found.push_back(fmt::format("{} drain waiter(s) with no write in flight", drain_waiters_.size()));
+    if (auto const n = std::ranges::count_if(
+            drain_waiters_, [this](DrainWaiter const& w) { return !writes_in_flight_locked(w.upto_term); });
+        n > 0)
+        found.push_back(fmt::format("{} drain waiter(s) with no write they wait for in flight", n));
     if (resuming_drains_) found.push_back("a release still marked as resuming drains");
     if (!missing_lsns_.empty() && *missing_lsns_.rbegin() > state_.last_append_lsn)
         found.push_back(
@@ -3437,7 +4038,8 @@ async_status CraftReplDev::recover() {
 // it would have (recover() kept their blocks allocated); the one being applied comes without them, as its frees may
 // have happened: freeing twice is worse than leaking. An InternalLogin raises the login fence again, as at commit, and
 // frees the slots its commit dropped the same way: the image holds it in the login history, so the walk skipped their
-// records, and recover() kept their blocks allocated.
+// records, and recover() kept their blocks allocated. A LoginAborted's commit-time effects (aborted_upto, the lowered
+// fence) are in the image too: it applies as is.
 void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
     bool start = false;
     {
@@ -3469,9 +4071,12 @@ void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
 
 namespace {
 constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" little-endian
-constexpr uint32_t k_durable_version = 3;
+// v4 adds the login fence and aborted_upto (S7 / SDSTOR-22910) at the header's end. A v3 image still decodes, with both
+// 0: a partition upgraded mid-life restarts as it was.
+constexpr uint32_t k_durable_version = 4;
+constexpr uint32_t k_durable_version_v3 = 3;
 #pragma pack(push, 1)
-struct DurableHeader {
+struct DurableHeaderV3 {
     uint64_t magic;
     uint32_t version;
     uint32_t n_empty;
@@ -3483,6 +4088,11 @@ struct DurableHeader {
     int64_t durable_commit_lsn;
     int64_t sync_watermark;
 };
+struct DurableHeader : DurableHeaderV3 {
+    uint64_t fence_term;
+    uint64_t aborted_upto;
+};
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV3) + 2 * sizeof(uint64_t), "the image header is packed");
 struct LoginRecord {
     uint64_t term;
     int64_t rs_commit_lsn;
@@ -3508,16 +4118,19 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     size_t frees = 0;
     for (auto const& p : s.pending)
         frees += p.to_free.size();
-    DurableHeader const h{k_durable_magic,
-                          k_durable_version,
-                          static_cast< uint32_t >(s.empty_lsns.size()),
-                          static_cast< uint32_t >(s.logins.size()),
-                          static_cast< uint32_t >(s.pending.size()),
-                          s.term,
-                          s.client_token,
-                          s.last_applied_raft_idx,
-                          s.durable_commit_lsn,
-                          s.sync_watermark};
+    DurableHeader h;
+    static_cast< DurableHeaderV3& >(h) = DurableHeaderV3{k_durable_magic,
+                                                         k_durable_version,
+                                                         static_cast< uint32_t >(s.empty_lsns.size()),
+                                                         static_cast< uint32_t >(s.logins.size()),
+                                                         static_cast< uint32_t >(s.pending.size()),
+                                                         s.term,
+                                                         s.client_token,
+                                                         s.last_applied_raft_idx,
+                                                         s.durable_commit_lsn,
+                                                         s.sync_watermark};
+    h.fence_term = s.fence_term;
+    h.aborted_upto = s.aborted_upto;
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
                                s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecord) +
                                frees * sizeof(int64_t));
@@ -3550,26 +4163,38 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
 }
 
 std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size_t len) {
-    if (buf == nullptr || len < sizeof(DurableHeader)) return std::nullopt;
-    DurableHeader h;
-    std::memcpy(&h, buf, sizeof(h));
-    if (h.magic != k_durable_magic || h.version != k_durable_version) return std::nullopt;
+    if (buf == nullptr || len < sizeof(DurableHeaderV3)) return std::nullopt;
+    DurableHeader h{};
+    std::memcpy(static_cast< DurableHeaderV3* >(&h), buf, sizeof(DurableHeaderV3));
+    if (h.magic != k_durable_magic) return std::nullopt;
+    size_t hsize;
+    if (h.version == k_durable_version) {
+        if (len < sizeof(DurableHeader)) return std::nullopt;
+        std::memcpy(&h, buf, sizeof(h));
+        hsize = sizeof(DurableHeader);
+    } else if (h.version == k_durable_version_v3) {
+        hsize = sizeof(DurableHeaderV3); // no fence, nothing aborted
+    } else {
+        return std::nullopt;
+    }
     // The pending records are of variable size: checked one by one below, and that they end the image exactly.
-    if ((len - sizeof(h)) / sizeof(int64_t) < h.n_empty) return std::nullopt;
+    if ((len - hsize) / sizeof(int64_t) < h.n_empty) return std::nullopt;
     CraftDurableState s{.term = h.term,
                         .client_token = h.client_token,
                         .last_applied_raft_idx = h.last_applied_raft_idx,
                         .durable_commit_lsn = h.durable_commit_lsn,
-                        .sync_watermark = h.sync_watermark};
+                        .sync_watermark = h.sync_watermark,
+                        .fence_term = h.fence_term,
+                        .aborted_upto = h.aborted_upto};
     int64_t prev = -1;
     for (uint32_t i = 0; i < h.n_empty; ++i) {
         int64_t lsn;
-        std::memcpy(&lsn, buf + sizeof(h) + i * sizeof(int64_t), sizeof(lsn));
+        std::memcpy(&lsn, buf + hsize + i * sizeof(int64_t), sizeof(lsn));
         if (lsn <= prev) return std::nullopt; // strictly ascending, and not negative
         s.empty_lsns.insert(s.empty_lsns.end(), lsn);
         prev = lsn;
     }
-    size_t off = sizeof(h) + static_cast< size_t >(h.n_empty) * sizeof(int64_t);
+    size_t off = hsize + static_cast< size_t >(h.n_empty) * sizeof(int64_t);
     if ((len - off) / sizeof(LoginRecord) < h.n_logins) return std::nullopt;
     for (uint32_t i = 0; i < h.n_logins; ++i) {
         LoginRecord r;
@@ -3588,7 +4213,9 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         off += sizeof(r);
         auto const type = static_cast< CraftEntryType >(r.type);
         if (r.raft_idx <= prev_idx) return std::nullopt; // strictly ascending
-        if (type != CraftEntryType::SyncRSCommitLSN && type != CraftEntryType::InternalLogin) return std::nullopt;
+        if (type != CraftEntryType::SyncRSCommitLSN && type != CraftEntryType::InternalLogin &&
+            type != CraftEntryType::LoginAborted)
+            return std::nullopt;
         if ((len - off) / sizeof(int64_t) < r.n_free) return std::nullopt;
         CraftPendingEntry p{.raft_idx = r.raft_idx,
                             .type = type,
@@ -3814,6 +4441,8 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         state_.term = d.term;
         state_.client_token = d.client_token;
         login_rs_ = d.logins;
+        fence_term_ = d.fence_term;
+        aborted_upto_ = d.aborted_upto;
         // A login that committed but didn't apply is in the history: its fence holds again.
         login_fence_term_ =
             std::max({login_fence_term_, d.term, d.logins.empty() ? uint64_t{0} : d.logins.rbegin()->first});
@@ -3914,7 +4543,8 @@ async_status CraftReplDev::run_reclaim() {
 
 async_result< CraftReplDev::PreResolution >
 CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
-                                std::optional< std::vector< craft::peer_id_t > > counted_lackers) {
+                                std::optional< std::vector< craft::peer_id_t > > counted_lackers,
+                                std::function< bool() > const& expired) {
     auto self = shared_from_this();
     // At login no usable reply means no quorum, not an unwired fetcher.
     auto const no_evidence = counted_lackers ? craft::make_error_condition(craft::craft_error::NO_QUORUM)
@@ -4086,6 +4716,12 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
             if (!session_current_locked(term)) {
                 LOGW("pre_resolve_slots: term changed mid-resolution -- abandoning at lsn={}", lsn);
                 co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+            }
+            // A login past its deadline starts no more slot I/O, because a long catch-up would keep its fence up (and
+            // the owner out) long after the caller gave up; it aborts instead. The I/O in progress finishes.
+            if (expired && expired()) {
+                LOGW("pre_resolve_slots: login deadline passed -- abandoning at lsn={}", lsn);
+                co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
             }
             // Same cap write() enforces: journaling this slot would open a gap past it.
             at_capacity = missing_at_capacity_locked(lsn);
