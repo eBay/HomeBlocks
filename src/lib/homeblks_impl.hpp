@@ -242,6 +242,14 @@ public:
     // CRAFT: a volume's RAFT group was destroyed (rollback of its create, or the partition's removal): removes this
     // node's replica, if it has one. Called from HomeStore's reaper reactor: the teardown runs on a worker.
     void on_craft_group_destroyed(volume_id_t const& id);
+    // A CRAFT group's destroy, split around HomeStore's permanent_destroy(): note_craft_group_destroyed() records it
+    // from the listener's on_destroy(), which runs first, and on_craft_group_left() starts the replica's removal once
+    // HomeStore has dropped the group. Because the removal forces a checkpoint, and HomeStore's checkpoint flush writes
+    // every group's superblock it still holds, the one being freed included.
+    void note_craft_group_destroyed(volume_id_t const& id);
+    void on_craft_group_left(volume_id_t const& id);
+    std::mutex craft_destroyed_mu_;
+    std::set< volume_id_t > craft_destroyed_; // guarded by craft_destroyed_mu_
     // CRAFT: a RAFT group's last snapshot, in its own record: nuraft takes one every snapshot_freq_distance entries and
     // compacts the log on it, and needs it back after a restart. Empty if the group has none.
     sisl::io_blob_safe craft_snapshot(volume_id_t const& group_id);

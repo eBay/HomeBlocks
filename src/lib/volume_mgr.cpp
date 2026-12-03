@@ -964,6 +964,31 @@ bool HomeBlocksImpl::start_volume_removal(volume_id_t const& id) {
     return true;
 }
 
+void HomeBlocksImpl::note_craft_group_destroyed(volume_id_t const& id) {
+    std::lock_guard lk{craft_destroyed_mu_};
+    craft_destroyed_.insert(id);
+}
+
+void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {
+    {
+        std::lock_guard lk{craft_destroyed_mu_};
+        if (craft_destroyed_.erase(id) == 0) return; // not a CRAFT group's destroy
+    }
+    // HomeStore calls this from its GC thread before it drops the group from its map; a checkpoint flush still reaches
+    // the group until then. So the removal waits for the group to be gone, on a thread of its own (not a reactor, which
+    // it would block), holding a reference so a shutdown waits for it. Bounded, because the drop follows this call at
+    // once; past the bound the removal starts anyway, as before this split.
+    inc_ref();
+    std::thread([this, id]() {
+        auto const until = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (homestore::hs()->repl_service().get_repl_dev(id) && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        on_craft_group_destroyed(id);
+        dec_ref();
+    }).detach();
+}
+
 void HomeBlocksImpl::on_craft_group_destroyed(volume_id_t const& id) {
     {
         // A volume created again gets a new group under this id, whose leader mustn't wait out this one's backoff.
