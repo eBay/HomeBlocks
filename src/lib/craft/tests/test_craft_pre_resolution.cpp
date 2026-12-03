@@ -101,6 +101,14 @@ public:
 
 // ── peer fetcher mock ─────────────────────────────────────────────────────────
 //
+// A peer serves a data slot's bytes with it (catch-up and pre-resolution refuse a data slot without them): a slot a
+// test built without any gets a zero-filled buffer of its length. Shared and never written, so slots can be copied.
+inline void attach_payload(JournalSlot& slot) {
+    if (slot.is_empty || slot.all_zeros || slot.len_bytes == 0 || slot.data.size != 0) return;
+    static std::vector< uint8_t > zeros(1 << 20, 0);
+    slot.data = sisl::sg_list{.size = slot.len_bytes, .iovs = {iovec{zeros.data(), slot.len_bytes}}};
+}
+
 // Records the LSN list fetch_from_quorum was last called with; returns a programmable response (one
 // QuorumSlotResponse per simulated responding member; an untagged reply is tagged test_member_id(i + 1) unless
 // tag_untagged is false) or an injected error. fetch_data isn't exercised
@@ -132,6 +140,7 @@ public:
     bool hold_quorum_fetch{false};
     sisl::async::value_awaitable< bool > quorum_gate;
 
+    bool send_payload{true}; // data slots in replies carry their bytes (attach_payload())
     async_result< std::vector< QuorumSlotResponse > > fetch_from_quorum(std::vector< int64_t > lsns,
                                                                         uint32_t timeout_ms) override {
         ++call_count;
@@ -143,6 +152,10 @@ public:
         auto tagged = response; // an untagged reply is the i-th distinct member
         for (size_t i = 0; i < tagged.size(); ++i)
             if (tag_untagged && tagged[i].member.is_nil()) tagged[i].member = test_member_id(i + 1);
+        if (send_payload)
+            for (auto& reply : tagged)
+                for (auto& slot : reply.slots)
+                    attach_payload(slot);
         co_return tagged;
     }
 
@@ -354,6 +367,23 @@ TEST_F(CraftPreResolutionTest, SinglePresentDataSlotWrittenAndErasedFromMissing)
     EXPECT_TRUE(r->empty_slots.empty());
     EXPECT_TRUE(journal_->has_slot(3));
     EXPECT_FALSE(dev_->is_missing(3));
+}
+
+// A data slot a quorum reply carries without its bytes (a responder serving only the journal record) isn't filled:
+// never journalled, and left unresolved rather than Empty, because a member holds it.
+TEST_F(CraftPreResolutionTest, DataSlotWithoutItsPayloadIsLeftUnresolved) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(5, {3});
+    fetcher_.send_payload = false;
+    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = 4}}}};
+
+    auto r = do_pre_resolve(/*upto=*/5);
+
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(r->empty_slots.empty());
+    EXPECT_EQ(r->unresolved, (std::vector< int64_t >{3}));
+    EXPECT_FALSE(journal_->has_slot(3));
+    EXPECT_TRUE(dev_->is_missing(3));
 }
 
 TEST_F(CraftPreResolutionTest, SinglePresentZeroWriteSlotWrittenAndErasedFromMissing) {

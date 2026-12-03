@@ -52,6 +52,7 @@
 
 #include <boost/uuid/random_generator.hpp>
 #include <gtest/gtest.h>
+#include <cstring>
 #include <deque>
 #include <future>
 #include <map>
@@ -88,9 +89,18 @@ public:
     std::function< void(int64_t) > on_write; // runs inside write_slot, to apply an Empty verdict mid-write
     std::function< void() > on_free;         // runs inside free_data, to look at the durable image at that moment
     bool fail_tail{false};
-    std::optional< int64_t > fail_read; // read_slot of this lsn fails with an I/O error
+    std::optional< int64_t > fail_read;           // read_slot of this lsn fails with read_error
+    std::errc read_error{std::errc::io_error};    // what fail_read fails with
+    std::vector< std::vector< uint8_t > > stored; // the payload of every alloc_write_data(), in order
 
-    async_result< homestore::multi_blk_id > alloc_write_data(sisl::sg_list const&, lba_count_t) override {
+    std::function< void() > on_alloc; // runs inside alloc_write_data(), while the allocation is in flight
+    async_result< homestore::multi_blk_id > alloc_write_data(sisl::sg_list const& data, lba_count_t) override {
+        if (on_alloc) on_alloc();
+        auto& bytes = stored.emplace_back();
+        for (auto const& iov : data.iovs) {
+            auto const* b = static_cast< uint8_t const* >(iov.iov_base);
+            bytes.insert(bytes.end(), b, b + iov.iov_len);
+        }
         co_return homestore::multi_blk_id{};
     }
 
@@ -103,11 +113,19 @@ public:
         co_return ok();
     }
 
+    bool hold_read{false}; // the next read_slot() waits at read_gate
+    sisl::async::value_awaitable< bool > read_gate;
     async_result< JournalSlot > read_slot(int64_t lsn) override {
+        if (std::exchange(hold_read, false)) {
+            return [](MockCraftJournalBackend& self, int64_t lsn) -> async_result< JournalSlot > {
+                co_await self.read_gate;
+                co_return co_await mock_read_slot(self, lsn);
+            }(*this, lsn);
+        }
         if (fail_read && *fail_read == lsn) {
-            return []() -> async_result< JournalSlot > {
-                co_return std::unexpected(std::make_error_condition(std::errc::io_error));
-            }();
+            return [](std::errc e) -> async_result< JournalSlot > {
+                co_return std::unexpected(std::make_error_condition(e));
+            }(read_error);
         }
         return mock_read_slot(*this, lsn);
     }
@@ -163,6 +181,14 @@ public:
     bool has_slot(int64_t lsn) const { return slots.count(lsn) > 0; }
 };
 
+// A peer serves a data slot's bytes with it (catch-up and pre-resolution refuse a data slot without them): a slot a
+// test built without any gets a zero-filled buffer of its length. Shared and never written, so slots can be copied.
+inline void attach_payload(JournalSlot& slot) {
+    if (slot.is_empty || slot.all_zeros || slot.len_bytes == 0 || slot.data.size != 0) return;
+    static std::vector< uint8_t > zeros(1 << 20, 0);
+    slot.data = sisl::sg_list{.size = slot.len_bytes, .iovs = {iovec{zeros.data(), slot.len_bytes}}};
+}
+
 // ── peer fetcher mock ─────────────────────────────────────────────────────────
 //
 // Records the LSN list it was last called with; returns a programmable response or an injected error.
@@ -189,9 +215,14 @@ public:
         if (std::exchange(hold_fetch, false)) co_await fetch_gate;
         if (should_throw) throw std::runtime_error("fetch_data threw");
         if (should_fail) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
-        co_return response;
+        auto out = response;
+        if (send_payload)
+            for (auto& slot : out)
+                attach_payload(slot);
+        co_return out;
     }
 
+    bool send_payload{true}; // data slots in responses carry their bytes (attach_payload())
     // fetch_range: a scripted response queue when non-empty; otherwise the default (delegates to fetch_data). Every
     // request's ranges are recorded. When hold_range is set, the next one waits for range_gate first.
     std::deque< result< FetchRangeResult > > range_script;
@@ -205,6 +236,9 @@ public:
         if (!range_script.empty()) {
             auto r = std::move(range_script.front());
             range_script.pop_front();
+            if (r && send_payload)
+                for (auto& slot : r->slots)
+                    attach_payload(slot);
             co_return r;
         }
         co_return co_await CraftPeerFetcher::fetch_range(std::move(ranges), max_bytes, timeout_ms);
@@ -341,6 +375,10 @@ protected:
     auto install(JournalSlot slot) { return homeblocks::detail::sync_get(dev_->install_fetched_slot(slot)); }
     // HomeBlocks' timer sweeping the catch-up backoff at `now` (expire_overdue() uses the real clock).
     void retry_catch_up_at(std::chrono::steady_clock::time_point now) { dev_->retry_catch_up(now); }
+    int failed_catch_up_passes() {
+        std::lock_guard lk{dev_->state_mu_};
+        return dev_->catch_up_failed_passes_;
+    }
     // The backoff the next pass without progress waits.
     std::chrono::milliseconds next_catch_up_backoff() {
         std::lock_guard lk{dev_->state_mu_};
@@ -753,7 +791,7 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithUnrequestedLSN) {
 }
 
 // A duplicate entry for an actually-requested LSN is just as much a contract violation as an
-// unrequested one (validate_fetch_response catches both the same way) -- same whole-batch rejection.
+// unrequested one (validate_range_response catches both the same way) -- same whole-batch rejection.
 TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithDuplicateLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
@@ -2598,12 +2636,17 @@ TEST_F(CraftRaftEntriesTest, StopApplyWaitsOutInFlightApplyAndDropsTheRest) {
 // ══ S8: durable partition state and restart recovery (SDSTOR-22745) ══════════
 
 // One page at lba lsn, carrying data (so freeing it frees blocks) unless zeros.
+// A data slot carries one page of payload (zeros, shared by every slot: nothing writes it), as a fetched slot must
+// (install_fetched_slot() refuses one without its bytes).
 JournalSlot page_slot(int64_t lsn, bool zeros = false) {
-    return JournalSlot{.lsn = lsn,
-                       .all_zeros = zeros,
-                       .lba_off_bytes = static_cast< lba_t >(lsn) * k_page_size,
-                       .len_bytes = k_page_size,
-                       .csums = zeros ? std::vector< homestore::csum_t >{} : std::vector< homestore::csum_t >{1}};
+    static std::vector< uint8_t > page(k_page_size, 0);
+    JournalSlot slot{.lsn = lsn,
+                     .all_zeros = zeros,
+                     .lba_off_bytes = static_cast< lba_t >(lsn) * k_page_size,
+                     .len_bytes = k_page_size,
+                     .csums = zeros ? std::vector< homestore::csum_t >{} : std::vector< homestore::csum_t >{1}};
+    if (!zeros) slot.data = sisl::sg_list{.size = k_page_size, .iovs = {iovec{page.data(), k_page_size}}};
+    return slot;
 }
 
 // Zero slots go through the index's delete path, which reports the blocks it unmapped (see replace_on_delete).
@@ -4394,9 +4437,20 @@ TEST_F(CraftRaftEntriesTest, CatchUpKeepsATargetRaisedDuringAFailedPass) {
 
     fetcher_.range_gate.complete(true);
 
+    // The raised target gets a fresh failed-pass budget, but its fetch waits out the backoff, not reset either: a
+    // peer that is down isn't asked again at once each time a Sync commits.
+    EXPECT_EQ(fetcher_.range_requests.size(), 1u);
+    EXPECT_EQ(failed_catch_up_passes(), 1);
+    auto const at = dev_->catch_up_retry_at();
+    ASSERT_TRUE(at.has_value());
+    EXPECT_EQ(next_catch_up_backoff(), CraftReplDev::k_catch_up_min_backoff * 2);
+
+    retry_catch_up_at(*at);
+
     ASSERT_EQ(fetcher_.range_requests.size(), 2u);
     EXPECT_EQ(fetcher_.range_requests[1], (std::vector< LsnRange >{{3, 6}}));
-    EXPECT_EQ(next_catch_up_backoff(), CraftReplDev::k_catch_up_min_backoff * 2) << "the budget wasn't fresh";
+    EXPECT_EQ(failed_catch_up_passes(), 2);
+    EXPECT_EQ(next_catch_up_backoff(), CraftReplDev::k_catch_up_min_backoff * 4);
 }
 
 // stop_apply() waits for a runner in progress, and a retry pending when it stops never runs.
@@ -4454,16 +4508,31 @@ TEST_F(CraftRaftEntriesTest, CatchUpPassThatThrowsIsRetried) {
 }
 
 // A fill whose journal write times out faults the partition, as write() does, and ends the runner.
+// The apply that started the runner then fails, and indexes nothing: not even the fill made before the fault, because
+// the index must stay as the fault left it.
 TEST_F(CraftRaftEntriesTest, CatchUpFillThatTimesOutFaults) {
+    std::vector< lba_t > unmapped;
+    dev_->use_test_index([](lba_t, lba_t, std::unordered_map< lba_t, BlockInfo >&) { return ok(); },
+                         [&unmapped](lba_t s, lba_t e, std::vector< homestore::blk_id >&) {
+                             for (lba_t l = s; l <= e; ++l)
+                                 unmapped.push_back(l);
+                             return ok();
+                         });
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(/*last_append=*/2, {});
-    fetcher_.response = {zero_slot(3)};
-    journal_->fail_on_write = 3;
+    dev_->seed_commit_lsn(2);
+    fetcher_.response = {zero_slot(3), zero_slot(4)};
+    journal_->fail_on_write = 4;
     journal_->write_error = std::errc::timed_out;
 
-    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0).has_value());
+    auto const r = do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0);
 
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), make_error_condition(volume_error::INTERNAL_ERROR));
     EXPECT_TRUE(dev_->is_faulted());
+    EXPECT_TRUE(journal_->has_slot(3));
+    EXPECT_TRUE(unmapped.empty()) << "the fill made before the fault was indexed";
+    EXPECT_EQ(dev_->commit_lsn(), 2);
     EXPECT_FALSE(dev_->catch_up_running());
     EXPECT_FALSE(dev_->catch_up_retry_at().has_value());
 }
@@ -4566,7 +4635,7 @@ TEST_F(CraftRaftEntriesTest, CatchUpIgnoresTheRetentionFloorOfARejectedResponse)
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(/*last_append=*/2, {});
     // Slot 5 lies past `next` = 4: invalid, so its reclaimed_below must not be recorded.
-    fetcher_.range_script = {FetchRangeResult{.slots = {zero_slot(3), zero_slot(5)}, .next = 4, .reclaimed_below = 10},
+    fetcher_.range_script = {FetchRangeResult{.slots = {zero_slot(3), zero_slot(5)}, .next = 4, .reclaimed_below = 6},
                              FetchRangeResult{.slots = {zero_slot(3), zero_slot(4), zero_slot(5)}, .next = -1}};
 
     ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0).has_value());
@@ -4575,6 +4644,27 @@ TEST_F(CraftRaftEntriesTest, CatchUpIgnoresTheRetentionFloorOfARejectedResponse)
 
     ASSERT_EQ(fetcher_.range_requests.size(), 2u);
     EXPECT_EQ(fetcher_.range_requests[1], (std::vector< LsnRange >{{3, 5}}));
+    EXPECT_EQ(dev_->missing_count(), 0u);
+}
+
+// A retention floor above the request (past one beyond its last dLSN) is rejected with the response: recorded, it would
+// set aside for a baseline missing slots this request never asked about.
+TEST_F(CraftRaftEntriesTest, CatchUpRejectsARetentionFloorAboveTheRequest) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.range_script = {FetchRangeResult{.slots = {}, .next = -1, .reclaimed_below = 7},
+                             FetchRangeResult{.slots = {}, .next = -1, .reclaimed_below = -2},
+                             FetchRangeResult{.slots = {zero_slot(3), zero_slot(4), zero_slot(5)}, .next = -1}};
+
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0).has_value());
+    for (int i = 0; i < 2; ++i) {
+        auto const at = dev_->catch_up_retry_at();
+        ASSERT_TRUE(at.has_value()) << "response " << i << " wasn't rejected as an ordinary failed pass";
+        retry_catch_up_at(*at);
+    }
+
+    ASSERT_EQ(fetcher_.range_requests.size(), 3u);
+    EXPECT_EQ(fetcher_.range_requests[2], (std::vector< LsnRange >{{3, 5}}));
     EXPECT_EQ(dev_->missing_count(), 0u);
 }
 
@@ -4631,6 +4721,443 @@ TEST_F(CraftRaftEntriesTest, FetchRangeReportsTheReclaimPointAndServesAboveIt) {
     EXPECT_EQ(r->slots[0].lsn, 5);
     EXPECT_EQ(r->next, -1);
     EXPECT_EQ(r->reclaimed_below, 5);
+}
+
+// ── review of d360f8d ──
+
+// A `next` outside the request is rejected with the rest of the response, its retention floor included: trimming the
+// request to it would skip slots, and the floor would exclude them from this run's retries.
+TEST_F(CraftRaftEntriesTest, CatchUpRejectsAContinuationOutsideTheRequest) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.range_script = {FetchRangeResult{.slots = {}, .next = 2, .reclaimed_below = 6},
+                             FetchRangeResult{.slots = {}, .next = 9, .reclaimed_below = 6},
+                             FetchRangeResult{.slots = {}, .next = -5},
+                             FetchRangeResult{.slots = {zero_slot(3), zero_slot(4), zero_slot(5)}}};
+
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0).has_value());
+    for (int i = 0; i < 3; ++i) {
+        auto const at = dev_->catch_up_retry_at();
+        ASSERT_TRUE(at.has_value()) << "response " << i << " wasn't rejected as an ordinary failed pass";
+        retry_catch_up_at(*at);
+    }
+
+    ASSERT_EQ(fetcher_.range_requests.size(), 4u);
+    for (auto const& req : fetcher_.range_requests)
+        EXPECT_EQ(req, (std::vector< LsnRange >{{3, 5}}));
+    EXPECT_EQ(dev_->missing_count(), 0u);
+}
+
+// A fetched slot's payload is what the requester journals: the bytes reach alloc_write_data().
+TEST_F(CraftRaftEntriesTest, CatchUpJournalsTheFetchedPayload) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    std::vector< uint8_t > payload(k_page_size, 'q');
+    JournalSlot slot = page_slot(3);
+    slot.data = sisl::sg_list{.size = k_page_size, .iovs = {iovec{payload.data(), k_page_size}}};
+    fetcher_.response = {slot};
+
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0).has_value());
+
+    ASSERT_EQ(journal_->stored.size(), 1u);
+    EXPECT_EQ(journal_->stored[0], std::vector< uint8_t >(k_page_size, 'q'));
+    EXPECT_TRUE(journal_->has_slot(3));
+}
+
+// A fetched data slot without its payload (a responder that serves only the journal record, as fetch_data() does until
+// payload transfer lands, or a short one) is refused: never journalled, left missing, and commit_lsn stops below it.
+TEST_F(CraftRaftEntriesTest, CatchUpRefusesADataSlotWithoutItsPayload) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    dev_->seed_commit_lsn(2);
+    fetcher_.send_payload = false; // a responder that serves the journal record only
+    JournalSlot bare = page_slot(3);
+    bare.data = sisl::sg_list{};
+    std::vector< uint8_t > half(k_page_size / 2, 'q');
+    JournalSlot shortened = page_slot(4);
+    shortened.data = sisl::sg_list{.size = k_page_size / 2, .iovs = {iovec{half.data(), k_page_size / 2}}};
+    fetcher_.response = {bare, shortened};
+
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+
+    EXPECT_TRUE(journal_->stored.empty());
+    EXPECT_FALSE(journal_->has_slot(3));
+    EXPECT_FALSE(journal_->has_slot(4));
+    EXPECT_EQ(dev_->missing_count(), 2u);
+    EXPECT_EQ(dev_->commit_lsn(), 2);
+}
+
+// Anything an index callback throws, not only a std::exception, faults the partition and ends the runner: one that
+// escaped would leave catch_up_running_ set, so no catch-up would start again and stop() would wait forever.
+TEST_F(CraftRaftEntriesTest, CatchUpAdvanceThatThrowsANonStandardExceptionFaults) {
+    auto const throws = [](auto&&...) -> status { throw 42; };
+    dev_->use_test_index(throws, throws);
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    dev_->seed_commit_lsn(2);
+    fetcher_.response = {zero_slot(3)};
+
+    auto const r = do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0);
+
+    EXPECT_FALSE(r.has_value());
+    EXPECT_TRUE(dev_->is_faulted());
+    EXPECT_FALSE(dev_->catch_up_running());
+    bool stopped = false;
+    homeblocks::detail::detach([](CraftReplDev& dev, bool& stopped) -> sisl::async::task< void > {
+        (void)co_await dev.stop_apply();
+        stopped = true;
+    }(*dev_, stopped));
+    EXPECT_TRUE(stopped);
+}
+
+// A stop during a fetch lets no further request start, neither the next batch nor a continuation.
+TEST_F(CraftRaftEntriesTest, StopDuringACatchUpPassStartsNoFurtherRequest) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->set_catch_up_chunk(/*max_bytes=*/1 << 20, /*max_slots=*/1);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.hold_range = true;
+    fetcher_.range_script = {FetchRangeResult{.slots = {zero_slot(3)}}, FetchRangeResult{.slots = {zero_slot(4)}}};
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+    bool stopped = false;
+    homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, bool& done) -> async_status {
+        auto r = co_await dev->stop_apply();
+        done = true;
+        co_return r;
+    }(dev_, stopped));
+    ASSERT_FALSE(stopped);
+
+    fetcher_.range_gate.complete(true);
+
+    EXPECT_TRUE(stopped);
+    EXPECT_EQ(fetcher_.range_requests.size(), 1u) << "a request started after the stop";
+    EXPECT_TRUE(dev_->is_missing(4));
+}
+
+// An install that throws faults the partition instead of being retried as a failed fetch: it may have stopped after
+// its journal write or part way through publishing the slot.
+TEST_F(CraftRaftEntriesTest, CatchUpInstallThatThrowsFaults) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.response = {zero_slot(3)};
+    journal_->on_write = [](int64_t) { throw std::runtime_error("write_slot threw"); };
+
+    auto const r = do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0);
+
+    journal_->on_write = nullptr;
+    EXPECT_FALSE(r.has_value());
+    EXPECT_TRUE(dev_->is_faulted());
+    EXPECT_FALSE(dev_->catch_up_running());
+    EXPECT_FALSE(dev_->catch_up_retry_at().has_value()) << "retried as a transport failure";
+}
+
+// A fetch that outlasts a fault installs nothing it returns, data or Empty.
+TEST_F(CraftRaftEntriesTest, AFetchThatOutlastsAFaultInstallsNothing) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.hold_range = true;
+    fetcher_.range_script = {FetchRangeResult{.slots = {JournalSlot{.lsn = 3, .is_empty = true}, zero_slot(4)}}};
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+
+    fault();
+    fetcher_.range_gate.complete(true);
+
+    EXPECT_FALSE(dev_->is_empty_slot(3));
+    EXPECT_TRUE(dev_->is_missing(3));
+    EXPECT_FALSE(journal_->has_slot(4));
+    EXPECT_TRUE(dev_->is_missing(4));
+    EXPECT_FALSE(dev_->catch_up_running());
+}
+
+// The reclaim truncates the journal before it publishes its new point, so a read can fail out of range while the
+// published point is still below the slot. The callee then doesn't skip to that older point, which would rewind its
+// scan and serve slots twice: it ends the response at the slot, keeping what it served, and fails only with nothing
+// served yet.
+TEST_F(CraftRaftEntriesTest, FetchRangeStopsAtAReadReclaimedBeyondThePublishedPoint) {
+    journal_->slots = page_slots({0, 1, 2, 3}, /*zeros=*/true);
+    dev_->seed_lsns(3, {});
+    journal_->fail_read = 2;
+    journal_->read_error = std::errc::result_out_of_range;
+    ASSERT_EQ(dev_->reclaimed_upto(), -1);
+
+    auto const r = homeblocks::detail::sync_get(dev_->fetch_range({{0, 3}}, /*max_bytes=*/1 << 20));
+
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r->slots.size(), 2u);
+    EXPECT_EQ(r->slots[0].lsn, 0);
+    EXPECT_EQ(r->slots[1].lsn, 1);
+    EXPECT_EQ(r->next, 2);
+    EXPECT_EQ(r->reclaimed_below, -1);
+
+    auto const from_it = homeblocks::detail::sync_get(dev_->fetch_range({{2, 3}}, /*max_bytes=*/1 << 20));
+    ASSERT_FALSE(from_it.has_value());
+    EXPECT_EQ(from_it.error(), std::errc::result_out_of_range);
+}
+
+// Both stop paths refuse catch-up before they wait for the apply in progress: HomeBlocks' timer keeps sweeping during
+// a shutdown, and must not start a pending retry then.
+TEST_F(CraftRaftEntriesTest, StopRefusesAPendingCatchUpRetryBeforeWaitingForTheApply) {
+    for (bool const keep_queued : {false, true}) {
+        SCOPED_TRACE(keep_queued ? "stop(keep_queued)" : "stop_apply()");
+        SetUp();
+        dev_->set_peer_fetcher(&fetcher_);
+        fetcher_.range_requests.clear();
+        fetcher_.range_script = {range_error()};
+        dev_->seed_lsns(/*last_append=*/2, {});
+        ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0).has_value());
+        ASSERT_TRUE(dev_->catch_up_retry_at().has_value());
+        auto held = hold_commits();
+        commit(1, make_header(CraftEntryType::SyncRSCommitLSN), make_sync_rs_commit_lsn_key(5, 0, {}));
+        bool stopped = false;
+        homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, bool keep, bool& done) -> async_status {
+            status r = ok();
+            if (keep) {
+                r = co_await dev->stop(true);
+            } else {
+                r = co_await dev->stop_apply();
+            }
+            done = true;
+            co_return r;
+        }(dev_, keep_queued, stopped));
+        ASSERT_FALSE(stopped) << "didn't wait for the apply";
+
+        EXPECT_FALSE(dev_->catch_up_retry_at().has_value());
+        retry_catch_up_at(std::chrono::steady_clock::now() + std::chrono::hours{1});
+        EXPECT_EQ(fetcher_.range_requests.size(), 1u) << "a retry started during the stop";
+
+        held.reset();
+        EXPECT_TRUE(stopped);
+        EXPECT_EQ(fetcher_.range_requests.size(), 1u);
+    }
+}
+
+// ── review of c7ec361 ──
+
+// ── review of 25804d3 ──
+
+// A Sync's apply waiting for commit_mu_ checks for a fault again once it has it: catch-up can fault the partition
+// during the wait, and the apply then indexes nothing and fails.
+TEST_F(CraftRaftEntriesTest, SyncAdvanceRechecksAFaultOnceItHasTheCommitMutex) {
+    int index_calls = 0;
+    auto const counting = [&index_calls](auto&&...) -> status {
+        ++index_calls;
+        return ok();
+    };
+    dev_->use_test_index(counting, counting);
+    journal_->slots = page_slots({0, 1, 2, 3}, /*zeros=*/true);
+    dev_->seed_lsns(3, {});
+    auto held = hold_commits();
+    auto const ctx = make_test_proposal_ctx();
+    auto header = make_header(CraftEntryType::SyncRSCommitLSN);
+    auto key = make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/3, /*client_token=*/0, /*empty_slots=*/{});
+    dev_->raft_listener().on_commit(1, as_blob(header), as_blob(key), {}, ctx);
+    ASSERT_FALSE(take_test_proposal_outcome(ctx).has_value()); // waiting for commit_mu_
+
+    fault();
+    held.reset();
+
+    auto const outcome = take_test_proposal_outcome(ctx);
+    ASSERT_TRUE(outcome.has_value());
+    ASSERT_FALSE(outcome->has_value());
+    EXPECT_EQ(outcome->error(), make_error_condition(volume_error::INTERNAL_ERROR));
+    EXPECT_EQ(index_calls, 0);
+    EXPECT_EQ(dev_->commit_lsn(), -1);
+}
+
+// A fault during a fill's block allocation stops it before its journal write, and its blocks are freed, still
+// unreferenced.
+TEST_F(CraftRaftEntriesTest, CatchUpFillStopsAtAFaultDuringItsAllocation) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.response = {page_slot(3)};
+    journal_->on_alloc = [this] { fault(); };
+
+    auto const r = do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0);
+
+    journal_->on_alloc = nullptr;
+    EXPECT_FALSE(r.has_value());
+    EXPECT_TRUE(dev_->is_faulted());
+    EXPECT_FALSE(journal_->has_slot(3));
+    EXPECT_TRUE(dev_->is_missing(3));
+    EXPECT_EQ(journal_->free_data_calls, 1);
+    EXPECT_FALSE(dev_->catch_up_running());
+}
+
+// The runner ends only after an advance made once no hole is left: the advance after a pass can stop short (here an
+// index write fails once), and nothing else would retry it.
+TEST_F(CraftRaftEntriesTest, CatchUpRunnerAdvancesOnceMoreAfterThePassesEnd) {
+    int failures = 1;
+    dev_->use_test_index([](lba_t, lba_t, std::unordered_map< lba_t, BlockInfo >&) { return ok(); },
+                         [&failures](lba_t s, lba_t, std::vector< homestore::blk_id >&) -> status {
+                             if (s == 4 && failures > 0) {
+                                 --failures;
+                                 return std::unexpected(std::make_error_condition(std::errc::io_error));
+                             }
+                             return ok();
+                         });
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    dev_->seed_commit_lsn(2);
+    fetcher_.should_fail = true;
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+    ASSERT_TRUE(dev_->catch_up_retry_at().has_value());
+    fetcher_.should_fail = false;
+    fetcher_.response = {zero_slot(3), zero_slot(4)};
+
+    retry_catch_up_at(*dev_->catch_up_retry_at()); // the runner alone: no apply advances after it
+
+    EXPECT_EQ(failures, 0);
+    EXPECT_EQ(dev_->missing_count(), 0u);
+    EXPECT_EQ(dev_->commit_lsn(), 4);
+    EXPECT_FALSE(dev_->catch_up_running());
+}
+
+// The final advance stops at a hole (here slot 4, below the responder's retention), and the hole is filled while the
+// advance still holds commit_mu_: a write publishing it then skips its own piggybacked commit, the mutex being busy.
+// The runner sees the slot past commit_lsn is no longer missing and advances again, rather than ending with commit_lsn
+// stuck below a slot nothing else would commit. The fill is made from the checkpoint trigger, which the advance fires
+// before it releases commit_mu_.
+TEST_F(CraftRaftEntriesTest, CatchUpRunnerAdvancesAgainPastAHoleFilledDuringItsAdvance) {
+    int failures = 0;
+    dev_->use_test_index([](lba_t, lba_t, std::unordered_map< lba_t, BlockInfo >&) { return ok(); },
+                         [&failures](lba_t s, lba_t, std::vector< homestore::blk_id >&) -> status {
+                             if (s == 3 && failures > 0) {
+                                 --failures;
+                                 return std::unexpected(std::make_error_condition(std::errc::io_error));
+                             }
+                             return ok();
+                         });
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    dev_->seed_commit_lsn(2);
+    fetcher_.should_fail = true;
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0).has_value());
+    ASSERT_TRUE(dev_->catch_up_retry_at().has_value());
+
+    // The retry: slots 3 and 5 are served and 4 is past retention. The pass's own advance fails at 3, so the final
+    // advance is the one that commits 3 and stops at 4; its checkpoint trigger fills 4.
+    fetcher_.should_fail = false;
+    fetcher_.range_script = {FetchRangeResult{.slots = {zero_slot(3), zero_slot(5)}, .next = -1, .reclaimed_below = 5}};
+    failures = 1;
+    int filled = 0;
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->set_checkpoint_trigger([this, &filled](bool) -> async_result< bool > {
+        if (dev_->commit_lsn() == 3 && filled++ == 0) { // the final advance, stopped at 4
+            auto const r = install(zero_slot(4));
+            EXPECT_TRUE(r && *r);
+        }
+        co_return false;
+    });
+
+    retry_catch_up_at(*dev_->catch_up_retry_at()); // the runner alone: no apply advances after it
+
+    EXPECT_EQ(failures, 0);
+    EXPECT_EQ(filled, 1);
+    EXPECT_EQ(dev_->missing_count(), 0u);
+    EXPECT_EQ(dev_->commit_lsn(), 5);
+    EXPECT_FALSE(dev_->catch_up_running());
+}
+
+// ── review of ab461da ──
+
+// A Sync's commit run checks for a fault after each wait: here the catch-up runner faults the partition while the run
+// is reading a slot, and the run then indexes nothing more and the apply fails.
+TEST_F(CraftRaftEntriesTest, SyncCommitRunStopsAtAFaultDuringASlotRead) {
+    int index_calls = 0;
+    auto const counting = [&index_calls](auto&&...) -> status {
+        ++index_calls;
+        return ok();
+    };
+    dev_->use_test_index(counting, counting);
+    journal_->slots = page_slots({0, 1, 2, 3}, /*zeros=*/true);
+    dev_->seed_lsns(3, {});
+    journal_->hold_read = true;
+    auto const ctx = make_test_proposal_ctx();
+    auto header = make_header(CraftEntryType::SyncRSCommitLSN);
+    auto key = make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/3, /*client_token=*/0, /*empty_slots=*/{});
+    dev_->raft_listener().on_commit(1, as_blob(header), as_blob(key), {}, ctx);
+    ASSERT_FALSE(take_test_proposal_outcome(ctx).has_value()); // reading slot 0
+
+    fault();
+    journal_->read_gate.complete(true);
+
+    auto const outcome = take_test_proposal_outcome(ctx);
+    ASSERT_TRUE(outcome.has_value());
+    ASSERT_FALSE(outcome->has_value());
+    EXPECT_EQ(outcome->error(), make_error_condition(volume_error::INTERNAL_ERROR));
+    EXPECT_EQ(index_calls, 0);
+    EXPECT_EQ(dev_->commit_lsn(), -1);
+}
+
+// An index failure with nothing left to fetch isn't a hole left for a baseline: the runner backs off and retries it,
+// rather than end with commit_lsn below the target until the next Sync.
+TEST_F(CraftRaftEntriesTest, CatchUpRetriesAnIndexFailureWithNothingLeftToFetch) {
+    int failures = 2; // the advance after the pass, then the final one
+    dev_->use_test_index([](lba_t, lba_t, std::unordered_map< lba_t, BlockInfo >&) { return ok(); },
+                         [&failures](lba_t s, lba_t, std::vector< homestore::blk_id >&) -> status {
+                             if (s == 4 && failures > 0) {
+                                 --failures;
+                                 return std::unexpected(std::make_error_condition(std::errc::io_error));
+                             }
+                             return ok();
+                         });
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    dev_->seed_commit_lsn(2);
+    fetcher_.should_fail = true;
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+    ASSERT_TRUE(dev_->catch_up_retry_at().has_value());
+    fetcher_.should_fail = false;
+    fetcher_.response = {zero_slot(3), zero_slot(4)};
+
+    retry_catch_up_at(*dev_->catch_up_retry_at());
+
+    EXPECT_EQ(failures, 0);
+    EXPECT_EQ(dev_->missing_count(), 0u);
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+    ASSERT_TRUE(dev_->catch_up_retry_at().has_value()) << "an index failure ended the runner with no retry";
+    EXPECT_FALSE(dev_->catch_up_running());
+
+    retry_catch_up_at(*dev_->catch_up_retry_at());
+
+    EXPECT_EQ(dev_->commit_lsn(), 4);
+    EXPECT_FALSE(dev_->catch_up_retry_at().has_value());
+}
+
+// ── review of a14b09b ──
+
+// Indexing work a runner gave up on (every slot fetched, but the index kept failing for the whole failed-pass budget)
+// starts a runner again at the next Sync, like a missing slot, so its retries continue once the index recovers.
+TEST_F(CraftRaftEntriesTest, ASyncRestartsARunnerForIndexingItGaveUpOn) {
+    bool broken = true;
+    int failures = 0; // more failures once `broken` is cleared
+    dev_->use_test_index([](lba_t, lba_t, std::unordered_map< lba_t, BlockInfo >&) { return ok(); },
+                         [&](lba_t s, lba_t, std::vector< homestore::blk_id >&) -> status {
+                             if (s == 4 && (broken || failures > 0)) {
+                                 if (!broken) --failures;
+                                 return std::unexpected(std::make_error_condition(std::errc::io_error));
+                             }
+                             return ok();
+                         });
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    dev_->seed_commit_lsn(2);
+    fetcher_.response = {zero_slot(3), zero_slot(4)};
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+    while (auto const at = dev_->catch_up_retry_at())
+        retry_catch_up_at(*at);
+    ASSERT_EQ(dev_->missing_count(), 0u);
+    ASSERT_EQ(dev_->commit_lsn(), 3);
+    ASSERT_FALSE(dev_->catch_up_running());
+
+    // The index recovers after two more failures: the new runner's final advance and the apply's own.
+    broken = false;
+    failures = 2;
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+    ASSERT_EQ(dev_->commit_lsn(), 3);
+    auto const at = dev_->catch_up_retry_at();
+    ASSERT_TRUE(at.has_value()) << "the Sync started no runner for the indexing";
+    retry_catch_up_at(*at);
+    EXPECT_EQ(dev_->commit_lsn(), 4);
 }
 
 // A restart reads the reclaim point back from the journal, and the floor's frontier from the durable state.

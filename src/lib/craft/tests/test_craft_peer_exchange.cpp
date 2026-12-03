@@ -39,6 +39,8 @@
 #include "coro_helpers.hpp"
 #include "mock_journal_backend.hpp"
 
+#include <limits>
+
 SISL_LOGGING_DEF(HOMEBLOCKS_LOG_MODS)
 SISL_OPTIONS_ENABLE(logging)
 SISL_LOGGING_INIT(HOMEBLOCKS_LOG_MODS)
@@ -462,6 +464,36 @@ TEST_F(CraftPeerExchangeTest, FetchRangeCapsTheScan) {
     ASSERT_TRUE(r.has_value());
     EXPECT_TRUE(r->slots.empty());
     EXPECT_EQ(r->next, CraftReplDev::k_fetch_range_max_scan);
+}
+
+// A request the callee couldn't walk safely is refused before any scan: an endpoint at INT64_MAX (`++lsn` would
+// overflow), a negative one, a range ending before it starts, and ranges out of order or overlapping (it would serve a
+// slot twice, or report a continuation behind one it passed).
+TEST_F(CraftPeerExchangeTest, FetchRangeRejectsRangesItCantWalk) {
+    dev_->seed_lsns(0, {}); // nothing held in 1..8: a request the callee accepts is answered with no slots
+    int64_t const max = std::numeric_limits< int64_t >::max();
+    for (auto const& ranges : std::vector< std::vector< LsnRange > >{
+             {{max - 1, max}}, {{-1, 2}}, {{5, 3}}, {{4, 8}, {1, 2}}, {{1, 5}, {4, 8}}, {{1, 2}, {2, 3}}}) {
+        auto r = do_fetch_range(*dev_, ranges, /*max_bytes=*/1024);
+        ASSERT_FALSE(r.has_value()) << ranges.front().first << ".." << ranges.front().second;
+        EXPECT_EQ(r.error(), std::make_error_condition(std::errc::invalid_argument));
+    }
+    EXPECT_TRUE(do_fetch_range(*dev_, {{1, 2}, {3, 4}}, /*max_bytes=*/1024).has_value());
+}
+
+// A read error after some slots were served ends the response there, keeping them, so a retry asks from the failing
+// slot instead of reading the same prefix again and failing at the same place.
+TEST_F(CraftPeerExchangeTest, FetchRangeEndsAtAReadErrorKeepingWhatItServed) {
+    for (int64_t l : {0, 1, 2})
+        add_slot(l, 0, /*len=*/4);
+    dev_->seed_lsns(2, {});
+    journal_->fail_on_read = 1;
+
+    auto r = do_fetch_range(*dev_, {{0, 2}}, /*max_bytes=*/1024);
+
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(lsns_of(*r), (std::vector< int64_t >{0}));
+    EXPECT_EQ(r->next, 1);
 }
 
 TEST_F(CraftPeerExchangeTest, FetchRangeReadErrorPropagates) {

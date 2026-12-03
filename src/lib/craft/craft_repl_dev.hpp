@@ -183,6 +183,10 @@ public:
     virtual status commit_data(homestore::multi_blk_id const& /* blkid */, bool /* recovering */) { return ok(); }
     // Fails the writes in flight past their deadline (see JournalWriteDeadlines). HomeBlocks calls it every second.
     virtual void expire_overdue() {}
+    // Runs `fn` off the caller, on a reactor of the backend's choosing: how the catch-up runner leaves the serial apply
+    // queue (request_catch_up()). The default runs it inline, for a test backend that has no reactors; the runner then
+    // holds its caller until its first suspension, which a mock peer that answers at once never reaches.
+    virtual void spawn(std::function< void() > fn) { fn(); }
     virtual ~CraftJournalBackend() = default;
 };
 
@@ -1308,6 +1312,8 @@ private:
     // iomgr's one-shot timers can't carry a per-partition delay: HomeBlocks' recurring 1 s timer sweeps it instead.
     void retry_catch_up(std::chrono::steady_clock::time_point now);
     async_status run_catch_up();
+    // Starts run_catch_up() through the journal backend's spawn(), off the caller (the apply queue).
+    void start_catch_up_runner();
     // One pass over `ranges` (the missing slots at or below the target): fetch_range requests of at most
     // catch_up_max_slots_ slots, each followed through its continuation, every returned slot installed. Returns how
     // many slots were resolved; fails only once the partition has faulted.
@@ -1316,7 +1322,8 @@ private:
     // it is still missing (a local alloc or write failure, or a client write still owns it); fails, having faulted the
     // partition, on a journal write that timed out or blocks that can't be committed, as write() does.
     async_result< bool > install_fetched_slot(JournalSlot& slot);
-    // stop(): no runner starts anymore, no retry is pending, and the active one is waited for.
+    // stop(): no runner starts anymore and no retry is pending (refuse_catch_up()), and the active one is waited for.
+    void refuse_catch_up();
     sisl::async::task< void > stop_catch_up();
     // Both halves back to back, for tests that apply a Sync without the queue.
     async_status apply_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint64_t client_token,
@@ -1356,9 +1363,10 @@ private:
 
     // A SyncRSCommitLSN apply's commit advance up to rs_commit_lsn: waits for a running commit (commit_mu_), then runs
     // its own through commit_impl(), so each slot it steps over reaches the index. Best effort: an indexing failure
-    // stops it just below the failing slot, logged, and the apply still succeeds. Returns at once if commit_lsn has
-    // already reached rs_commit_lsn.
-    async_status advance_commit_for_sync(int64_t rs_commit_lsn);
+    // stops it just below the failing slot, logged, and the apply still succeeds (index_failed, if given, is set).
+    // Fails INTERNAL_ERROR if the partition faults before or during the run. Returns at once if commit_lsn has already
+    // reached rs_commit_lsn.
+    async_status advance_commit_for_sync(int64_t rs_commit_lsn, bool* index_failed = nullptr);
     // commit_impl() for every caller: records a failed run's stop in last_commit_stop_ (and in `stop`, if given), and
     // clears it once a run gets past that slot.
     async_result< int64_t > run_commit(AsyncMutex::Lock const& lock, int64_t upto_lsn, IndexOps const* index,
@@ -1834,6 +1842,9 @@ private:
     // (snapshot, §4.9) and are left out of later passes. Reset when a run starts from idle, because it may reach a
     // different responder.
     int64_t catch_up_reclaimed_below_{-1};
+    // The runner's last final advance failed in the index (commit_lsn below the target with nothing missing): a Sync
+    // starts a runner for it as for a missing slot.
+    bool catch_up_index_pending_{false};
     uint64_t catch_up_max_bytes_{8ull * 1024 * 1024}; // per fetch_range response
     size_t catch_up_max_slots_{4096};                 // per fetch_range request, which is itself a message
     // Completed when the active runner ends, for a stop() waiting for it.

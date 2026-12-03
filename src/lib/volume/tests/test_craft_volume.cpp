@@ -574,6 +574,79 @@ TEST_F(CraftVolumeTest, UnappliedJournalWritesSurviveARestart) {
     remove(id);
 }
 
+#ifdef _PRERELEASE
+namespace {
+// The peer plane to one other device in this process: its callee entry points, called directly.
+class PeerDevice : public CraftPeerFetcher {
+public:
+    explicit PeerDevice(CraftReplDev* dev) : dev_{dev} {}
+    async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t, bool) override {
+        co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    }
+    async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >& lsns, uint32_t) override {
+        co_return co_await dev_->fetch_data(lsns);
+    }
+    async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
+                                                 uint32_t) override {
+        co_return co_await dev_->fetch_range(std::move(ranges), max_bytes);
+    }
+    async_result< std::vector< QuorumSlotResponse > > fetch_from_quorum(std::vector< int64_t >, uint32_t) override {
+        co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    }
+    async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t, bool, uint32_t) override {
+        co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    }
+
+private:
+    CraftReplDev* dev_;
+};
+} // namespace
+
+// Until payload transfer lands (resync.md §4.3, "Open: payload transfer"), a responder's fetch_data() returns a data
+// slot's journal record without its bytes. Over HomeStore on both sides, the lagging member refuses such slots: none
+// is journalled, they stay missing, commit_lsn stays below them, and the runner (on an IO reactor, off the apply
+// queue) backs off and retries rather than installing them empty.
+TEST_F(CraftVolumeTest, CatchUpRefusesASlotServedWithoutItsPayload) {
+    auto holder_info = craft_vol_info("craft_vol_catch_up_holder");
+    auto const holder_id = holder_info.id;
+    auto holder = create(std::move(holder_info));
+    ASSERT_TRUE(holder) << holder.error().message();
+    RemoveAtExit< CraftVolumeTest > const remove_holder{holder_id};
+    auto lagging_info = craft_vol_info("craft_vol_catch_up_lagging");
+    auto const lagging_id = lagging_info.id;
+    auto lagging = create(std::move(lagging_info));
+    ASSERT_TRUE(lagging) << lagging.error().message();
+    RemoveAtExit< CraftVolumeTest > const remove_lagging{lagging_id};
+
+    commit_login(*holder, 42 /* client_token */, 7 /* term */, 1000 /* raft_lsn */);
+    commit_login(*lagging, 42 /* client_token */, 7 /* term */, 1000 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&holder] { return (*holder)->craft_dev()->term() == 7; }));
+    ASSERT_TRUE(wait_until([&lagging] { return (*lagging)->craft_dev()->term() == 7; }));
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    for (int64_t dlsn = 0; dlsn < 3; ++dlsn) {
+        auto const w = write_slot(*holder, hdr, dlsn);
+        ASSERT_TRUE(w) << w.error().message();
+    }
+
+    PeerDevice peer{(*holder)->craft_dev()};
+    (*lagging)->craft_dev()->set_peer_fetcher(&peer);
+    commit_sync(*lagging, 2 /* rs_commit_lsn */, 42 /* client_token */, 7 /* term */, 1001 /* raft_lsn */);
+    bool const backed_off = wait_until([&lagging] { return (*lagging)->craft_dev()->catch_up_retry_at().has_value(); });
+    auto const commit_lsn = (*lagging)->craft_dev()->commit_lsn();
+    auto const missing = (*lagging)->craft_dev()->missing_count();
+    // Stopped and joined before `peer`, this frame's, goes, whether or not the wait timed out: a runner still fetching
+    // or retrying would use it freed. Reads need no apply.
+    auto const stopped = homeblocks::detail::sync_get((*lagging)->craft_dev()->stop_apply());
+    (*lagging)->craft_dev()->set_peer_fetcher(nullptr);
+
+    ASSERT_TRUE(stopped);
+    ASSERT_TRUE(backed_off);
+    EXPECT_EQ(commit_lsn, -1);
+    EXPECT_EQ(missing, 3u);
+    EXPECT_FALSE(reads_back(*lagging, hdr, 2 /* read_lsn */, 0 /* dlsn */));
+}
+#endif
+
 // Slots a SyncRSCommitLSN committed to the index read back after a restart, as do those it left in the journal.
 TEST_F(CraftVolumeTest, CommittedSlotsSurviveARestart) {
     auto info = craft_vol_info("craft_vol_committed_slots");
