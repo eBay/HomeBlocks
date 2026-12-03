@@ -3773,10 +3773,13 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                     durable_.logged_out_term = entry.term;
                     if (state_.term == entry.term) {
                         state_.client_token = 0;
-                        durable_.client_token = 0;
                         client_commit_lsn_ = -1; // no client: nothing caps a round, and no round runs (watchdog)
                     }
                     // else the login for this term hasn't applied yet: apply_internal_login() installs it ended.
+                    // The image's token is cleared on its own test, because the login's apply sets durable_ before it
+                    // awaits its persist and only then state_: a logout committing in between would otherwise leave
+                    // the ended session's token in every later image, and a restart would restore it.
+                    if (durable_.term == entry.term) durable_.client_token = 0;
                     LOGI("InternalLogout(term={}) lsn={}: session ended, no active client", entry.term, entry.lsn);
                 }
                 // else a retried logout whose first try committed: it has nothing left to do, and succeeds.

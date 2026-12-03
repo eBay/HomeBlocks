@@ -2795,6 +2795,27 @@ TEST_F(CraftRaftEntriesTest, ALogoutBehindAQueuedLoginSurvivesARestart) {
     EXPECT_EQ(dev_->client_token(), 0u);
 }
 
+// A logout commits while the login's apply waits for its persist: the login has set the image's term and token, not
+// yet the session. The image's token is cleared too, so the ended session's token isn't persisted again or restored.
+TEST_F(CraftRaftEntriesTest, ALogoutDuringALoginsPersistClearsTheImagesToken) {
+    auto* store = with_store();
+    store->hold = true; // the login's apply persists first
+    commit(1, make_header(CraftEntryType::InternalLogin), make_internal_login_key(7, /*term=*/1, /*rs=*/-1));
+    commit(2, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(7, /*term=*/1));
+
+    store->gate.complete(true);
+
+    EXPECT_EQ(dev_->term(), 1u);
+    EXPECT_TRUE(dev_->logged_out());
+    EXPECT_EQ(dev_->client_token(), 0u);
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->save_state()).has_value());
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->client_token, 0u);
+    restart(*store->saved, {});
+    EXPECT_EQ(dev_->client_token(), 0u);
+    EXPECT_TRUE(dev_->logged_out());
+}
+
 // An ordinary Sync of a logged-out session (a former leader's round, delayed or forwarded) is rejected at commit and
 // installs nothing. A login's Sync, which carries the old session's term and settles it for the next login, still
 // applies.

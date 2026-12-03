@@ -239,7 +239,9 @@ keep_alive, Resolve) fails with `craft_error::STALE_TERM`, and the watchdog runs
   names (retry).
 - No final `SyncRSCommitLSN`: settling a detached volume is the leader stand-in's (S10), which a committed logout
   authorizes. Lease expiry (a logout the watchdog proposes) is S10 too.
-- A logout whose first try committed but timed out succeeds when retried with the same term.
+- A logout whose proposal timed out may still have committed. Retrying it with the same term then returns
+  `craft_error::STALE_TERM`, because the session is already ended: the caller should take that as "logged out". Only a
+  duplicate `InternalLogout` entry for the same term (a forwarded or re-proposed one) is idempotent at commit.
 ---
 
 ### `keep_alive`
