@@ -147,7 +147,12 @@ inline std::pair< sisl::blob, sisl::blob > split_craft_message(sisl::blob const&
 // Version 2 adds a trailer after the Empty slots: the login attempt's term (uint64_t), for a login's Sync. It's needed
 // because a login's Sync can be forwarded or delayed and commit behind that login's LoginAborted, which re-admitted the
 // old session: its Empty verdicts would then void writes acked after the abort, and the session term it also carries
-// (the old one's) can't tell. A Sync that isn't a login's is written as version 1, because it has no login to check.
+// (the old one's) can't tell.
+// The two constants tag the two layouts, not two counters. A Sync that isn't a login's is still written as version 1,
+// byte-identical to what a release before 6.0.37 writes, because that release's parser accepts only version 1 at its
+// exact size: a member not yet upgraded keeps applying ordinary Syncs during a rolling upgrade, and only a login's Sync
+// needs the trailer. Version 1 must be decoded anyway, for the entries already in RAFT logs. The version also says
+// whether the trailer is present, so the size check stays exact: a version 2 key carries a nonzero login_term.
 struct SyncRSCommitLSNPayload {
     static constexpr uint8_t VERSION{1};
     static constexpr uint8_t VERSION_LOGIN{2};
