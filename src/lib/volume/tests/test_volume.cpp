@@ -270,6 +270,9 @@ TEST_F(VolumeTest, ALegacyVolumeHasNoExposure) {
     auto const id = vinfo.id;
     ASSERT_TRUE(homeblocks::detail::sync_get(hb->create_volume(std::move(vinfo))));
     EXPECT_EQ(hb->get_exposure(id), std::nullopt);
+    auto const r = homeblocks::detail::sync_get(hb->expose_volume(id, {.name = "c", .addr = "10.9.8.7"}));
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error(), std::errc::operation_not_supported);
     ASSERT_TRUE(homeblocks::detail::sync_get(hb->remove_volume(id)));
     ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
 }

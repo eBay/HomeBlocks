@@ -180,9 +180,11 @@ struct exposure_state {
 class exposure_handler {
 public:
     virtual ~exposure_handler() = default;
-    // The partition's exposure is now `s` (also once per partition when the handler is set): the partition's auth
+    // The partition's exposure is now `s` (also once per partition with an exposure record when the handler is set, a
+    // concealed one as an empty `s`): the partition's auth
     // follows it, and its sessions close when the client changed or the exposure is gone.
     virtual void on_exposure_changed(volume_id_t const& id, exposure_state const& s) = 0;
+    // local_endpoint() and mint_credential() may be called from any thread, for several partitions at once.
     // This member's {host, port} for the partition, std::nullopt while its replica can't serve.
     virtual std::optional< std::pair< std::string, uint16_t > > local_endpoint(volume_id_t const& id) = 0;
     // A fresh {username, password}, std::nullopt if none can be made.
@@ -389,9 +391,11 @@ public:
     // Exposes the partition to `client` and returns its exposure once applied on this member: the endpoints published
     // so far, which may not be every member's yet. Another client exposed meanwhile fails it with
     // device_or_resource_busy, a conceal meanwhile with operation_canceled. Both calls fail with UNKNOWN_VOLUME
-    // without a replica here, and OFFLINE until the replica's CRAFT device is attached.
+    // without a replica here, OFFLINE until the replica's CRAFT device is attached, and operation_not_supported
+    // outside CRAFT mode, in restricted mode or during shutdown.
     [[nodiscard]] virtual async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) = 0;
     // Conceals the partition from `client_name`, or from any client if empty; returns once applied on this member.
+    // device_or_resource_busy if another client is exposed.
     [[nodiscard]] virtual async_status conceal_volume(volume_id_t id, std::string client_name) = 0;
     // The partition's exposure on this member; std::nullopt if it has no CRAFT group here, or its log is still
     // replaying.

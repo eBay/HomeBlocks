@@ -373,13 +373,22 @@ private:
     void on_craft_snapshot_meta_blk_found(sisl::byte_view const& buf, void* cookie);
     void on_craft_exposure_meta_blk_found(sisl::byte_view const& buf, void* cookie);
     void write_craft_exposure(volume_id_t const& group_id, craft_exposure_rec& rec);
-    // Shutdown waits for an expose or conceal in progress.
-    struct ExposureRef;
-    // The volume's CRAFT device for an expose or conceal.
-    result< shared< CraftReplDev > > exposure_device(volume_id_t const& id) const;
+    // Shutdown waits while one is held.
+    class OutstandingRef {
+    public:
+        explicit OutstandingRef(HomeBlocksImpl& hb) : hb_{hb} { hb_.inc_ref(); }
+        OutstandingRef(OutstandingRef const&) = delete;
+        OutstandingRef& operator=(OutstandingRef const&) = delete;
+        ~OutstandingRef() { hb_.dec_ref(); }
+
+    private:
+        HomeBlocksImpl& hb_;
+    };
+    // The volume and its CRAFT device for an expose or conceal.
+    result< std::pair< volume_handle, shared< CraftReplDev > > > exposure_device(volume_id_t const& id) const;
     sisl::async::task< void > reconcile_craft_exposure(volume_id_t group_id);
     void start_craft_reconcile(volume_id_t const& group_id);
-    sisl::async::task< void > run_craft_reconcile(volume_id_t group_id);
+    sisl::async::task< void > run_craft_reconcile(volume_id_t group_id, shared< OutstandingRef > ref);
 
     void vol_gc();
 

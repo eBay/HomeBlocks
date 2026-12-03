@@ -173,17 +173,24 @@ TEST_F(ExposureApplyTest, AnotherClientOrTheSameNameFromAnotherAddressTakesOver)
     }
 }
 
-TEST_F(ExposureApplyTest, AnEndpointOfTheCurrentEpochIsAddedOrReplaced) {
+TEST_F(ExposureApplyTest, AnEndpointOfTheCurrentEpochIsAddedOrMovedKeepingItsCredential) {
     apply(10, k_client);
     auto r = apply(11, endpoint(10, 0, 1));
     EXPECT_TRUE(r.changed);
     EXPECT_FALSE(r.reconcile);
     EXPECT_EQ(s.endpoints.at(members[0]), make_endpoint(1));
 
-    r = apply(12, endpoint(10, 0, 5));
+    auto moved = make_endpoint(5);
+    moved.username = "user-1";
+    moved.password = "secret-1";
+    r = apply(12, AddEndpointEntry{.epoch = 10, .member = members[0], .endpoint = moved});
     EXPECT_TRUE(r.changed);
     EXPECT_EQ(s.endpoints.size(), 1u);
-    EXPECT_EQ(s.endpoints.at(members[0]), make_endpoint(5));
+    EXPECT_EQ(s.endpoints.at(members[0]), moved);
+
+    r = apply(13, endpoint(10, 0, 6));
+    EXPECT_FALSE(r.changed) << "a second credential of the epoch";
+    EXPECT_EQ(s.endpoints.at(members[0]), moved);
 }
 
 TEST_F(ExposureApplyTest, AnEndpointOfAnotherEpochOrOfNoExposureIsIgnored) {

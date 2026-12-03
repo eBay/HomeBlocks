@@ -1337,7 +1337,9 @@ TEST_F(CraftExposureTest, AConcealClearsTheExposureOfItsClientOrOfAny) {
     ASSERT_TRUE(expose(id, client_a));
     ASSERT_TRUE(wait_for_own_endpoint(id));
 
-    ASSERT_TRUE(conceal(id, client_b.name));
+    auto const other = conceal(id, client_b.name);
+    ASSERT_FALSE(other);
+    EXPECT_EQ(other.error(), std::errc::device_or_resource_busy);
     EXPECT_TRUE(hb()->get_exposure(id)->exposed());
     ASSERT_TRUE(conceal(id, client_a.name));
     EXPECT_EQ(hb()->get_exposure(id), exposure_state{});

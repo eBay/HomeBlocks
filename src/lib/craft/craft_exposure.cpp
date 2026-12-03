@@ -163,6 +163,10 @@ ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEnt
             auto const [it, added] = s.endpoints.try_emplace(e.member, e.endpoint);
             if (!added) {
                 if (it->second == e.endpoint) { return {}; }
+                // The member's first credential of the epoch may be handed out already: only its address moves.
+                if (it->second.username != e.endpoint.username || it->second.password != e.endpoint.password) {
+                    return {};
+                }
                 it->second = e.endpoint;
             }
             return {.changed = true};
