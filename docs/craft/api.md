@@ -227,9 +227,16 @@ active client" on every replica and clears `client_token`. Subsequent IO from th
 keep_alive, Resolve) fails with `craft_error::STALE_TERM`, and the watchdog runs no rounds.
 
 - The term is kept (C3), because terms only increase: the next login takes a higher one, and a cleared term could be
-  reused. The flag and the cleared token are persisted, because the entry may be compacted out of the RAFT log.
+  reused. The ended term (`logged_out_term`) and the cleared token are persisted, because the entry may be compacted
+  out of the RAFT log.
+- It's decided against the latest committed login, not the applied session, so every replica decides it the same way
+  even when its apply queue lags. A login that committed ahead of it but hasn't applied yet applies with its session
+  already ended.
+- An ordinary `SyncRSCommitLSN` of the ended session that commits behind the logout (a former leader's round) is
+  rejected; a login's Sync, which settles that session for the next login, is not.
 - `craft_error::NOT_LEADER` on a follower; `std::errc::device_or_resource_busy` while a login runs on the leader,
-  because that login replaces the session the logout names (retry).
+  including one that started while the logout waited for a round, because that login replaces the session the logout
+  names (retry).
 - No final `SyncRSCommitLSN`: settling a detached volume is the leader stand-in's (S10), which a committed logout
   authorizes. Lease expiry (a logout the watchdog proposes) is S10 too.
 - A logout whose first try committed but timed out succeeds when retried with the same term.

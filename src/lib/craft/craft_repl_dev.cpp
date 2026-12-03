@@ -1816,14 +1816,19 @@ async_status CraftReplDev::logout(craft::client_hdr hdr) {
     // Under watermark_mu_, because a background round or Resolve of this session holds it while its Sync is out: the
     // logout then commits behind that Sync, so the client's last resolved writes settle before its session ends.
     auto lock = co_await watermark_mu_.lock();
+    // Again once the lock is held: a login that started while this waited queues behind it, and replaces the session
+    // this logout names (as the unfinished-login cleanup rechecks).
+    if (login_running_.load(std::memory_order_acquire))
+        co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
     uint64_t client_token;
     {
         std::lock_guard lk{state_mu_};
         // Term-fenced: only the current session's client ends it. A session already logged out, or replaced by a
         // committed login, is STALE_TERM, because the caller is no longer its owner.
-        if (hdr.term == 0 || hdr.term != state_.term || hdr.term < login_fence_term_ || logged_out_) {
+        if (hdr.term == 0 || hdr.term != state_.term || hdr.term < login_fence_term_ ||
+            logged_out_at_locked(hdr.term)) {
             LOGW("logout rejected: stale term want={} got={}{}", state_.term, hdr.term,
-                 logged_out_ ? " (already logged out)" : "");
+                 logged_out_at_locked(hdr.term) ? " (already logged out)" : "");
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
         client_token = state_.client_token;
@@ -1895,7 +1900,7 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
             LOGW("write rejected: stale term want={} got={} dlsn={}", state_.term, hdr.term, dlsn);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
-        if (logged_out_) { // because the client ended its session: the volume has no owner until the next login
+        if (logged_out_at_locked(hdr.term)) { // the client ended its session: no owner until the next login
             LOGW("write rejected: session {} logged out dlsn={}", hdr.term, dlsn);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
@@ -2752,7 +2757,7 @@ async_result< craft::read_result > CraftReplDev::read(craft::client_hdr hdr, int
         }
         // A committed login has replaced this session: its truncation may have dropped an LBA's newest version, and
         // the older one isn't readable again until the login applies. Checked again once the read is done.
-        if (logged_out_) { // as for a write: no client owns the volume after a logout
+        if (logged_out_at_locked(hdr.term)) { // as for a write: no client owns the volume after a logout
             LOGW("read rejected: session {} logged out", hdr.term);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
@@ -3017,7 +3022,7 @@ async_result< craft::lsn_pair > CraftReplDev::keep_alive(craft::client_hdr hdr) 
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
         // Rejected too, because a keep_alive would move the commit frontier for a client that has left.
-        if (logged_out_) {
+        if (logged_out_at_locked(hdr.term)) {
             LOGW("keep_alive rejected: session {} logged out", hdr.term);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
@@ -3048,7 +3053,7 @@ void CraftReplDev::touch_watchdog() {
         // No session to watch before the first login or after a logout. The timer stays armed after a logout rather
         // than being cancelled, because cancel(wait=true) from this reactor could wait on its own tick; the tick
         // returns early instead (on_watchdog_tick()), and the next login's traffic touches it again.
-        if (state_.term == 0 || logged_out_) return;
+        if (state_.term == 0 || logged_out_locked()) return;
     }
     // Record activity unconditionally (cheap atomic store) before the arm-once check below, so even
     // the very first call -- which also arms the recurring timer -- leaves a fresh timestamp for that
@@ -3137,7 +3142,7 @@ void CraftReplDev::on_watchdog_tick() {
         // No round after a logout, because the watchdog watches a client and there is none: settling a detached
         // volume is the leader stand-in's job (S10), which a committed logout authorizes.
         std::lock_guard lk{state_mu_};
-        if (logged_out_) return;
+        if (logged_out_locked()) return;
     }
     // Only the leader proposes; followers' ticks just detect staleness.
     if (raft_proposer_ == nullptr || !raft_proposer_->is_leader()) return;
@@ -3252,7 +3257,7 @@ async_result< craft::resolution_result > CraftReplDev::request_resolution(craft:
     uint64_t client_token;
     {
         std::lock_guard lk{state_mu_};
-        if (!session_current_locked(hdr.term) || logged_out_) {
+        if (!session_current_locked(hdr.term) || logged_out_at_locked(hdr.term)) {
             LOGW("request_resolution rejected: stale, fenced or logged-out term want={} got={}", state_.term, hdr.term);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
@@ -3287,6 +3292,14 @@ async_result< craft::resolution_result > CraftReplDev::append(int64_t sync_to, u
         if (!session_current_locked(term)) {
             LOGW("append: term moved past the caller's ({} -> {}) -- abandoning sync_to={}", term, state_.term,
                  sync_to);
+            return craft::make_error_condition(craft::craft_error::STALE_TERM);
+        }
+        // A logout ends the session too. Checked here, not in session_current_locked(), which a replacing login still
+        // relies on for the session it replaces. After the wait it matters: a Resolve that passed
+        // request_resolution()'s check can queue behind a logout's proposal, and must not then propose a Sync for the
+        // ended session.
+        if (logged_out_at_locked(term)) {
+            LOGW("append: session {} logged out -- abandoning sync_to={}", term, sync_to);
             return craft::make_error_condition(craft::craft_error::STALE_TERM);
         }
         return std::nullopt;
@@ -3641,10 +3654,14 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
             if (entry.type == CraftEntryType::SyncRSCommitLSN) {
                 bool replaced;
                 bool aborted;
+                bool ended;
                 {
                     std::lock_guard sl{state_mu_};
                     replaced = entry.term < login_fence_term_;
                     aborted = entry.login_term != 0 && entry.login_term <= aborted_upto_;
+                    // An ordinary Sync of a session a committed InternalLogout ended. A login's Sync carries the old
+                    // session's term too, and settles it for the next login: it isn't this.
+                    ended = entry.login_term == 0 && logged_out_at_locked(entry.term);
                 }
                 if (aborted) {
                     // A login's Sync committing behind its login's LoginAborted (forwarded, or delayed). Rejected,
@@ -3652,6 +3669,12 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                     // and been acked, since.
                     LOGW("SyncRSCommitLSN({}) lsn={}: its login (term {}) was aborted -- rejected", entry.rs_commit_lsn,
                          entry.lsn, entry.login_term);
+                    rejected = craft::make_error_condition(craft::craft_error::STALE_TERM);
+                } else if (ended) {
+                    // A former leader's round, delayed or forwarded, committing behind the logout: the session has no
+                    // client to settle for, and settling a detached volume is the leader stand-in's job (S10).
+                    LOGW("SyncRSCommitLSN({}) lsn={}: session {} was logged out -- rejected", entry.rs_commit_lsn,
+                         entry.lsn, entry.term);
                     rejected = craft::make_error_condition(craft::craft_error::STALE_TERM);
                 } else if (replaced) {
                     // Proposed in a session that a committed InternalLogin has since replaced (another leader's round
@@ -3734,20 +3757,26 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
             }
             if (entry.type == CraftEntryType::InternalLogout) {
                 std::lock_guard sl{state_mu_};
-                if (entry.term != state_.term || entry.term < login_fence_term_) {
+                // Against the latest committed login, not state_.term: that's applied state, and a member whose
+                // queue lags (InternalLogin(T) committed, not yet applied) would reject a logout of T that the leader
+                // accepted, then admit T once the login applies.
+                if (entry.term != login_fence_term_) {
                     // A login committed ahead of it replaced the session it names, so it ends nothing: rejected
                     // rather than ending the newer session, whose client never asked.
-                    LOGW("InternalLogout(term={}) lsn={}: the session is {} (login at {}) -- rejected", entry.term,
-                         entry.lsn, state_.term, login_fence_term_);
+                    LOGW("InternalLogout(term={}) lsn={}: the latest committed login is {} -- rejected", entry.term,
+                         entry.lsn, login_fence_term_);
                     rejected = craft::make_error_condition(craft::craft_error::STALE_TERM);
-                } else if (!logged_out_) {
+                } else if (!logged_out_at_locked(entry.term)) {
                     // At commit, in log order, as a login's fence is, because a write or Sync of the old session
                     // committing behind it must already see the session ended. The term stays (C3).
-                    logged_out_ = true;
-                    durable_.logged_out = true;
-                    state_.client_token = 0;
-                    durable_.client_token = 0;
-                    client_commit_lsn_ = -1; // no client: nothing caps a round, and no round runs (watchdog)
+                    logged_out_term_ = entry.term;
+                    durable_.logged_out_term = entry.term;
+                    if (state_.term == entry.term) {
+                        state_.client_token = 0;
+                        durable_.client_token = 0;
+                        client_commit_lsn_ = -1; // no client: nothing caps a round, and no round runs (watchdog)
+                    }
+                    // else the login for this term hasn't applied yet: apply_internal_login() installs it ended.
                     LOGI("InternalLogout(term={}) lsn={}: session ended, no active client", entry.term, entry.lsn);
                 }
                 // else a retried logout whose first try committed: it has nothing left to do, and succeeds.
@@ -3858,7 +3887,7 @@ async_status CraftReplDev::apply_one(PendingApply const& entry) {
         // that it lost the term.
         co_return co_await apply_internal_login(entry.client_token, entry.term, entry.to_free, entry.republish);
     case CraftEntryType::InternalLogout:
-        // Its effects were made at commit; applied, the image records them (logged_out, the cleared token).
+        // Its effects were made at commit; applied, the image records them (logged_out_term, the cleared token).
         co_return ok();
     case CraftEntryType::LoginAborted:
         // Its effects were made at commit. Applied, it's recorded in the image, which keeps the lowered fence and
@@ -4181,7 +4210,7 @@ namespace {
 constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" little-endian
 // v4 adds the login fence and aborted_upto (S7 / SDSTOR-22910) at the header's end. A v3 image still decodes, with both
 // 0: a partition upgraded mid-life restarts as it was.
-// v5 adds logged_out (S7 / SDSTOR-26202) after them. A v4 image decodes with it false, because no logout existed then.
+// v5 adds logged_out_term (S7 / SDSTOR-26202) after them. A v4 image decodes with it 0, because no logout existed then.
 constexpr uint32_t k_durable_version = 5;
 constexpr uint32_t k_durable_version_v4 = 4;
 constexpr uint32_t k_durable_version_v3 = 3;
@@ -4203,10 +4232,10 @@ struct DurableHeaderV4 : DurableHeaderV3 {
     uint64_t aborted_upto;
 };
 struct DurableHeader : DurableHeaderV4 {
-    uint8_t logged_out;
+    uint64_t logged_out_term;
 };
 static_assert(sizeof(DurableHeaderV4) == sizeof(DurableHeaderV3) + 2 * sizeof(uint64_t), "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV4) + 1, "the image header is packed");
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV4) + sizeof(uint64_t), "the image header is packed");
 struct LoginRecord {
     uint64_t term;
     int64_t rs_commit_lsn;
@@ -4245,7 +4274,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
                                                          s.sync_watermark};
     h.fence_term = s.fence_term;
     h.aborted_upto = s.aborted_upto;
-    h.logged_out = s.logged_out ? 1 : 0;
+    h.logged_out_term = s.logged_out_term;
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
                                s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecord) +
                                frees * sizeof(int64_t));
@@ -4287,7 +4316,6 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         if (len < sizeof(DurableHeader)) return std::nullopt;
         std::memcpy(&h, buf, sizeof(h));
         hsize = sizeof(DurableHeader);
-        if (h.logged_out > 1) return std::nullopt;
     } else if (h.version == k_durable_version_v4) {
         if (len < sizeof(DurableHeaderV4)) return std::nullopt;
         std::memcpy(static_cast< DurableHeaderV4* >(&h), buf, sizeof(DurableHeaderV4));
@@ -4306,7 +4334,7 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                         .sync_watermark = h.sync_watermark,
                         .fence_term = h.fence_term,
                         .aborted_upto = h.aborted_upto,
-                        .logged_out = h.logged_out != 0};
+                        .logged_out_term = h.logged_out_term};
     int64_t prev = -1;
     for (uint32_t i = 0; i < h.n_empty; ++i) {
         int64_t lsn;
@@ -4350,6 +4378,9 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         prev_idx = r.raft_idx;
     }
     if (off != len) return std::nullopt;
+    // A logout ends a committed session: the applied one, or a login in the history that hasn't applied yet.
+    if (s.logged_out_term > std::max(s.term, s.logins.empty() ? uint64_t{0} : s.logins.rbegin()->first))
+        return std::nullopt;
     return s;
 }
 
@@ -4564,7 +4595,7 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         login_rs_ = d.logins;
         fence_term_ = d.fence_term;
         aborted_upto_ = d.aborted_upto;
-        logged_out_ = d.logged_out;
+        logged_out_term_ = d.logged_out_term;
         // A login that committed but didn't apply is in the history: its fence holds again.
         login_fence_term_ =
             std::max({login_fence_term_, d.term, d.logins.empty() ? uint64_t{0} : d.logins.rbegin()->first});
@@ -5216,8 +5247,9 @@ async_status CraftReplDev::apply_internal_login(uint64_t client_token, uint64_t 
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
         durable_.term = std::max(durable_.term, term);
-        durable_.client_token = client_token;
-        durable_.logged_out = false; // the new session has a client
+        // A logout that committed behind this login, while it waited to apply, ended its session already: it's
+        // installed ended, with no client, so it doesn't admit one again.
+        durable_.client_token = logged_out_at_locked(term) ? 0 : client_token;
     }
     if (auto r = co_await persist_state(); !r) {
         LOGE("apply_internal_login: persisting session term={} failed: {} -- new session NOT admitted, partition "
@@ -5232,9 +5264,8 @@ async_status CraftReplDev::apply_internal_login(uint64_t client_token, uint64_t 
         co_return std::unexpected(r.error());
     std::lock_guard lk{state_mu_};
     // Still newer: the session changes only here, one entry at a time, and at restore before the queue runs.
-    state_.client_token = client_token;
+    state_.client_token = logged_out_at_locked(term) ? 0 : client_token;
     state_.term = term;
-    logged_out_ = false; // here, with the term, because the new session is admitted from this point on
     client_commit_lsn_ = -1; // a new session starts with no confirmed prefix of its own
     LOGD("apply_internal_login client_token={} term={}", client_token, term);
     co_return ok();

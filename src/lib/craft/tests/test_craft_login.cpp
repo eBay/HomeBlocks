@@ -2379,6 +2379,7 @@ TEST_F(CraftLoginTest, ALogoutEndsTheSession) {
     EXPECT_EQ(dev_->term(), 1u);
     auto const w = start_write(/*dlsn=*/0, term);
     ASSERT_TRUE(w->has_value());
+    ASSERT_FALSE(w->value().has_value());
     EXPECT_EQ(w->value().error(), stale_term());
     auto const ka = homeblocks::detail::sync_get(dev_->keep_alive(hdr));
     ASSERT_FALSE(ka.has_value());
@@ -2454,6 +2455,64 @@ TEST_F(CraftLoginTest, ALoginAfterALogoutTakesTheNextTerm) {
     EXPECT_TRUE(w->value().has_value()) << w->value().error().message();
 }
 
+// A Resolve that passed its check, then waited for the watermark lock behind a logout, finds the session ended once
+// it has the lock: STALE_TERM, and no Sync proposed for the ended session.
+TEST_F(CraftLoginTest, AResolveQueuedBehindALogoutIsStale) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const term = login_ok(42);
+    craft::client_hdr const hdr{term, -1, -1};
+    auto held = std::make_optional(hold_watermark());
+    auto const out = std::make_shared< std::optional< status > >();
+    homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, craft::client_hdr hdr,
+                                  std::shared_ptr< std::optional< status > > out) -> sisl::async::task< void > {
+        *out = co_await dev->logout(hdr);
+    }(dev_, hdr, out));
+    auto const res = std::make_shared< std::optional< result< craft::resolution_result > > >();
+    homeblocks::detail::detach(
+        [](std::shared_ptr< CraftReplDev > dev, craft::client_hdr hdr,
+           std::shared_ptr< std::optional< result< craft::resolution_result > > > out) -> sisl::async::task< void > {
+            *out = co_await dev->request_resolution(hdr, /*upto=*/0);
+        }(dev_, hdr, res));
+    ASSERT_FALSE(out->has_value());
+    ASSERT_FALSE(res->has_value());
+    auto const proposed = proposer_.proposed.size();
+
+    held.reset(); // the logout goes first, then the Resolve
+
+    ASSERT_TRUE(out->has_value());
+    ASSERT_TRUE(out->value().has_value()) << out->value().error().message();
+    ASSERT_TRUE(res->has_value());
+    ASSERT_FALSE(res->value().has_value());
+    EXPECT_EQ(res->value().error(), stale_term());
+    EXPECT_EQ(proposer_.proposed.size(), proposed + 1) << "the logout's entry only";
+}
+
+// A logout waiting for the watermark lock, behind a round, while a login starts and queues behind it, is busy once it
+// has the lock, because that login replaces the session the logout names. The login then runs.
+TEST_F(CraftLoginTest, ALogoutFindsALoginStartedWhileItWaitedBusy) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const term = login_ok(42);
+    auto held = std::make_optional(hold_watermark());
+    auto const out = std::make_shared< std::optional< status > >();
+    homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, uint64_t term,
+                                  std::shared_ptr< std::optional< status > > out) -> sisl::async::task< void > {
+        *out = co_await dev->logout(craft::client_hdr{term, -1, -1});
+    }(dev_, term, out));
+    auto const login = start_login(/*client_token=*/43);
+    ASSERT_FALSE(out->has_value());
+
+    held.reset();
+
+    ASSERT_TRUE(out->has_value());
+    ASSERT_FALSE(out->value().has_value());
+    EXPECT_EQ(out->value().error(), std::make_error_condition(std::errc::device_or_resource_busy));
+    EXPECT_FALSE(dev_->logged_out());
+    ASSERT_TRUE(login->has_value());
+    ASSERT_TRUE(login->value().has_value()) << login->value().error().message();
+    EXPECT_EQ(login->value()->term, term + 1);
+}
 
 // Leadership moves just before the poll: it fails NOT_LEADER having fenced nobody, so it proposes no abort, because
 // a LoginAborted for its term could end the new leader's login at that same term.

@@ -429,10 +429,10 @@ struct CraftDurableState {
     // restart must not lift a fence, and an aborted term must never be reused.
     uint64_t fence_term{0};
     uint64_t aborted_upto{0};
-    // A committed InternalLogout ended the session at `term` (CraftReplDev::logged_out_). Persisted, because the
-    // logout's RAFT entry may be compacted away once a checkpoint covers it, and a restart must not admit the old client
-    // again.
-    bool logged_out{false};
+    // The highest session term a committed InternalLogout ended, 0 if none (CraftReplDev::logged_out_term_). Persisted,
+    // because the logout's RAFT entry may be compacted away once a checkpoint covers it, and a restart must not admit
+    // the old client again. It can be above `term`: a login that committed but hasn't applied, logged out behind it.
+    uint64_t logged_out_term{0};
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -863,10 +863,14 @@ public:
     AsyncMutex& watermark_mutex() { return watermark_mu_; }
 
     // Ends the unfinished-login cleanup's backoff, as if it had passed: the timer's next call retries at once.
-    // A committed InternalLogout ended the session (logged_out_).
+    // A committed InternalLogout ended the applied session (logged_out_term_).
     bool logged_out() const {
         std::lock_guard lk{state_mu_};
-        return logged_out_;
+        return logged_out_locked();
+    }
+    uint64_t logged_out_term() const {
+        std::lock_guard lk{state_mu_};
+        return logged_out_term_;
     }
     void end_unfinished_login_backoff() {
         std::lock_guard lk{state_mu_};
@@ -1407,7 +1411,10 @@ private:
     // True if a login poll has quiesced writes at term. Caller holds state_mu_.
     // A logout counts too, because after it no client owns the volume: a write still in flight from the old session
     // must not be acked, as for a fenced one.
-    bool write_quiesced_locked(uint64_t term) const { return term < fence_term_ || logged_out_; }
+    bool write_quiesced_locked(uint64_t term) const { return term < fence_term_ || logged_out_at_locked(term); }
+    // True if a committed InternalLogout ended the session at term. Caller holds state_mu_.
+    bool logged_out_at_locked(uint64_t term) const { return term != 0 && term <= logged_out_term_; }
+    bool logged_out_locked() const { return logged_out_at_locked(state_.term); }
     // Releases lsn's write claim. The release that empties in_flight_write_dlsns_ resumes the drain_writes() callers on
     // this thread, one at a time; a release made while it does leaves them to it.
     void release_slot_write(int64_t lsn);
@@ -1568,11 +1575,12 @@ private:
     // up until the next login or election. Written only by the one running login (login_running_).
     uint64_t login_attempt_term_{0};
     bool login_fenced_{false};
-    // Guarded by state_mu_: a committed InternalLogout ended the session at state_.term, and no client owns the volume
-    // until the next InternalLogin applies. A flag rather than a cleared term, because terms only increase (C3): the
-    // next login must still go above this one, and a cleared term would let a later login reuse it. Client IO at the
-    // logged-out term gets STALE_TERM; the login machinery still sees state_.term as the session it replaces.
-    bool logged_out_{false};
+    // Guarded by state_mu_: the highest session term a committed InternalLogout ended, 0 if none. No client owns the
+    // volume at that term, and a session above it needs a newer login. Set at commit, in log order, so it can be above
+    // state_.term: a login that committed but waits to apply, logged out behind it, applies already ended. A term
+    // rather than a flag, because the flag would be cleared when that login applies, admitting the ended session
+    // again. The term itself is kept (C3): terms only increase, and a cleared one would let a later login reuse it.
+    uint64_t logged_out_term_{0};
     static constexpr std::chrono::seconds k_unfinished_login_backoff{30};
     // Runs the pending cleanup, if this member leads and can serve, and none is running.
     void try_unfinished_login_cleanup();
