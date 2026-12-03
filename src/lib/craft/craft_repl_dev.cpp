@@ -3049,7 +3049,6 @@ void CraftReplDev::touch_watchdog() {
     if (watchdog_timeout_ns_ == 0) return;
     {
         std::lock_guard lk{state_mu_};
-        // Not yet logged in -- no session to watch.
         // No session to watch before the first login or after a logout. The timer stays armed after a logout rather
         // than being cancelled, because cancel(wait=true) from this reactor could wait on its own tick; the tick
         // returns early instead (on_watchdog_tick()), and the next login's traffic touches it again.
