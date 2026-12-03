@@ -11,6 +11,9 @@
 > returning-voter snapshot trigger*, § *Reconfiguration mechanics*). The wiki is the source of truth for *what*
 > resync guarantees. This page covers *how* HomeBlocks delivers it, and §3 lists what the code does today
 > and where it disagrees with the design.
+> **As built (December 2026).** S7 (login, abort, logout) has since landed (#227, #228, #230), and in places it departs
+> from this design. [s7-departures.md](s7-departures.md) lists each departure, why it was made, and the work it needs.
+> Several departures are intentional, and this design should adopt them.
 
 ## Overview: resync by case
 

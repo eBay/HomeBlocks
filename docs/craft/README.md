@@ -24,6 +24,7 @@ synchronization, and recovery bookkeeping. Write data never flows through the RA
 | [states.md](states.md) | Pointer to the canonical wiki page (slot states, read eligibility) |
 | [subtasks.md](subtasks.md) | Implementation sub-task breakdown (SDSTOR-22382 children) |
 | [resync.md](resync.md) | Resync design: cases with sequence diagrams, invariants, as-built state of `CraftReplDev`, and the implementation plan |
+| [s7-departures.md](s7-departures.md) | Where the S7 login code departs from resync.md, the S7 handoff, the wiki and these docs: why, and the work needed |
 
 ## Glossary
 
