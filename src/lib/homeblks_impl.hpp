@@ -128,15 +128,10 @@ private:
     // CRAFT creates, and CreateVolume applies, in flight on this node: an entry each, so one that ends never clears
     // another's (guarded by vol_lock_)
     std::unordered_multiset< volume_id_t > creating_vols_;
-    // CRAFT deletes in flight on this node, from their admission: a create of the volume meanwhile answers
-    // operation_in_progress. An entry each, as above (guarded by vol_lock_)
-    std::unordered_multiset< volume_id_t > deleting_vols_;
-    // CRAFT purges in flight on this node: a create of the volume meanwhile answers operation_in_progress, and a
-    // CreateVolume applying here makes no replica (guarded by vol_lock_)
-    std::unordered_set< volume_id_t > purging_vols_;
-    // CRAFT deletes here whose DeleteVolume may still commit, OM's or a failed create's rollback, one mark each from
-    // before it proposes: a create retry here doesn't hand back the replica it would remove, until the group goes
-    // (guarded by vol_lock_)
+    // Failed CRAFT creates here whose rollback's DeleteVolume may delete the group without having applied here yet
+    // (forwarded, or timed out), one mark each from before it proposes: a create retry here doesn't hand back the
+    // replica it would remove, until the group goes. OM never creates a volume it deleted again, so its own deletes
+    // need no mark (guarded by vol_lock_)
     std::unordered_multiset< volume_id_t > unfinished_deletes_;
 
     // Index tables recovered and not yet installed in a volume: volume id -> {table, its ordinal}. A volume takes its
@@ -265,9 +260,8 @@ public:
     // and index; it changes nothing (see the .cpp).
     void warn_if_create_wont_fit(int64_t lsn, sisl::blob const& key);
     // CRAFT: applies a committed DeleteVolume entry of volume `id`'s group on this member: it leaves the group. Runs on
-    // the RAFT commit thread, also for a log replay at restart.
-    void on_delete_volume_commit(volume_id_t const& id, int64_t lsn, sisl::blob const& key,
-                                 cintrusive< homestore::repl_req_ctx > const& ctx);
+    // the RAFT commit thread, also for a log replay at restart. Nothing waits on it: propose() answers its proposer.
+    void on_delete_volume_commit(volume_id_t const& id, int64_t lsn, sisl::blob const& key);
     // CRAFT: a volume's RAFT group was destroyed (rollback of its create, or the partition's removal): removes this
     // node's replica, if it has one. Called from HomeStore's reaper reactor: the teardown runs on a worker.
     // Removes `replica`, the destroyed group's replica of volume `id`, unless a newer replica has replaced it.
@@ -281,7 +275,7 @@ public:
     std::mutex craft_destroyed_mu_;
     std::set< volume_id_t > craft_destroyed_; // guarded by craft_destroyed_mu_
     // CRAFT: rolls a failed create back, deleting the partition through its group (see the .cpp). Blocks: never on a
-    // reactor. Returns whether it failed with its DeleteVolume still able to commit, the group staying meanwhile.
+    // reactor. Returns whether its DeleteVolume may delete the group without having applied here yet.
     bool remove_craft_group(volume_id_t const& id);
     // CRAFT: a RAFT group's last snapshot, in its own record: nuraft takes one every snapshot_freq_distance entries and
     // compacts the log on it, and needs it back after a restart. Empty if the group has none.
@@ -401,12 +395,13 @@ private:
     status validate_craft_volume(volume_info const& info) const;
     result< volume_handle > form_craft_volume(volume_info info);
     // CRAFT remove_volume on any member. delete_craft_volume blocks (proposing waits for a log flush on the leader,
-    // then for the apply here), so it runs on a thread of its own, never on a reactor.
+    // then for propose()'s answer), so it runs on a thread of its own, never on a reactor.
     async_status remove_craft_volume(volume_id_t id);
     status delete_craft_volume(volume_id_t const& id);
     status purge_craft_volume(volume_id_t const& id);
-    // A delete of volume `id` marks it before proposing, so the group's destruction, which clears every mark, can't
-    // come first; it unmarks its own mark once its outcome is final (unfinished_deletes_).
+    // A failed create's rollback marks volume `id` before proposing, so the group's destruction, which clears every
+    // mark, can't come first; it unmarks its own mark unless its DeleteVolume may still delete the group
+    // (unfinished_deletes_).
     void mark_unfinished_delete(volume_id_t const& id);
     void unmark_unfinished_delete(volume_id_t const& id);
     // This member left volume `id`'s group (a DeleteVolume's apply, a purge): ends its replica's proposals in flight,

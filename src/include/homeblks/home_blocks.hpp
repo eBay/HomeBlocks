@@ -379,12 +379,15 @@ public:
     // later, e.g. to bring a volume online on restart). The task is [[nodiscard]] regardless -- you must
     // co_await / sync_get it or no work happens.
     [[nodiscard]] virtual async_result< volume_handle > create_volume(volume_info info) = 0;
-    // A CRAFT volume (a partition) is deleted through its RAFT group, from any member: answers once the delete
-    // committed and applied here, and every member's replica goes a minute later. volume_error::UNKNOWN_VOLUME if the
-    // partition is unknown here, or already deleted here (also by a delete that beat this one). std::errc::timed_out
-    // when it didn't commit within craft_raft_propose_timeout_ms (a group without a leader gets one first, within the
-    // same deadline), or a shutdown ended the wait: it may still commit, and resending is safe. If it was proposed, a
-    // create of the volume here answers std::errc::operation_in_progress until its group is destroyed.
+    // A CRAFT volume (a partition) is deleted through its RAFT group, from any member, best effort: answers once the
+    // delete committed (this member leads, and has left the group), or once the leader accepted it (forwarded: a leader
+    // that fails before committing loses it), and every member's replica goes a minute later. What a delete leaves,
+    // failed or lost, is the reconcile's: partition_ids(), then purge_volume() of each partition OM no longer assigns
+    // to the node. volume_error::UNKNOWN_VOLUME if the partition is unknown here, or already deleted here (also by a
+    // delete that beat this one). craft_error::NOT_LEADER while its group has no leader (just formed, or just
+    // restarted), and volume_error::OFFLINE while it isn't active yet: resend. std::errc::timed_out when it got no
+    // answer within craft_raft_propose_timeout_ms, or a shutdown ended the wait: it may still commit, and resending is
+    // safe.
     [[nodiscard]] virtual async_status remove_volume(volume_id_t const& id) = 0;
 
     // get_volume returns a ready-to-use handle for an existing (created or recovered) volume, or
@@ -403,8 +406,8 @@ public:
     // partition move took it away, while this node was down): it needs neither a quorum nor a leader. On a partition
     // that is still alive, it takes this member out of the group for good: the group goes on one member short, and a
     // partition whose other members are gone is lost. Act only on an answer you trust.
-    // volume_error::UNKNOWN_VOLUME if this node holds neither the group nor a replica; std::errc::operation_in_progress
-    // while a create, or another purge, of the partition runs here (and a create sent here while it runs answers it).
+    // Idempotent: a partition already leaving answers OK. volume_error::UNKNOWN_VOLUME if this node holds neither the
+    // group nor a replica.
     [[nodiscard]] virtual async_status purge_volume(volume_id_t const& id) = 0;
 
     // CRAFT partition move: replaces member `out` of volume `id`'s RAFT group with `in`. Not supported yet: returns

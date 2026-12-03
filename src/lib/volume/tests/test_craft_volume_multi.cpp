@@ -766,7 +766,8 @@ TEST_F(CraftVolumeMultiTest, ALoginThatLostItsTermFailsStaleTerm) {
 
 // A member that isn't the leader deletes the partition: its DeleteVolume is forwarded to the leader and commits, every
 // member leaves the group as it applies it, and each member's replica goes when HomeStore's reaper destroys the group.
-// The delete answers once the entry applied on the member it was sent to: a repeat there finds the partition deleted.
+// The delete answers once the leader accepted the entry, which may not have applied on this member yet: a repeat there
+// proposes another DeleteVolume, which changes nothing, or finds the partition deleted.
 TEST_F(CraftVolumeMultiTest, AFollowerDeletesThePartitionOnEveryMember) {
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(22);
@@ -795,8 +796,8 @@ TEST_F(CraftVolumeMultiTest, AFollowerDeletesThePartitionOnEveryMember) {
         auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
         ASSERT_TRUE(deleted) << deleted.error().message();
         auto const again = homeblocks::detail::sync_get(hb()->remove_volume(id));
-        ASSERT_FALSE(again);
-        EXPECT_EQ(again.error(), make_error_condition(volume_error::UNKNOWN_VOLUME));
+        EXPECT_TRUE(again || again.error() == make_error_condition(volume_error::UNKNOWN_VOLUME))
+            << again.error().message();
     }
     EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
     ASSERT_TRUE(sync());
@@ -979,10 +980,9 @@ TEST_F(CraftVolumeMultiTest, ShutdownEndsADeleteWithoutADeadline) {
     ASSERT_TRUE(sync());
 }
 
-// A delete on a group that elects no leader within the deadline proposes nothing, and times out: here the one member up
-// restarted, and can't win an election alone. Without a deadline, a shutdown ends its wait the same way. Back with
-// its peers, the partition is whole until deleted again.
-TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderTimesOutAndProposesNothing) {
+// A delete on a group without a leader answers NOT_LEADER at once and proposes nothing: here the one member up
+// restarted, and can't win an election alone. Back with its peers, the partition is whole until deleted again.
+TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderAnswersNotLeaderAndProposesNothing) {
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(27);
     if (me() == 0) {
@@ -1001,42 +1001,21 @@ TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderTimesOutAndProposesNothing) {
 
     if (me() == 0) {
         g_helper->restart();
-        auto const timeout_ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
-        {
-            auto const rd = group(id);
-            ASSERT_NE(rd, nullptr);
-            auto const appended = rd->get_last_append_lsn();
-            HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 1000; });
-            auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
-            HB_SETTINGS_FACTORY().modifiable_settings(
-                [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
-            ASSERT_FALSE(deleted);
-            EXPECT_EQ(deleted.error(), std::make_error_condition(std::errc::timed_out)) << deleted.error().message();
-            EXPECT_TRUE(rd->get_leader_id().is_nil());
-            EXPECT_EQ(rd->get_last_append_lsn(), appended) << "nothing proposed";
-            EXPECT_FALSE(is_going_away(*rd));
-            EXPECT_TRUE(hb()->get_volume(id));
-            // Nothing proposed, nothing left to commit: the volume isn't guarded, and a create retry here gets it back.
-            auto const retried = homeblocks::detail::sync_get(hb()->create_volume(vol_info(27)));
-            ASSERT_TRUE(retried) << retried.error().message();
-            EXPECT_EQ(*retried, hb()->get_volume(id).value_or(nullptr));
-        }
-
-        // Without a deadline (0), it waits for a leader until a shutdown ends the wait, as the deadline would:
-        // timed_out. The group isn't held: it must not outlive the shutdown, which may free it.
-        HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 0; });
-        auto deleting =
-            std::async(std::launch::async, [&id] { return homeblocks::detail::sync_get(hb()->remove_volume(id)); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(500)); // waiting for a leader by now
-        auto stopped = std::async(std::launch::async, [] { g_helper->stop(); });
-        RELEASE_ASSERT(stopped.wait_for(std::chrono::seconds{30}) == std::future_status::ready,
-                       "the shutdown waited on a delete waiting for a leader");
-        auto const ended = deleting.get();
-        HB_SETTINGS_FACTORY().modifiable_settings(
-            [timeout_ms](auto& s) { s.craft_raft_propose_timeout_ms = timeout_ms; });
-        g_helper->start(); // first: the cases after this one need it
-        ASSERT_FALSE(ended);
-        EXPECT_EQ(ended.error(), std::make_error_condition(std::errc::timed_out)) << ended.error().message();
+        auto const rd = group(id);
+        ASSERT_NE(rd, nullptr);
+        auto const appended = rd->get_last_append_lsn();
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_FALSE(deleted);
+        EXPECT_EQ(deleted.error(), craft::make_error_condition(craft::craft_error::NOT_LEADER))
+            << deleted.error().message();
+        EXPECT_TRUE(rd->get_leader_id().is_nil());
+        EXPECT_EQ(rd->get_last_append_lsn(), appended) << "nothing proposed";
+        EXPECT_FALSE(is_going_away(*rd));
+        EXPECT_TRUE(hb()->get_volume(id));
+        // Nothing proposed, nothing left to commit: a create retry here gets the volume back.
+        auto const retried = homeblocks::detail::sync_get(hb()->create_volume(vol_info(27)));
+        ASSERT_TRUE(retried) << retried.error().message();
+        EXPECT_EQ(*retried, hb()->get_volume(id).value_or(nullptr));
     }
     ASSERT_TRUE(sync());
 
@@ -1049,9 +1028,9 @@ TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderTimesOutAndProposesNothing) {
 }
 
 // A purge here ends the waits on its group that have neither a deadline (craft_raft_propose_timeout_ms 0) nor a quorum:
-// a delete's, which answers not found once the group left this member, and a request's, which ends with timed_out as
-// the replica's removal starts, so that the replica goes. The members that were down keep the group until they purge
-// it.
+// a delete's, which answers not found once the reaper (a second here) stops the group's RAFT server, which cancels its
+// proposal, and a request's, which ends with timed_out as the replica's removal starts, so that the replica goes. The
+// members that were down keep the group until they purge it.
 TEST_F(CraftVolumeMultiTest, APurgeEndsTheWaitsOnItsGroup) {
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(28);

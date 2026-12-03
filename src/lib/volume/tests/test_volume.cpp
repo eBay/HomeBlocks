@@ -93,6 +93,24 @@ public:
             return !vol || (*vol)->is_destroying();
         });
     }
+
+    // Deletes a volume, resent as OM resends it while the volume's CRAFT group is still electing its leader (right
+    // after a restart): NOT_LEADER, or OFFLINE while the group isn't active yet.
+    template < typename HB >
+    static status remove_resending(HB const& hb, volume_id_t const& id) {
+        auto const electing = [](status const& st) {
+            return craft() && !st &&
+                (st.error() == craft::make_error_condition(craft::craft_error::NOT_LEADER) ||
+                 st.error() == make_error_condition(volume_error::OFFLINE));
+        };
+        auto st = homeblocks::detail::sync_get(hb->remove_volume(id));
+        for (auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+             electing(st) && std::chrono::steady_clock::now() < deadline;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            st = homeblocks::detail::sync_get(hb->remove_volume(id));
+        }
+        return st;
+    }
 };
 
 #ifdef _PRERELEASE
@@ -354,7 +372,8 @@ TEST_F(VolumeTest, CreateVolumeThenRecover) {
         auto hb = g_helper->inst();
         auto vol_mgr = hb;
         for (const auto& id : vol_ids) {
-            auto ret = homeblocks::detail::sync_get(vol_mgr->remove_volume(id));
+            // Right after the restart, a CRAFT volume's group may still be electing its leader.
+            auto ret = remove_resending(vol_mgr, id);
             ASSERT_TRUE(ret);
             // verify the volume is not there
             ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}));
