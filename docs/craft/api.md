@@ -470,12 +470,12 @@ HomeStore's reaper destroys the group a minute later (`repl_dev_cleanup_interval
 state record go with it. A partition this node doesn't know, or one already deleted here, answers
 `volume_error::UNKNOWN_VOLUME`; so does a delete that another delete of the partition beat to it. A delete that finds a
 create of the same volume running here waits for it first; a create sent here while the delete runs answers
-`operation_in_progress`. A group still electing its leader (right after a restart,
-say) gets one before the delete proposes: the election and the commit share the deadline `craft_raft_propose_timeout_ms`
-(10 s), past which the delete answers `timed_out`. Its entry may still commit, and resending it is safe; until the group
-is destroyed, a create of the volume on this member answers `operation_in_progress`. A shutdown ends
-the wait the same way, even with no deadline (0); in restricted mode, or once the node shuts down, a delete answers
-`operation_not_supported`, as a create does.
+`operation_in_progress`. A group still electing its leader (right after a restart, say) gets one before the delete
+proposes: the election and the commit share the deadline `craft_raft_propose_timeout_ms` (10 s), past which the delete
+answers `timed_out`. Its entry may still commit, and resending it is safe; if it was proposed, a create of the volume on
+this member answers `operation_in_progress` until the group is destroyed. A shutdown ends the wait the same way, even
+with no deadline (0); in restricted mode, or once the node shuts down, a delete answers `operation_not_supported`, as a
+create does.
 
 A failed create's rollback deletes its group the same way, from whichever member the create ran on.
 

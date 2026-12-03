@@ -635,11 +635,19 @@ static sisl::async::task< void > fail_create_on_propose_error(homestore::async_s
     }
 }
 
+// A DeleteVolume proposal's outcome here, and whether its entry may still commit: proposed, and its wait ended
+// (deadline, shutdown) before its commit, its rollback or HomeStore's refusal (final_proposal_error()) reached it here.
+// Any other failure is final, nothing proposed included.
+struct delete_outcome {
+    status st;
+    bool open{false};
+};
+
 // Proposes DeleteVolume to volume `id`'s group and waits, at most craft_raft_propose_timeout_ms (0: no deadline), for
 // it to commit and apply here. `stopping` (a shutdown) ends the waits as the deadline would, so a shutdown never waits
 // on a delete. Blocks: never on a reactor.
-static status propose_delete(shared< homestore::repl_dev > const& group, volume_id_t const& id,
-                             std::function< bool() > const& stopping) {
+static delete_outcome propose_delete(shared< homestore::repl_dev > const& group, volume_id_t const& id,
+                                     std::function< bool() > const& stopping) {
     auto const ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
     auto const waiting = [&] { return !stopping() && (ms == 0 || std::chrono::steady_clock::now() < deadline); };
@@ -652,9 +660,9 @@ static status propose_delete(shared< homestore::repl_dev > const& group, volume_
     while (!is_going_away(*group) && group->get_leader_id().is_nil() && waiting()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    if (is_going_away(*group)) { return std::unexpected(volume_error::OFFLINE); }
+    if (is_going_away(*group)) { return {std::unexpected(volume_error::OFFLINE)}; }
     // A leader elected during the last sleep came after the deadline: as none in time, nothing is proposed.
-    if (!waiting() || group->get_leader_id().is_nil()) { return timed_out; }
+    if (!waiting() || group->get_leader_id().is_nil()) { return {timed_out}; }
 
     auto ctx = intrusive< create_volume_ctx >{new create_volume_ctx()};
     auto applied = ctx->done_.get_future();
@@ -666,17 +674,17 @@ static status propose_delete(shared< homestore::repl_dev > const& group, volume_
         group->propose(sisl::blob{msg.data(), static_cast< uint32_t >(msg.size())}), id, request_id));
 
     // Past the deadline, or once stopping, the outcome is unknown: the entry may still commit (timed_out).
-    status st = timed_out;
+    delete_outcome out{timed_out, true};
     for (auto const poll = std::chrono::milliseconds(100);;) {
         auto const now = std::chrono::steady_clock::now();
         if (applied.wait_until(ms == 0 ? now + poll : std::min(deadline, now + poll)) == std::future_status::ready) {
-            st = applied.get();
+            out = {applied.get(), false};
             break;
         }
         if (!waiting()) { break; }
     }
     proposal_waiters().take(id, request_id);
-    return st;
+    return out;
 }
 
 result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
@@ -773,7 +781,7 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
         // Unfinished, the rollback's DeleteVolume may still commit, after a CreateVolume that applies here late: until
         // the group goes (on_craft_group_destroyed), a retry here doesn't hand that replica back. Still in flight here,
         // this create keeps retries out until then.
-        if (rollback && !remove_craft_group(id)) {
+        if (rollback && remove_craft_group(id)) {
             auto lg = std::scoped_lock(vol_lock_);
             unfinished_deletes_.insert(id);
         }
@@ -787,16 +795,16 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
 // group leaves it, whichever member the create ran on: with forwarding, a create proposes from a member that doesn't
 // lead too, where HomeStore's own destroy would fail NOT_LEADER. A member that already created its replica removes it
 // as the group is reaped (on_destroy). Bounded: without a quorum the entry can't commit, and the group stays. Returns
-// whether the group is gone or going.
+// whether it failed with its DeleteVolume still able to commit.
 bool HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
-    if (!group || is_going_away(**group)) { return true; } // gone, or already on its way out
+    if (!group || is_going_away(**group)) { return false; } // gone, or already on its way out
     // Failed while another delete of the group applied here: it goes all the same.
-    auto const st = propose_delete(*group, id, [this] { return is_shutting_down(); });
-    if (st || is_going_away(**group)) { return true; }
+    auto const [st, open] = propose_delete(*group, id, [this] { return is_shutting_down(); });
+    if (st || is_going_away(**group)) { return false; }
     LOGE("vol={}: failed to delete its RAFT group: {}", boost::uuids::to_string(id), st.error().message());
     COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
-    return false;
+    return open;
 }
 
 // OM places a volume by its own books, which miss what only this node knows, such as space a destroyed volume hasn't
@@ -1114,7 +1122,7 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
     }
 #endif
 
-    auto const st = propose_delete(*group, id, [this] { return is_shutting_down(); });
+    auto const [st, open] = propose_delete(*group, id, [this] { return is_shutting_down(); });
     if (st) {
         LOGI("vol={}: deleted: committed in its RAFT group, each member's replica goes as the group is reaped", id_str);
     } else if (is_going_away(**group)) {
@@ -1124,10 +1132,12 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
         return std::unexpected(volume_error::UNKNOWN_VOLUME);
     } else {
         LOGE("vol={}: DeleteVolume did not commit and apply here: {}", id_str, st.error().message());
-        // It may still commit: until the group goes (on_craft_group_destroyed), a create retry here doesn't hand back
-        // the replica it would remove. Marked before this delete stops counting as in flight here.
-        auto lg = std::scoped_lock(vol_lock_);
-        unfinished_deletes_.insert(id);
+        // Proposed, it may still commit: until the group goes (on_craft_group_destroyed), a create retry here doesn't
+        // hand back the replica it would remove. Marked before this delete stops counting as in flight here.
+        if (open) {
+            auto lg = std::scoped_lock(vol_lock_);
+            unfinished_deletes_.insert(id);
+        }
     }
     return st;
 }

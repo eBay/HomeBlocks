@@ -1016,6 +1016,10 @@ TEST_F(CraftVolumeMultiTest, ADeleteWithoutALeaderTimesOutAndProposesNothing) {
             EXPECT_EQ(rd->get_last_append_lsn(), appended) << "nothing proposed";
             EXPECT_FALSE(is_going_away(*rd));
             EXPECT_TRUE(hb()->get_volume(id));
+            // Nothing proposed, nothing left to commit: the volume isn't guarded, and a create retry here gets it back.
+            auto const retried = homeblocks::detail::sync_get(hb()->create_volume(vol_info(27)));
+            ASSERT_TRUE(retried) << retried.error().message();
+            EXPECT_EQ(*retried, hb()->get_volume(id).value_or(nullptr));
         }
 
         // Without a deadline (0), it waits for a leader until a shutdown ends the wait, as the deadline would:

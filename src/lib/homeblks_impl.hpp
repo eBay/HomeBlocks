@@ -134,9 +134,9 @@ private:
     // CRAFT purges in flight on this node: a create of the volume meanwhile answers operation_in_progress, and a
     // CreateVolume applying here makes no replica (guarded by vol_lock_)
     std::unordered_set< volume_id_t > purging_vols_;
-    // CRAFT deletes that failed here with the group alive, OM's or a failed create's rollback: the DeleteVolume may
-    // still commit, so a create retry here doesn't hand back the replica it would remove, until the group goes
-    // (guarded by vol_lock_)
+    // CRAFT deletes that failed here with the group alive and their DeleteVolume still able to commit, OM's or a
+    // failed create's rollback: a create retry here doesn't hand back the replica it would remove, until the group
+    // goes (guarded by vol_lock_)
     std::unordered_set< volume_id_t > unfinished_deletes_;
 
     // Index tables recovered and not yet installed in a volume: volume id -> {table, its ordinal}. A volume takes its
@@ -281,7 +281,7 @@ public:
     std::mutex craft_destroyed_mu_;
     std::set< volume_id_t > craft_destroyed_; // guarded by craft_destroyed_mu_
     // CRAFT: rolls a failed create back, deleting the partition through its group (see the .cpp). Blocks: never on a
-    // reactor. Returns whether the group is gone or going; false when it stays, its DeleteVolume may still commit.
+    // reactor. Returns whether it failed with its DeleteVolume still able to commit, the group staying meanwhile.
     bool remove_craft_group(volume_id_t const& id);
     // CRAFT: a RAFT group's last snapshot, in its own record: nuraft takes one every snapshot_freq_distance entries and
     // compacts the log on it, and needs it back after a restart. Empty if the group has none.
