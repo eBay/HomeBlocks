@@ -114,7 +114,11 @@ void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, 
 void CraftGroupListener::on_destroy(homestore::group_id_t const& group_id) {
     hb_->remove_craft_snapshot(group_id);
     hb_->remove_craft_exposure(group_id);
-    hb_->on_craft_group_destroyed(group_id);
+    // Only recorded here, because HomeStore calls this first in RaftReplDev::permanent_destroy(), before it destroys
+    // the group's superblock. Removing the volume now would force a checkpoint whose flush writes that superblock while
+    // it's being freed (HomeStore's cp_flush doesn't skip a group being destroyed). The removal starts once HomeStore
+    // has dropped the group (HomeBlocksImpl::on_craft_group_left()).
+    hb_->note_craft_group_destroyed(group_id);
 }
 
 static void log_member_change(homestore::group_id_t const& group_id, char const* event, std::string const& task_id,

@@ -249,6 +249,7 @@ public:
 
     void destroy_repl_dev_listener(homestore::group_id_t gid) override {
         LOGI("Destroying repl dev listener for group_id {}", boost::uuids::to_string(gid));
+        hb_->on_craft_group_left(gid); // after permanent_destroy(): a destroyed CRAFT group's replica is removed now
     }
 
 private:

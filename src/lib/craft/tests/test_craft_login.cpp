@@ -315,6 +315,12 @@ protected:
         ASSERT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(term, /*is_login=*/true)).has_value());
     }
     bool login_proposal_deadline_set() const { return dev_->login_proposal_deadline_.has_value(); }
+    // Logs in and returns the session's term, failing the test if the login fails.
+    uint64_t login_ok(uint64_t client_token) {
+        auto r = do_login(client_token);
+        EXPECT_TRUE(r.has_value()) << r.error().message();
+        return r.has_value() ? r->term : 0;
+    }
     // A device with a state store, so a persist can be held: replaces dev_ and journal_.
     MockCraftStateStore* with_store() {
         auto store = std::make_unique< MockCraftStateStore >();
@@ -325,6 +331,11 @@ protected:
         dev_->set_raft_proposer(&proposer_);
         dev_->set_peer_fetcher(&poller_);
         return raw;
+    }
+    void commit_logout(uint64_t term) {
+        std::vector< uint8_t > key(sizeof(InternalLogoutPayload));
+        serialize_internal_logout(key.data(), /*client_token=*/7, term);
+        commit_entry(CraftEntryType::InternalLogout, key);
     }
     void commit_aborted(uint64_t term) {
         std::vector< uint8_t > key(sizeof(LoginAbortedPayload));
@@ -2353,6 +2364,201 @@ TEST_F(CraftLoginTest, AFollowerRetriesItsOwnFailedAbort) {
     EXPECT_EQ(dev_->aborted_upto(), 1u);
     EXPECT_EQ(dev_->fence_term(), 0u);
     EXPECT_EQ(cleanups_pending(), 0u);
+}
+
+// ── logout (SDSTOR-26202) ──
+
+// A logout on the leader ends the session: the old client's write, read and keep_alive are STALE_TERM after it, and
+// the term is kept.
+TEST_F(CraftLoginTest, ALogoutEndsTheSession) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const term = login_ok(42);
+    ASSERT_EQ(term, 1u);
+    craft::client_hdr const hdr{term, -1, -1};
+
+    auto r = homeblocks::detail::sync_get(dev_->logout(hdr));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_TRUE(dev_->logged_out());
+    EXPECT_EQ(dev_->term(), 1u);
+    auto const w = start_write(/*dlsn=*/0, term);
+    ASSERT_TRUE(w->has_value());
+    ASSERT_FALSE(w->value().has_value());
+    EXPECT_EQ(w->value().error(), stale_term());
+    auto const ka = homeblocks::detail::sync_get(dev_->keep_alive(hdr));
+    ASSERT_FALSE(ka.has_value());
+    EXPECT_EQ(ka.error(), stale_term());
+    std::vector< uint8_t > buf(k_page_size);
+    sisl::sg_list dest;
+    dest.size = buf.size();
+    dest.iovs.push_back(iovec{buf.data(), buf.size()});
+    auto const rd =
+        homeblocks::detail::sync_get(dev_->read(hdr, /*read_lsn=*/-1, /*addr=*/0, k_page_size, std::move(dest)));
+    ASSERT_FALSE(rd.has_value());
+    EXPECT_EQ(rd.error(), stale_term());
+}
+
+// A logout at another term, or a second one, is STALE_TERM: only the session's own client ends it, once.
+TEST_F(CraftLoginTest, ALogoutAtAnotherTermIsStale) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const term = login_ok(42);
+
+    auto wrong = homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{term + 1, -1, -1}));
+    ASSERT_FALSE(wrong.has_value());
+    EXPECT_EQ(wrong.error(), stale_term());
+    EXPECT_FALSE(dev_->logged_out());
+
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{term, -1, -1})).has_value());
+    auto again = homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{term, -1, -1}));
+    ASSERT_FALSE(again.has_value());
+    EXPECT_EQ(again.error(), stale_term());
+}
+
+// A follower answers NOT_LEADER, because a logout reply has no room for a redirect.
+TEST_F(CraftLoginTest, ALogoutOnAFollowerIsNotLeader) {
+    commit_login(/*term=*/1);
+    proposer_.leader = false;
+
+    auto r = homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{1, -1, -1}));
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    EXPECT_TRUE(proposer_.proposed.empty());
+}
+
+// A logout while a login runs here is busy, because that login replaces the session the logout names.
+TEST_F(CraftLoginTest, ALogoutDuringALoginIsBusy) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    auto const login = start_login(/*client_token=*/43); // waits for login 1 to apply
+
+    auto r = homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{1, -1, -1}));
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::device_or_resource_busy));
+    expire_login_deadline();
+    ASSERT_TRUE(login->has_value());
+    dev_->resume_apply();
+}
+
+// A write admitted before the logout is still in its journal write when the logout commits: it isn't acked
+// (STALE_TERM), because its session has ended, but its slot is published, so the replacement login's resolution
+// finds it locally instead of losing it.
+TEST_F(CraftLoginTest, AWriteInFlightAcrossALogoutIsKeptButNotAcked) {
+    dev_->seed_lsns(2, {});
+    commit_login(/*term=*/1);
+    ASSERT_EQ(dev_->term(), 1u);
+    journal_->hold_write = true;
+    auto const w = start_write(/*dlsn=*/3, /*term=*/1);
+    ASSERT_FALSE(w->has_value());
+
+    commit_logout(/*term=*/1);
+    ASSERT_TRUE(dev_->logged_out());
+    journal_->write_gate.complete(true);
+
+    ASSERT_TRUE(w->has_value());
+    ASSERT_FALSE(w->value().has_value());
+    EXPECT_EQ(w->value().error(), stale_term());
+    EXPECT_EQ(dev_->last_append_lsn(), 3) << "its slot is published";
+    EXPECT_FALSE(dev_->is_missing(3));
+    EXPECT_TRUE(journal_->slots.count(3) > 0) << "journaled";
+}
+
+// The session's login has committed here but not applied yet: a logout of that session is OFFLINE (retry), not
+// STALE_TERM, because the client would read STALE_TERM as "already logged out" and leave the session active.
+TEST_F(CraftLoginTest, ALogoutBeforeItsLoginAppliesIsRetryable) {
+    dev_->pause_apply();
+    commit_login(/*term=*/1);
+    ASSERT_EQ(dev_->term(), 0u);
+
+    auto r = homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{1, -1, -1}));
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), make_error_condition(volume_error::OFFLINE));
+    EXPECT_TRUE(proposer_.proposed.empty());
+    dev_->resume_apply();
+    ASSERT_EQ(dev_->term(), 1u);
+    loop_back_proposals();
+    EXPECT_TRUE(homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{1, -1, -1})).has_value());
+    EXPECT_TRUE(dev_->logged_out());
+}
+
+// A login after a logout goes above the kept term and admits its client again.
+TEST_F(CraftLoginTest, ALoginAfterALogoutTakesTheNextTerm) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const first = login_ok(42);
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{first, -1, -1})).has_value());
+
+    auto const second = login_ok(43);
+
+    EXPECT_EQ(second, first + 1);
+    EXPECT_FALSE(dev_->logged_out());
+    EXPECT_EQ(dev_->client_token(), 43u);
+    auto const w = start_write(/*dlsn=*/0, second);
+    ASSERT_TRUE(w->has_value());
+    EXPECT_TRUE(w->value().has_value()) << w->value().error().message();
+}
+
+// A Resolve that passed its check, then waited for the watermark lock behind a logout, finds the session ended once
+// it has the lock: STALE_TERM, and no Sync proposed for the ended session.
+TEST_F(CraftLoginTest, AResolveQueuedBehindALogoutIsStale) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const term = login_ok(42);
+    craft::client_hdr const hdr{term, -1, -1};
+    auto held = std::make_optional(hold_watermark());
+    auto const out = std::make_shared< std::optional< status > >();
+    homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, craft::client_hdr hdr,
+                                  std::shared_ptr< std::optional< status > > out) -> sisl::async::task< void > {
+        *out = co_await dev->logout(hdr);
+    }(dev_, hdr, out));
+    auto const res = std::make_shared< std::optional< result< craft::resolution_result > > >();
+    homeblocks::detail::detach(
+        [](std::shared_ptr< CraftReplDev > dev, craft::client_hdr hdr,
+           std::shared_ptr< std::optional< result< craft::resolution_result > > > out) -> sisl::async::task< void > {
+            *out = co_await dev->request_resolution(hdr, /*upto=*/0);
+        }(dev_, hdr, res));
+    ASSERT_FALSE(out->has_value());
+    ASSERT_FALSE(res->has_value());
+    auto const proposed = proposer_.proposed.size();
+
+    held.reset(); // the logout goes first, then the Resolve
+
+    ASSERT_TRUE(out->has_value());
+    ASSERT_TRUE(out->value().has_value()) << out->value().error().message();
+    ASSERT_TRUE(res->has_value());
+    ASSERT_FALSE(res->value().has_value());
+    EXPECT_EQ(res->value().error(), stale_term());
+    EXPECT_EQ(proposer_.proposed.size(), proposed + 1) << "the logout's entry only";
+}
+
+// A logout waiting for the watermark lock, behind a round, while a login starts and queues behind it, is busy once it
+// has the lock, because that login replaces the session the logout names. The login then runs.
+TEST_F(CraftLoginTest, ALogoutFindsALoginStartedWhileItWaitedBusy) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const term = login_ok(42);
+    auto held = std::make_optional(hold_watermark());
+    auto const out = std::make_shared< std::optional< status > >();
+    homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, uint64_t term,
+                                  std::shared_ptr< std::optional< status > > out) -> sisl::async::task< void > {
+        *out = co_await dev->logout(craft::client_hdr{term, -1, -1});
+    }(dev_, term, out));
+    auto const login = start_login(/*client_token=*/43);
+    ASSERT_FALSE(out->has_value());
+
+    held.reset();
+
+    ASSERT_TRUE(out->has_value());
+    ASSERT_FALSE(out->value().has_value());
+    EXPECT_EQ(out->value().error(), std::make_error_condition(std::errc::device_or_resource_busy));
+    EXPECT_FALSE(dev_->logged_out());
+    ASSERT_TRUE(login->has_value());
+    ASSERT_TRUE(login->value().has_value()) << login->value().error().message();
+    EXPECT_EQ(login->value()->term, term + 1);
 }
 
 // Leadership moves just before the poll: it fails NOT_LEADER having fenced nobody, so it proposes no abort, because

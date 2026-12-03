@@ -82,14 +82,15 @@ namespace homeblocks {
 
 // 4 is reserved for the snapshot retention entries.
 ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN = 0, InternalLogin = 1, CreateVolume = 2, LoginAborted = 3,
-     AddExposure = 5, AddEndpoint = 6, RemExposure = 7);
+     AddExposure = 5, AddEndpoint = 6, RemExposure = 7, InternalLogout = 8);
 static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogin) == 1 &&
                   static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2 &&
                   static_cast< uint8_t >(CraftEntryType::LoginAborted) == 3 &&
                   static_cast< uint8_t >(CraftEntryType::AddExposure) == 5 &&
                   static_cast< uint8_t >(CraftEntryType::AddEndpoint) == 6 &&
-                  static_cast< uint8_t >(CraftEntryType::RemExposure) == 7,
+                  static_cast< uint8_t >(CraftEntryType::RemExposure) == 7 &&
+                  static_cast< uint8_t >(CraftEntryType::InternalLogout) == 8,
               "CraftEntryType values are persisted in the RAFT log: append new types, never reorder them");
 
 // ─── header blob ─────────────────────────────────────────────────────────────
@@ -146,7 +147,12 @@ inline std::pair< sisl::blob, sisl::blob > split_craft_message(sisl::blob const&
 // Version 2 adds a trailer after the Empty slots: the login attempt's term (uint64_t), for a login's Sync. It's needed
 // because a login's Sync can be forwarded or delayed and commit behind that login's LoginAborted, which re-admitted the
 // old session: its Empty verdicts would then void writes acked after the abort, and the session term it also carries
-// (the old one's) can't tell. A Sync that isn't a login's is written as version 1, because it has no login to check.
+// (the old one's) can't tell.
+// The two constants tag the two layouts, not two counters. A Sync that isn't a login's is still written as version 1,
+// byte-identical to what a release before 6.0.37 writes, because that release's parser accepts only version 1 at its
+// exact size: a member not yet upgraded keeps applying ordinary Syncs during a rolling upgrade, and only a login's Sync
+// needs the trailer. Version 1 must be decoded anyway, for the entries already in RAFT logs. The version also says
+// whether the trailer is present, so the size check stays exact: a version 2 key carries a nonzero login_term.
 struct SyncRSCommitLSNPayload {
     static constexpr uint8_t VERSION{1};
     static constexpr uint8_t VERSION_LOGIN{2};
@@ -180,6 +186,18 @@ struct LoginAbortedPayload {
     uint64_t term;
 };
 
+// ─── key blob: InternalLogout ─────────────────────────────────────────────────
+
+// `version` comes first, as in InternalLoginPayload. term is the session the logout ends, and client_token its client.
+// The term is carried, not taken from the member applying it, because a logout proposed in one session can commit
+// behind a newer login, and must then be rejected rather than end the newer session.
+struct InternalLogoutPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint64_t client_token;
+    uint64_t term;
+};
+
 // ─── key blob: CreateVolume ───────────────────────────────────────────────────
 
 // The key blob's fixed-size part, its header: num_members × member uuid follow it, then name_len name bytes. No
@@ -200,6 +218,10 @@ static_assert(sizeof(SyncRSCommitLSNPayload) == 1 + 3 * sizeof(uint64_t) + sizeo
               "SyncRSCommitLSNPayload must stay packed");
 static_assert(sizeof(InternalLoginPayload) == 1 + 3 * sizeof(uint64_t), "InternalLoginPayload must stay packed");
 static_assert(sizeof(LoginAbortedPayload) == 1 + 2 * sizeof(uint64_t), "LoginAbortedPayload must stay packed");
+static_assert(sizeof(InternalLogoutPayload) == 1 + 2 * sizeof(uint64_t), "InternalLogoutPayload must stay packed");
+static_assert(offsetof(InternalLogoutPayload, version) == 0 && offsetof(InternalLogoutPayload, client_token) == 1 &&
+                  offsetof(InternalLogoutPayload, term) == 9,
+              "InternalLogoutPayload's fields are persisted in this order: reordering them is a format change");
 static_assert(offsetof(LoginAbortedPayload, version) == 0 && offsetof(LoginAbortedPayload, client_token) == 1 &&
                   offsetof(LoginAbortedPayload, term) == 9,
               "LoginAbortedPayload's fields are persisted in this order: reordering them is a format change");
@@ -331,6 +353,28 @@ inline std::optional< LoginAbortedEntry > parse_login_aborted(sisl::blob const& 
     std::memcpy(&p, key.cbytes(), sizeof(p));
     if (p.version != LoginAbortedPayload::VERSION || p.term == 0) { return std::nullopt; }
     return LoginAbortedEntry{p.client_token, p.term};
+}
+
+inline void serialize_internal_logout(uint8_t* buf, uint64_t client_token, uint64_t term) {
+    auto* p = reinterpret_cast< InternalLogoutPayload* >(buf);
+    p->version = InternalLogoutPayload::VERSION;
+    p->client_token = client_token;
+    p->term = term;
+}
+
+struct InternalLogoutEntry {
+    uint64_t client_token;
+    uint64_t term;
+};
+
+// `key` is persisted RAFT log data, as for parse_internal_login. Returns std::nullopt if its size or version is wrong,
+// or its term is 0 (no session has term 0, so there is nothing to end).
+inline std::optional< InternalLogoutEntry > parse_internal_logout(sisl::blob const& key) {
+    if (key.size() != sizeof(InternalLogoutPayload)) { return std::nullopt; }
+    InternalLogoutPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    if (p.version != InternalLogoutPayload::VERSION || p.term == 0) { return std::nullopt; }
+    return InternalLogoutEntry{p.client_token, p.term};
 }
 
 inline size_t create_volume_key_size(size_t num_members, size_t name_len) {
