@@ -397,9 +397,9 @@ that succeeded (same id, size, page size and name, and the members its RAFT grou
 volume; any other create with that id fails with `invalid_argument`. A concurrent create of the same volume fails with
 `operation_in_progress`, and so does one made while a purge or a delete of it runs here, or while an earlier RAFT group
 of the volume is still being destroyed: HomeStore reaps a destroyed group, and the replicas follow it,
-`repl_dev_cleanup_interval_sec` (a minute by default) after its destroy commits. So does a retry on the member where a
-create failed with its rollback unfinished (its `DeleteVolume` timed out, and may still commit), until the group is
-destroyed, even once a late `CreateVolume` made the replica there. A create never proposes
+`repl_dev_cleanup_interval_sec` (a minute by default) after its destroy commits. So does a retry on a member where a
+delete of the volume, or a failed create's rollback, didn't finish (its `DeleteVolume` timed out, and may still
+commit), until the group is destroyed, even once the replica is there. A create never proposes
 into, or destroys, a group of the volume that it didn't form, and fails with `operation_in_progress` instead: one that a
 concurrent create on another member installs here, or one that outlived an earlier create without a replica on this
 member (the member crashed before the rollback, or its own create failed), which stays until it is destroyed.
@@ -472,7 +472,8 @@ state record go with it. A partition this node doesn't know, or one already dele
 create of the same volume running here waits for it first; a create sent here while the delete runs answers
 `operation_in_progress`. A group still electing its leader (right after a restart,
 say) gets one before the delete proposes: the election and the commit share the deadline `craft_raft_propose_timeout_ms`
-(10 s), past which the delete answers `timed_out`. Its entry may still commit, and resending it is safe. A shutdown ends
+(10 s), past which the delete answers `timed_out`. Its entry may still commit, and resending it is safe; until the group
+is destroyed, a create of the volume on this member answers `operation_in_progress`. A shutdown ends
 the wait the same way, even with no deadline (0); in restricted mode, or once the node shuts down, a delete answers
 `operation_not_supported`, as a create does.
 
@@ -491,7 +492,8 @@ the member out of the group for good (the group goes on one member short; a part
 lost), so it is for OM to decide. A purge answers `volume_error::UNKNOWN_VOLUME` when the node holds neither the group
 nor a replica, `operation_in_progress` while a create, or another purge, of the partition runs here, and
 `operation_not_supported` in legacy mode, in restricted mode, or once the node shuts down. A purge and a `DeleteVolume`
-applying here at once leave the group once: the later finds it leaving.
+applying here at once leave the group once: the later finds it leaving. A `CreateVolume` that applies here during a
+purge (a peer's create) makes no replica.
 
 The counters `craft_partitions_deleted` and `craft_partitions_purged` count the partitions this node left through a
 `DeleteVolume` (deletes, and failed creates' rollbacks) and through a purge; `craft_partition_teardowns_failed` those it
@@ -527,10 +529,10 @@ compaction isn't sent one: it stays behind until a partition move replaces it. `
     old group never gets the rollback. It keeps the old group, and the replica if the CreateVolume applied there first:
     a replica that never served, as the create failed. A retry that makes it a member again would meet its old RAFT
     log and term under the new group's ID. `partition_ids()` lists the leftover, and `purge_volume()` drops it.
-- A create that times out and whose rollback times out too leaves the outcome open: its `CreateVolume` and the
-  rollback's `DeleteVolume` may both still commit, one after the other. The member that ran the create refuses a retry
-  until the group is destroyed, but forgets that at a restart; another member answers a retry with the replica
-  between the two applies, and that replica then goes with the group.
+- A delete that times out, a failed create's rollback included, leaves its outcome open: its `DeleteVolume` may still
+  commit (after a late `CreateVolume`, for a rollback). The member it ran on refuses a create retry until the group is
+  destroyed, but forgets that at a restart; another member can answer a retry with its replica before the
+  `DeleteVolume` applies there, and that replica then goes with the group.
 
 ---
 

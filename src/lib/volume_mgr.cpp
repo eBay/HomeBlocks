@@ -529,15 +529,15 @@ async_result< volume_handle > HomeBlocksImpl::create_craft_volume(volume_info in
         // A create of this volume still in flight here decides it, even once its replica exists: it may yet time out
         // and roll the group back. So does its CreateVolume, while it applies here, and a purge or a delete of it
         // running here: the create waits for none of them.
-        if (creating_vols_.contains(id) || deleting_vols_.contains(id)) {
+        if (creating_vols_.contains(id) || deleting_vols_.contains(id) || purging_vols_.contains(id)) {
             co_return std::unexpected(std::errc::operation_in_progress);
         }
         if (auto it = vol_map_.find(id); it != vol_map_.end()) {
             // A replica whose group is gone or going is removed with it: e.g. a failed create whose CreateVolume still
-            // committed before its rollback's destroy. So may one whose create failed here with its rollback unfinished
-            // (its DeleteVolume may still commit). Not a volume to hand back, whatever its parameters.
+            // committed before its rollback's destroy. So may one whose delete here, or whose create's rollback here,
+            // didn't finish (its DeleteVolume may still commit). Not a volume to hand back, whatever its parameters.
             if (it->second->is_destroying() || (it->second->is_craft() && (!group || is_going_away(**group))) ||
-                unfinished_rollbacks_.contains(id)) {
+                unfinished_deletes_.contains(id)) {
                 LOGE("vol={}: its previous replica is still being removed", vol_str);
                 co_return std::unexpected(std::errc::operation_in_progress);
             }
@@ -775,7 +775,7 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
         // this create keeps retries out until then.
         if (rollback && !remove_craft_group(id)) {
             auto lg = std::scoped_lock(vol_lock_);
-            unfinished_rollbacks_.insert(id);
+            unfinished_deletes_.insert(id);
         }
         return std::unexpected(st.error());
     }
@@ -856,34 +856,47 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
     // shuts down would itself never be shut down.
     inc_ref();
     status st = std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+    auto const id = entry->id;
+    // A purge running here, or one that left the group already, takes this member out of it: no replica to make for the
+    // reaper to remove. (A peer's create; a create of the volume here would have kept the purge out.) The group is
+    // looked up before vol_lock_: never call into HomeStore holding it.
+    auto const group = homestore::hs()->repl_service().get_repl_dev(id);
+    bool purged = group && is_going_away(**group);
     if (is_shutting_down()) {
         LOGW("vol={} lsn={}: HomeBlocks is shutting down, no replica created here", vol_str, lsn);
     } else {
-        // In flight like a create, on every member, with an entry of its own beside a create of the volume running
-        // here: until the replica is published, its group isn't one without a replica, a leadership won meanwhile stays
-        // here, and a create of the volume sent here waits.
-        auto const id = entry->id;
         {
             auto lg = std::scoped_lock(vol_lock_);
-            creating_vols_.insert(id);
+            purged = purged || purging_vols_.contains(id);
+            // In flight like a create, on every member, with an entry of its own beside a create of the volume running
+            // here: until the replica is published, its group isn't one without a replica, a leadership won meanwhile
+            // stays here, a create or a purge of the volume sent here answers operation_in_progress, and a delete
+            // waits.
+            if (!purged) { creating_vols_.insert(id); }
         }
+        if (purged) {
+            LOGW("vol={} lsn={}: a purge takes this member out of the group, no replica created here", vol_str, lsn);
+            st = std::unexpected(std::errc::operation_in_progress);
+        } else {
 #ifdef _PRERELEASE
-        // Holds this apply before its local create: for a test, a CreateVolume that applies past its create's deadline.
-        if (auto const ms = iomgr_flip::instance()->get_test_flip< long >("craft_create_volume_apply_delay_ms")) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{*ms});
-        }
+            // Holds this apply before its local create: for a test, a CreateVolume that applies past its create's
+            // deadline.
+            if (auto const ms = iomgr_flip::instance()->get_test_flip< long >("craft_create_volume_apply_delay_ms")) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{*ms});
+            }
 #endif
-        st = create_craft_volume_local(std::move(*entry));
-        if (st) {
-            if (auto const vol = get_volume(id)) { notify_craft_volume_created(*vol); }
+            st = create_craft_volume_local(std::move(*entry));
+            if (st) {
+                if (auto const vol = get_volume(id)) { notify_craft_volume_created(*vol); }
+            }
+            {
+                auto lg = std::scoped_lock(vol_lock_);
+                creating_vols_.erase(creating_vols_.find(id));
+            }
+            // An election meanwhile was dropped, so leadership is checked again whatever the outcome, because each
+            // needs its follow-up: failed, whether to hand leadership off; succeeded, the unfinished-login cleanup.
+            on_craft_group_leader(id);
         }
-        {
-            auto lg = std::scoped_lock(vol_lock_);
-            creating_vols_.erase(creating_vols_.find(id));
-        }
-        // An election meanwhile was dropped, so leadership is checked again whatever the outcome, because each needs
-        // its follow-up: failed, whether to hand leadership off; succeeded, the unfinished-login cleanup.
-        on_craft_group_leader(id);
     }
     dec_ref();
     if (!st) { LOGE("vol={} lsn={}: failed to create the volume locally: {}", vol_str, lsn, st.error().message()); }
@@ -1111,6 +1124,10 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
         return std::unexpected(volume_error::UNKNOWN_VOLUME);
     } else {
         LOGE("vol={}: DeleteVolume did not commit and apply here: {}", id_str, st.error().message());
+        // It may still commit: until the group goes (on_craft_group_destroyed), a create retry here doesn't hand back
+        // the replica it would remove. Marked before this delete stops counting as in flight here.
+        auto lg = std::scoped_lock(vol_lock_);
+        unfinished_deletes_.insert(id);
     }
     return st;
 }
@@ -1193,9 +1210,9 @@ void HomeBlocksImpl::note_craft_group_destroyed(volume_id_t const& id) {
         craft_handed_off_at_.erase(id);
     }
     {
-        // Gone, its unfinished rollback has nothing left to delete.
+        // Gone, an unfinished delete of it has nothing left to delete.
         auto lg = std::scoped_lock(vol_lock_);
-        unfinished_rollbacks_.erase(id);
+        unfinished_deletes_.erase(id);
     }
     std::lock_guard lk{craft_destroyed_mu_};
     craft_destroyed_.insert(id);
@@ -1461,17 +1478,19 @@ status HomeBlocksImpl::purge_craft_volume(volume_id_t const& id) {
     auto const id_str = boost::uuids::to_string(id);
     {
         auto lg = std::scoped_lock(vol_lock_);
-        if (creating_vols_.contains(id)) { return std::unexpected(std::errc::operation_in_progress); }
-        // In flight like a create until done: a create of the volume sent here meanwhile answers operation_in_progress,
-        // rather than form a group this purge would then leave.
-        creating_vols_.insert(id);
+        if (creating_vols_.contains(id) || purging_vols_.contains(id)) {
+            return std::unexpected(std::errc::operation_in_progress);
+        }
+        // In flight until done: a create of the volume sent here meanwhile answers operation_in_progress, rather than
+        // form a group this purge would then leave, and a CreateVolume applying here makes no replica.
+        purging_vols_.insert(id);
     }
     struct InFlight {
         HomeBlocksImpl& hb;
         volume_id_t const id;
         ~InFlight() {
             auto lg = std::scoped_lock(hb.vol_lock_);
-            hb.creating_vols_.erase(hb.creating_vols_.find(id));
+            hb.purging_vols_.erase(id);
         }
     } const in_flight{*this, id};
 #ifdef _PRERELEASE

@@ -1528,6 +1528,62 @@ TEST_F(CraftVolumeTest, ACreateDuringADeleteHereIsRefused) {
     ASSERT_TRUE(wait_for_group_gone(id));
 }
 
+// A delete that timed out may still commit: until its group goes, a create retry here answers operation_in_progress
+// rather than hand back the replica the late DeleteVolume removes. Here the DeleteVolume's apply is held past the
+// delete's deadline; once the group is gone, the volume is created anew.
+TEST_F(CraftVolumeTest, ARetryAfterATimedOutDeleteWaitsForTheGroup) {
+    auto const info = craft_vol_info("craft_vol_retry_after_delete");
+    auto const id = info.id;
+    ASSERT_TRUE(create(clone(info)));
+    auto const propose_ms = HB_DYNAMIC_CONFIG(craft_raft_propose_timeout_ms);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_raft_propose_timeout_ms = 1000; });
+    g_helper->set_retval_flip("craft_delete_volume_apply_delay_ms", 3000 /* ms */);
+    auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+    HB_SETTINGS_FACTORY().modifiable_settings([propose_ms](auto& s) { s.craft_raft_propose_timeout_ms = propose_ms; });
+    auto const retry = create(clone(info));
+    g_helper->remove_flip("craft_delete_volume_apply_delay_ms");
+    ASSERT_FALSE(deleted);
+    EXPECT_EQ(deleted.error(), std::make_error_condition(std::errc::timed_out)) << deleted.error().message();
+    ASSERT_FALSE(retry);
+    EXPECT_EQ(retry.error(), std::errc::operation_in_progress);
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+    ASSERT_TRUE(wait_for_group_gone(id));
+    auto const anew = create(clone(info));
+    ASSERT_TRUE(anew) << anew.error().message();
+}
+
+// A CreateVolume that applies here while a purge of its volume runs here (a peer's create: one of this node's own would
+// have kept the purge out) makes no replica: the purge takes this member out of the group.
+TEST_F(CraftVolumeTest, ACreateVolumeAppliedDuringAPurgeMakesNoReplica) {
+    auto const info = craft_vol_info("craft_vol_apply_purging");
+    auto const id = info.id;
+    // A group without a replica here, as a peer's create leaves one until its CreateVolume applies here.
+    g_helper->set_flip_point("craft_create_volume_apply_error", 1);
+    g_helper->set_flip_point("craft_create_volume_no_rollback", 1);
+    ASSERT_FALSE(create(clone(info)));
+    g_helper->remove_flip("craft_create_volume_apply_error");
+    g_helper->remove_flip("craft_create_volume_no_rollback");
+    ASSERT_FALSE(hb()->get_volume(id));
+
+    g_helper->set_retval_flip("craft_purge_volume_delay_ms", 2000 /* ms */);
+    std::promise< status > purged;
+    auto purging =
+        std::thread([this, &id, &purged] { purged.set_value(homeblocks::detail::sync_get(hb()->purge_volume(id))); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the purge is held after its check by now
+    std::vector< uint8_t > key(create_volume_key_size(info.members.size(), info.name.size()));
+    serialize_create_volume(key.data(), info);
+    std::dynamic_pointer_cast< HomeBlocksImpl >(hb())->on_create_volume_commit(
+        1000 /* lsn */, sisl::blob{key.data(), static_cast< uint32_t >(key.size())}, {} /* ctx: a peer's entry */,
+        false /* replaying */);
+    EXPECT_FALSE(hb()->get_volume(id)) << "a replica made while the purge runs";
+    purging.join();
+    g_helper->remove_flip("craft_purge_volume_delay_ms");
+    auto const st = purged.get_future().get();
+    ASSERT_TRUE(st) << st.error().message();
+    ASSERT_TRUE(wait_for_group_gone(id));
+    EXPECT_FALSE(hb()->get_volume(id));
+}
+
 // A create that times out, whose rollback times out too: its DeleteVolume may still commit. Here its CreateVolume
 // applies past the create's deadline, and the rollback's DeleteVolume is held after it. A retry meanwhile answers
 // operation_in_progress rather than hand back the replica the DeleteVolume then removes; once the group is gone, the

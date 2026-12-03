@@ -383,7 +383,8 @@ public:
     // committed and applied here, and every member's replica goes a minute later. volume_error::UNKNOWN_VOLUME if the
     // partition is unknown here, or already deleted here (also by a delete that beat this one). std::errc::timed_out
     // when it didn't commit within craft_raft_propose_timeout_ms (a group without a leader gets one first, within the
-    // same deadline), or a shutdown ended the wait: it may still commit, and resending is safe.
+    // same deadline), or a shutdown ended the wait: it may still commit, and resending is safe. Until its group is
+    // destroyed, a create of the volume here then answers std::errc::operation_in_progress.
     [[nodiscard]] virtual async_status remove_volume(volume_id_t const& id) = 0;
 
     // get_volume returns a ready-to-use handle for an existing (created or recovered) volume, or

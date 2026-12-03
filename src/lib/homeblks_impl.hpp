@@ -131,9 +131,13 @@ private:
     // CRAFT deletes in flight on this node, from their admission: a create of the volume meanwhile answers
     // operation_in_progress. An entry each, as above (guarded by vol_lock_)
     std::unordered_multiset< volume_id_t > deleting_vols_;
-    // CRAFT creates that failed here and whose rollback didn't finish: its DeleteVolume may still commit, so a retry
-    // here doesn't hand back a replica their CreateVolume made late, until the group goes (guarded by vol_lock_)
-    std::unordered_set< volume_id_t > unfinished_rollbacks_;
+    // CRAFT purges in flight on this node: a create of the volume meanwhile answers operation_in_progress, and a
+    // CreateVolume applying here makes no replica (guarded by vol_lock_)
+    std::unordered_set< volume_id_t > purging_vols_;
+    // CRAFT deletes that failed here with the group alive, OM's or a failed create's rollback: the DeleteVolume may
+    // still commit, so a create retry here doesn't hand back the replica it would remove, until the group goes
+    // (guarded by vol_lock_)
+    std::unordered_set< volume_id_t > unfinished_deletes_;
 
     // Index tables recovered and not yet installed in a volume: volume id -> {table, its ordinal}. A volume takes its
     // table at load; one left by a create that crashed stays, holding its ordinal, until that volume's next create
