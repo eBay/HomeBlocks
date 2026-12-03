@@ -538,6 +538,24 @@ void HomeBlocksImpl::on_init_complete() {
         });
     }
 
+    // CRAFT groups' exposures, before the groups replay their logs onto them; a gone group's goes, as its snapshot's.
+    homestore::hs()->meta_service().register_handler(
+        craft_exposure_meta_name,
+        [this](homestore::meta_blk* mblk, sisl::byte_view buf, size_t size) {
+            on_craft_exposure_meta_blk_found(std::move(buf), reinterpret_cast< void* >(mblk));
+        },
+        nullptr /*recovery_comp_cb*/, true /* do_crc */);
+    homestore::hs()->meta_service().read_sub_sb(craft_exposure_meta_name);
+    {
+        std::lock_guard lk{craft_exposure_mu_};
+        std::erase_if(craft_exposures_, [](auto& entry) {
+            if (homestore::hs()->repl_service().get_repl_dev(entry.first)) { return false; }
+            LOGI("CRAFT exposure record of group {}, which is gone: removed", boost::uuids::to_string(entry.first));
+            entry.second.sb.destroy();
+            return true;
+        });
+    }
+
     // volume SB
     homestore::hs()->meta_service().register_handler(
         volume::VOL_META_NAME,

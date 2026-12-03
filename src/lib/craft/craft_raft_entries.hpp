@@ -14,11 +14,15 @@
  *********************************************************************************/
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -28,7 +32,7 @@
 
 // ─── CRAFT RAFT entry types ───────────────────────────────────────────────────
 //
-// Three entry types ride the RAFT log in the CRAFT backend. None carries
+// These entry types ride the RAFT log in the CRAFT backend. None carries
 // volume write data — write data travels point-to-point via the client broadcast
 // and is journalled locally. These entries carry only control-plane metadata:
 //
@@ -51,9 +55,14 @@
 //     the RAFT group; every member creates its local volume when it commits.
 //     Applied by the volume layer (the partition has no CraftReplDev before it).
 //
+//   AddExposure, AddEndpoint, RemExposure — the partition's exposure: the client it
+//     is exposed to and each member's endpoint for it. Proposed by any member;
+//     applied by every replica.
+//
 // Wire layout:
 //   header blob → CraftEntryHeader  (type, request id)
-//   key blob    → SyncRSCommitLSNPayload | InternalLoginPayload | CreateVolumeHeader | LoginAbortedPayload
+//   key blob    → SyncRSCommitLSNPayload | InternalLoginPayload | CreateVolumeHeader | LoginAbortedPayload |
+//                 AddExposureHeader | AddEndpointHeader | RemExposureHeader
 //
 // Proposed through repl_dev::propose() as one message, the header followed by the key, which every member receives
 // as the header with an empty key: split_craft_message() splits it again.
@@ -67,16 +76,20 @@
 // are fixed (append new types, never reorder them), and the request id. All of these are persisted in the
 // RAFT log: a layout change is a format change.
 //
-// Parsing: parse_sync_rs_commit_lsn, parse_internal_login, parse_create_volume and parse_login_aborted
-// below, which validate the persisted key before trusting it.
+// Parsing: the parse_* functions below, which validate the persisted key before trusting it.
 
 namespace homeblocks {
 
-ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN, InternalLogin, CreateVolume, LoginAborted);
+// 4 is reserved for the snapshot retention entries.
+ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN = 0, InternalLogin = 1, CreateVolume = 2, LoginAborted = 3,
+     AddExposure = 5, AddEndpoint = 6, RemExposure = 7);
 static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogin) == 1 &&
                   static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2 &&
-                  static_cast< uint8_t >(CraftEntryType::LoginAborted) == 3,
+                  static_cast< uint8_t >(CraftEntryType::LoginAborted) == 3 &&
+                  static_cast< uint8_t >(CraftEntryType::AddExposure) == 5 &&
+                  static_cast< uint8_t >(CraftEntryType::AddEndpoint) == 6 &&
+                  static_cast< uint8_t >(CraftEntryType::RemExposure) == 7,
               "CraftEntryType values are persisted in the RAFT log: append new types, never reorder them");
 
 // ─── header blob ─────────────────────────────────────────────────────────────
@@ -364,6 +377,162 @@ inline std::optional< volume_info > parse_create_volume(sisl::blob const& key) {
     v.repl_mode = replication_mode::CRAFT;
     v.members = std::move(members);
     return v;
+}
+
+// ─── key blobs: the exposure entries ──────────────────────────────────────────
+
+// Each is its fixed header, then the strings its lengths name, in field order. The peer id is raw bytes, as in
+// CreateVolumeHeader.
+#pragma pack(push, 1)
+struct AddExposureHeader {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint16_t name_len;
+    uint16_t addr_len;
+};
+
+// epoch: the RAFT index of the AddExposure the endpoint answers; one that has been replaced since is ignored.
+struct AddEndpointHeader {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint64_t epoch;
+    uint8_t member[sizeof(boost::uuids::uuid)];
+    uint16_t port;
+    uint16_t host_len;
+    uint16_t username_len;
+    uint16_t password_len;
+};
+
+// An empty name conceals the partition from whichever client it is exposed to.
+struct RemExposureHeader {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint16_t name_len;
+};
+#pragma pack(pop)
+static_assert(sizeof(AddExposureHeader) == 1 + 2 * sizeof(uint16_t) && offsetof(AddExposureHeader, version) == 0 &&
+                  offsetof(AddExposureHeader, name_len) == 1 && offsetof(AddExposureHeader, addr_len) == 3,
+              "AddExposureHeader's fields are persisted in this order: reordering them is a format change");
+static_assert(sizeof(AddEndpointHeader) == 1 + sizeof(uint64_t) + sizeof(boost::uuids::uuid) + 4 * sizeof(uint16_t) &&
+                  offsetof(AddEndpointHeader, version) == 0 && offsetof(AddEndpointHeader, epoch) == 1 &&
+                  offsetof(AddEndpointHeader, member) == 9 && offsetof(AddEndpointHeader, port) == 25 &&
+                  offsetof(AddEndpointHeader, host_len) == 27 && offsetof(AddEndpointHeader, username_len) == 29 &&
+                  offsetof(AddEndpointHeader, password_len) == 31,
+              "AddEndpointHeader's fields are persisted in this order: reordering them is a format change");
+static_assert(sizeof(RemExposureHeader) == 1 + sizeof(uint16_t) && offsetof(RemExposureHeader, version) == 0 &&
+                  offsetof(RemExposureHeader, name_len) == 1,
+              "RemExposureHeader's fields are persisted in this order: reordering them is a format change");
+
+namespace detail {
+template < typename Header >
+std::vector< uint8_t > exposure_key(Header const& h, std::initializer_list< std::string_view > strings) {
+    size_t len = sizeof(h);
+    for (auto const s : strings) {
+        len += s.size();
+    }
+    std::vector< uint8_t > buf(len);
+    std::memcpy(buf.data(), &h, sizeof(h));
+    auto* tail = buf.data() + sizeof(h);
+    for (auto const s : strings) {
+        if (!s.empty()) { std::memcpy(tail, s.data(), s.size()); }
+        tail += s.size();
+    }
+    return buf;
+}
+
+// The Header at the start of `key` and the strings after it, whose lengths lens(header) gives; `key` must hold exactly
+// those bytes.
+template < typename Header, typename Lens >
+auto parse_exposure_key(sisl::blob const& key, Lens lens)
+    -> std::optional< std::pair< Header, std::array< std::string, std::tuple_size_v< decltype(lens(Header{})) > > > > {
+    constexpr size_t N = std::tuple_size_v< decltype(lens(Header{})) >;
+    if (key.size() < sizeof(Header)) { return std::nullopt; }
+    Header h;
+    std::memcpy(&h, key.cbytes(), sizeof(h));
+    if (h.version != Header::VERSION) { return std::nullopt; }
+    auto const sizes = lens(h);
+    size_t total = sizeof(h);
+    for (auto const len : sizes) {
+        total += len;
+    }
+    if (key.size() != total) { return std::nullopt; }
+    std::array< std::string, N > out;
+    auto const* tail = reinterpret_cast< char const* >(key.cbytes()) + sizeof(h);
+    for (size_t i = 0; i < N; ++i) {
+        out[i].assign(tail, sizes[i]);
+        tail += sizes[i];
+    }
+    return std::pair{h, std::move(out)};
+}
+} // namespace detail
+
+// The serializers take strings within uint16_t: callers validate lengths first (exposure_strings_fit()).
+inline bool exposure_strings_fit(std::initializer_list< std::string_view > strings) {
+    return std::ranges::all_of(strings, [](auto s) { return s.size() <= UINT16_MAX; });
+}
+
+inline std::vector< uint8_t > serialize_add_exposure(exposure_client const& c) {
+    AddExposureHeader const h{.version = AddExposureHeader::VERSION,
+                              .name_len = static_cast< uint16_t >(c.name.size()),
+                              .addr_len = static_cast< uint16_t >(c.addr.size())};
+    return detail::exposure_key(h, {c.name, c.addr});
+}
+
+// std::nullopt if the key doesn't parse or names no client.
+inline std::optional< exposure_client > parse_add_exposure(sisl::blob const& key) {
+    auto p = detail::parse_exposure_key< AddExposureHeader >(
+        key, [](AddExposureHeader const& h) { return std::array< uint16_t, 2 >{h.name_len, h.addr_len}; });
+    if (!p || p->second[0].empty()) { return std::nullopt; }
+    return exposure_client{std::move(p->second[0]), std::move(p->second[1])};
+}
+
+struct AddEndpointEntry {
+    uint64_t epoch;
+    peer_id_t member;
+    exposure_endpoint endpoint;
+};
+
+inline std::vector< uint8_t > serialize_add_endpoint(uint64_t epoch, peer_id_t const& member,
+                                                     exposure_endpoint const& ep) {
+    AddEndpointHeader h{.version = AddEndpointHeader::VERSION,
+                        .epoch = epoch,
+                        .member = {},
+                        .port = ep.port,
+                        .host_len = static_cast< uint16_t >(ep.host.size()),
+                        .username_len = static_cast< uint16_t >(ep.username.size()),
+                        .password_len = static_cast< uint16_t >(ep.password.size())};
+    std::memcpy(h.member, &member, sizeof(h.member));
+    return detail::exposure_key(h, {ep.host, ep.username, ep.password});
+}
+
+// std::nullopt if the key doesn't parse, its epoch is 0 (no exposure has it) or it names no host.
+inline std::optional< AddEndpointEntry > parse_add_endpoint(sisl::blob const& key) {
+    auto p = detail::parse_exposure_key< AddEndpointHeader >(key, [](AddEndpointHeader const& h) {
+        return std::array< uint16_t, 3 >{h.host_len, h.username_len, h.password_len};
+    });
+    if (!p || p->first.epoch == 0 || p->second[0].empty()) { return std::nullopt; }
+    AddEndpointEntry e{.epoch = p->first.epoch,
+                       .member = {},
+                       .endpoint = {.host = std::move(p->second[0]),
+                                    .port = p->first.port,
+                                    .username = std::move(p->second[1]),
+                                    .password = std::move(p->second[2])}};
+    std::memcpy(&e.member, p->first.member, sizeof(p->first.member));
+    return e;
+}
+
+inline std::vector< uint8_t > serialize_rem_exposure(std::string_view client_name) {
+    RemExposureHeader const h{.version = RemExposureHeader::VERSION,
+                              .name_len = static_cast< uint16_t >(client_name.size())};
+    return detail::exposure_key(h, {client_name});
+}
+
+// The client name, empty for any client; std::nullopt if the key doesn't parse.
+inline std::optional< std::string > parse_rem_exposure(sisl::blob const& key) {
+    auto p = detail::parse_exposure_key< RemExposureHeader >(
+        key, [](RemExposureHeader const& h) { return std::array< uint16_t, 1 >{h.name_len}; });
+    if (!p) { return std::nullopt; }
+    return std::move(p->second[0]);
 }
 
 } // namespace homeblocks

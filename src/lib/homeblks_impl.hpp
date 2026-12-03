@@ -33,6 +33,7 @@
 #include <homestore/superblk_handler.hpp>
 #include <homestore/fault_cmt_service.hpp>
 #include "hb_internal.hpp"
+#include "craft/craft_exposure.hpp"
 #include "volume/volume.hpp"
 #include "volume/volume_chunk_selector.hpp"
 
@@ -133,6 +134,19 @@ private:
     std::mutex craft_snapshot_mu_;
     std::unordered_map< volume_id_t, superblk< craft_snapshot_sb_t > > craft_snapshot_sbs_; // guarded by the same
 
+    // CRAFT groups' exposures, by group: read at boot, updated as their entries apply. The handler is called under
+    // craft_exposure_mu_, so it sees each group's changes in log order.
+    struct craft_exposure_rec {
+        superblk< craft_exposure_sb_t > sb{craft_exposure_meta_name};
+        exposure_state state;
+    };
+    mutable std::mutex craft_exposure_mu_;
+    std::unordered_map< volume_id_t, craft_exposure_rec > craft_exposures_; // guarded by craft_exposure_mu_
+    shared< exposure_handler > exposure_handler_;                           // guarded by craft_exposure_mu_
+    // Groups still replaying their logs at boot: their state may be behind or ahead of the log until done.
+    std::unordered_set< volume_id_t > craft_exposure_replaying_; // guarded by craft_exposure_mu_
+    ExposureReconciler craft_reconciler_{[this](volume_id_t id) { return reconcile_craft_exposure(id); }};
+
     // CRAFT reattaches started and not done yet, and what their waiters await: completed when the count drops to 0.
     std::mutex craft_reattach_mu_;
     uint32_t craft_reattaching_{0};                                             // guarded by craft_reattach_mu_
@@ -198,6 +212,11 @@ public:
     std::vector< volume_id_t > volume_ids() const final;
 
     [[nodiscard]] async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) final;
+    [[nodiscard]] async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) final;
+    [[nodiscard]] async_status conceal_volume(volume_id_t id, std::string client_name) final;
+    std::optional< exposure_state > get_exposure(volume_id_t const& id) const final;
+    void set_exposure_handler(std::shared_ptr< exposure_handler > handler) final;
+    void reconcile_exposure(volume_id_t const& id) final { trigger_craft_reconcile(id); }
 
     // Index
     shared< hs_index_table_t > recover_index_table(homestore::superblk< homestore::index_table_sb >&& sb);
@@ -228,6 +247,19 @@ public:
     sisl::io_blob_safe craft_snapshot(volume_id_t const& group_id);
     void save_craft_snapshot(volume_id_t const& group_id, homestore::snapshot_context& ctx);
     void remove_craft_snapshot(volume_id_t const& group_id);
+    // CRAFT: applies a committed AddExposure, AddEndpoint or RemExposure of the group, its record written before the
+    // handler hears of it, and completes this node's proposal of it. Nothing reaches the handler while `replaying`.
+    // Runs on the RAFT commit thread.
+    void on_craft_exposure_commit(volume_id_t const& group_id, int64_t lsn, CraftEntryType type, sisl::blob const& key,
+                                  cintrusive< homestore::repl_req_ctx > const& ctx, bool replaying);
+    void remove_craft_exposure(volume_id_t const& group_id);
+    // CRAFT: a group got its listener (`recovered`: its log is still to replay), or has replayed its log. Once
+    // replayed, the handler hears of the group's exposure and this member's endpoint is reconciled.
+    void on_craft_group_listened(volume_id_t const& group_id, bool recovered);
+    void on_craft_group_replayed(volume_id_t const& group_id);
+    // CRAFT: gets this member's endpoint for the group into its exposure if it is due (endpoint_to_publish()), on a
+    // worker, never two at once for a group.
+    void trigger_craft_reconcile(volume_id_t const& group_id);
     // CRAFT: this member was elected leader of a volume's RAFT group. Without a replica here that serves, it would fail
     // every CRAFT op of the volume, so it hands leadership to another member. The hand-off runs on a worker, inline if
     // called on one: never with a lock held.
@@ -339,6 +371,24 @@ private:
     void on_vol_meta_blk_found(sisl::byte_view const& buf, void* cookie);
     void on_craft_state_meta_blk_found(sisl::byte_view const& buf, void* cookie);
     void on_craft_snapshot_meta_blk_found(sisl::byte_view const& buf, void* cookie);
+    void on_craft_exposure_meta_blk_found(sisl::byte_view const& buf, void* cookie);
+    void write_craft_exposure(volume_id_t const& group_id, craft_exposure_rec& rec);
+    // Shutdown waits while one is held.
+    class OutstandingRef {
+    public:
+        explicit OutstandingRef(HomeBlocksImpl& hb) : hb_{hb} { hb_.inc_ref(); }
+        OutstandingRef(OutstandingRef const&) = delete;
+        OutstandingRef& operator=(OutstandingRef const&) = delete;
+        ~OutstandingRef() { hb_.dec_ref(); }
+
+    private:
+        HomeBlocksImpl& hb_;
+    };
+    // The volume and its CRAFT device for an expose or conceal.
+    result< std::pair< volume_handle, shared< CraftReplDev > > > exposure_device(volume_id_t const& id) const;
+    sisl::async::task< void > reconcile_craft_exposure(volume_id_t group_id);
+    void start_craft_reconcile(volume_id_t const& group_id);
+    sisl::async::task< void > run_craft_reconcile(volume_id_t group_id, shared< OutstandingRef > ref);
 
     void vol_gc();
 

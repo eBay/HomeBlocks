@@ -21,7 +21,9 @@
 #include <filesystem>
 #include <functional>
 #include <istream>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -146,6 +148,47 @@ inline volume_id_t craft_volume_id(std::string_view name) {
 struct volume_stats {
     volume_id_t id;
     volume_state state;
+};
+
+// The client a CRAFT partition is exposed to. In NuBlox the name is the client's IP.
+struct exposure_client {
+    std::string name;
+    std::string addr;
+    bool operator==(exposure_client const&) const = default;
+};
+
+// A member's CRAFT endpoint, and the credential it accepts from the exposed client.
+struct exposure_endpoint {
+    std::string host;
+    uint16_t port{0};
+    std::string username;
+    std::string password;
+    bool operator==(exposure_endpoint const&) const = default;
+};
+
+// A CRAFT partition's exposure, as its RAFT group replicated it.
+struct exposure_state {
+    uint64_t epoch{0}; // the RAFT index of the AddExposure that exposed it to `client`; 0: not exposed
+    exposure_client client;
+    std::map< peer_id_t, exposure_endpoint > endpoints; // by member
+    bool exposed() const { return epoch != 0; }
+    bool operator==(exposure_state const&) const = default;
+};
+
+// The CRAFT frontend's side of exposures. on_exposure_changed() is called under HomeBlocks' exposure lock, in log
+// order: it changes memory only and never calls into HomeBlocks.
+class exposure_handler {
+public:
+    virtual ~exposure_handler() = default;
+    // The partition's exposure is now `s` (also once per partition with an exposure record when the handler is set, a
+    // concealed one as an empty `s`): the partition's auth
+    // follows it, and its sessions close when the client changed or the exposure is gone.
+    virtual void on_exposure_changed(volume_id_t const& id, exposure_state const& s) = 0;
+    // local_endpoint() and mint_credential() may be called from any thread, for several partitions at once.
+    // This member's {host, port} for the partition, std::nullopt while its replica can't serve.
+    virtual std::optional< std::pair< std::string, uint16_t > > local_endpoint(volume_id_t const& id) = 0;
+    // A fresh {username, password}, std::nullopt if none can be made.
+    virtual std::optional< std::pair< std::string, std::string > > mint_credential() = 0;
 };
 
 // ---- volume_error <-> std::error_condition registration ----
@@ -341,6 +384,27 @@ public:
     // std::errc::not_supported until reconfiguration lands behind this same call.
     [[nodiscard]] virtual async_status replace_member(volume_id_t const& id, peer_id_t const& out,
                                                       peer_id_t const& in) = 0;
+
+    // CRAFT exposures, replicated by each partition's RAFT group: any member with a replica of the partition can be
+    // asked.
+    //
+    // Exposes the partition to `client` and returns its exposure once applied on this member: the endpoints published
+    // so far, which may not be every member's yet. Another client exposed meanwhile fails it with
+    // device_or_resource_busy, a conceal meanwhile with operation_canceled. Both calls fail with UNKNOWN_VOLUME
+    // without a replica here, OFFLINE until the replica's CRAFT device is attached, and operation_not_supported
+    // outside CRAFT mode, in restricted mode or during shutdown.
+    [[nodiscard]] virtual async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) = 0;
+    // Conceals the partition from `client_name`, or from any client if empty; returns once applied on this member.
+    // device_or_resource_busy if another client is exposed.
+    [[nodiscard]] virtual async_status conceal_volume(volume_id_t id, std::string client_name) = 0;
+    // The partition's exposure on this member; std::nullopt if it has no CRAFT group here, or its log is still
+    // replaying.
+    virtual std::optional< exposure_state > get_exposure(volume_id_t const& id) const = 0;
+    // Sets the frontend's handler: on_exposure_changed() for every partition with an exposure, then this member's
+    // endpoint is published wherever it is due.
+    virtual void set_exposure_handler(std::shared_ptr< exposure_handler > handler) = 0;
+    // This member's replica of the partition can serve now, or its address changed: publishes its endpoint if due.
+    virtual void reconcile_exposure(volume_id_t const& id) = 0;
 };
 
 // Bring up homeblocks. Operational failures (device open, format, on_svc_id RPC) -> result error; precondition

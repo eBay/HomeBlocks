@@ -360,6 +360,10 @@ std::error_condition proposal_error(homestore::ReplServiceError err);
 // entry's commit or rollback here, or the request's deadline, ends it.
 std::optional< std::error_condition > final_proposal_error(std::error_condition const& ec);
 
+// Completes a CraftRaftProposer's proposal with its entry's outcome; a no-op for any other ctx (another node's entry, a
+// log replay).
+void complete_proposal(cintrusive< homestore::repl_req_ctx >& ctx, status s);
+
 #ifdef _PRERELEASE
 // Test seam for proposal completion: the same ctx make_homestore_raft_proposer() hands HomeStore, and its
 // outcome once CraftRaftListener has completed it (nullopt while pending). Single-shot: takes the outcome.
@@ -712,6 +716,10 @@ public:
     }
     // True once the partition is permanently faulted (see faulted_): never false again.
     bool is_faulted() const { return faulted_.load(std::memory_order_acquire); }
+
+    // Proposes an AddExposure, AddEndpoint or RemExposure from this member, leader or not, and completes once it has
+    // applied here, or with the proposal's error.
+    async_status propose_exposure(CraftEntryType type, std::vector< uint8_t > key);
 
     // Wires the server-to-server peer channel used by apply_sync_rs_commit_lsn catch-up.
     // Called by CraftConnector (S9) after construction; tests inject a mock.

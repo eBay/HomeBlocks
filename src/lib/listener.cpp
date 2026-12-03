@@ -87,6 +87,8 @@ void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, si
     auto const ctx = take_request(header, hs_ctx);
     if (is_create_volume(header)) {
         hb_->on_create_volume_commit(lsn, key, ctx, replaying_.load());
+    } else if (auto const type = craft_entry_type(header); is_exposure_entry(type)) {
+        hb_->on_craft_exposure_commit(group_id_, lsn, *type, key, ctx, replaying_.load());
     } else if (auto vol = hb_->get_volume(group_id_);
                !vol || !(*vol)->deliver_craft_entry(lsn, header, key, blkids, ctx)) {
         // No replica here, and none coming (its local create failed, or it is being destroyed): reported once.
@@ -102,6 +104,8 @@ void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, 
     auto const [header, key] = split_craft_message(msg_header, msg_key);
     if (is_create_volume(header)) {
         create_volume_ctx::complete(take_request(header, hs_ctx), std::unexpected(std::errc::operation_canceled));
+    } else if (is_exposure_entry(craft_entry_type(header))) {
+        complete_proposal(take_request(header, hs_ctx), std::unexpected(std::errc::operation_canceled));
     } else if (auto const dev = craft_device()) {
         dev->raft_listener().on_rollback(lsn, header, key, take_request(header, hs_ctx));
     }
@@ -109,6 +113,7 @@ void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, 
 
 void CraftGroupListener::on_destroy(homestore::group_id_t const& group_id) {
     hb_->remove_craft_snapshot(group_id);
+    hb_->remove_craft_exposure(group_id);
     hb_->on_craft_group_destroyed(group_id);
 }
 

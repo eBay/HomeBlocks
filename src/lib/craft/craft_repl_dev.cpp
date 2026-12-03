@@ -511,14 +511,16 @@ struct craft_propose_ctx : public homestore::repl_req_ctx {
     sisl::async::value_awaitable< status > promise_;
     std::atomic< bool > completed_{false}; // value_awaitable must complete exactly once
 };
+} // namespace
 
-// No-op unless ctx is one of ours -- another node's entry and log replay come with none. First outcome wins: the
-// apply and the proposal's own failure can both report one.
+// First outcome wins: the apply and the proposal's own failure can both report one.
 void complete_proposal(cintrusive< homestore::repl_req_ctx >& ctx, status s) {
     auto* p = dynamic_cast< craft_propose_ctx* >(ctx.get());
     if (p == nullptr || p->completed_.exchange(true, std::memory_order_acq_rel)) return;
     p->promise_.complete(std::move(s));
 }
+
+namespace {
 
 // The proposal missed its deadline (craft_raft_propose_timeout_ms). The entry may still commit, so the caller learns
 // "outcome unknown", not a rejection; a later commit is still applied, but its completion is dropped.
@@ -3282,6 +3284,14 @@ async_result< craft::resolution_result > CraftReplDev::append(int64_t sync_to, u
                              result.empty_slots.end());
     LOGD("append: SyncRSCommitLSN resolved_upto={} (asked {}) verdicts={}", target, sync_to, verdicts.size());
     co_return result;
+}
+
+async_status CraftReplDev::propose_exposure(CraftEntryType type, std::vector< uint8_t > key) {
+    if (!raft_proposer_) co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    std::vector< uint8_t > header(sizeof(CraftEntryHeader));
+    reinterpret_cast< CraftEntryHeader* >(header.data())->type = type;
+    co_return co_await raft_proposer_->propose(sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
+                                               sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
 }
 
 async_status CraftReplDev::propose_sync(AsyncMutex::Lock const& lock, int64_t rs_commit_lsn, uint64_t client_token,

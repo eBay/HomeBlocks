@@ -168,6 +168,17 @@ add_dependencies(test_craft_raft_entries ${PROJECT_NAME}_core)
 
 add_test(NAME CraftRaftEntriesTest COMMAND test_craft_raft_entries)
 
+add_executable(test_craft_exposure)
+target_sources(test_craft_exposure PRIVATE
+    test_craft_exposure.cpp
+    ../craft_exposure.cpp
+)
+target_link_libraries(test_craft_exposure
+    ${COMMON_TEST_DEPS}
+)
+
+add_test(NAME CraftExposureTest COMMAND test_craft_exposure)
+
 # Unit tests for CraftReplDev::pre_resolve_slots (S5 leader pre-resolution: SDSTOR-22907). Same
 # pattern: compile craft_repl_dev.cpp directly.
 add_executable(test_craft_pre_resolution)

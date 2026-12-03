@@ -17,6 +17,9 @@
  * */
 #pragma once
 #include <array>
+#include <atomic>
+#include <mutex>
+#include <optional>
 #include <fcntl.h>
 #include <future>
 #include <string>
@@ -462,6 +465,47 @@ private:
 #ifdef _PRERELEASE
     flip::FlipClient m_fc{iomgr_flip::instance()};
 #endif
+};
+
+// Stands in for the CRAFT frontend: records the exposures it hears of, and answers with a settable address.
+class FakeExposureHandler : public homeblocks::exposure_handler {
+public:
+    void on_exposure_changed(homeblocks::volume_id_t const& id, homeblocks::exposure_state const& s) override {
+        std::this_thread::sleep_for(change_delay_.load());
+        std::lock_guard lk{mu_};
+        changes_[id].push_back(s);
+    }
+    std::optional< std::pair< std::string, uint16_t > > local_endpoint(homeblocks::volume_id_t const&) override {
+        std::lock_guard lk{mu_};
+        return address_;
+    }
+    std::optional< std::pair< std::string, std::string > > mint_credential() override {
+        std::lock_guard lk{mu_};
+        ++mints_;
+        return std::pair{fmt::format("user-{}", mints_), fmt::format("secret-{}", mints_)};
+    }
+
+    void set_address(std::optional< std::pair< std::string, uint16_t > > a) {
+        std::lock_guard lk{mu_};
+        address_ = std::move(a);
+    }
+    void set_change_delay(std::chrono::milliseconds d) { change_delay_ = d; }
+    int mints() const {
+        std::lock_guard lk{mu_};
+        return mints_;
+    }
+    std::vector< homeblocks::exposure_state > changes(homeblocks::volume_id_t const& id) const {
+        std::lock_guard lk{mu_};
+        auto const it = changes_.find(id);
+        return it == changes_.end() ? std::vector< homeblocks::exposure_state >{} : it->second;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::optional< std::pair< std::string, uint16_t > > address_{std::pair{std::string{"10.0.0.1"}, uint16_t{4420}}};
+    std::map< homeblocks::volume_id_t, std::vector< homeblocks::exposure_state > > changes_;
+    int mints_{0};
+    std::atomic< std::chrono::milliseconds > change_delay_{std::chrono::milliseconds{0}};
 };
 
 } // namespace test_common

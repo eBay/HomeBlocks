@@ -87,7 +87,9 @@ class CraftGroupListener : public homestore::repl_dev_listener {
 public:
     // `recovered`: HomeStore is recovering this group at restart, so its log replay is still to come.
     CraftGroupListener(HomeBlocksImpl* hb, homestore::group_id_t group_id, bool recovered) :
-            hb_{hb}, group_id_{group_id}, replaying_{recovered} {}
+            hb_{hb}, group_id_{group_id}, replaying_{recovered} {
+        hb_->on_craft_group_listened(group_id_, recovered);
+    }
 
     void on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                    std::vector< homestore::multi_blk_id > const& blkids,
@@ -100,7 +102,10 @@ public:
                      cintrusive< homestore::repl_req_ctx >& ctx) override;
     void on_error(homestore::ReplServiceError error, sisl::blob const& header, sisl::blob const& key,
                   cintrusive< homestore::repl_req_ctx >& ctx) override;
-    void on_log_replay_done(homestore::group_id_t const&) override { replaying_ = false; }
+    void on_log_replay_done(homestore::group_id_t const&) override {
+        replaying_ = false;
+        hb_->on_craft_group_replayed(group_id_);
+    }
     void on_destroy(homestore::group_id_t const& group_id) override;
     void on_become_leader(homestore::group_id_t const&) override { hb_->on_craft_group_leader(group_id_); }
 
