@@ -682,6 +682,11 @@ public:
     async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes);
     static constexpr int64_t k_fetch_range_max_scan = 65536;
 
+private:
+    // fetch_range()'s scan; fetch_range() fails it if the partition faulted meanwhile.
+    async_result< FetchRangeResult > scan_range(std::vector< LsnRange > ranges, uint64_t max_bytes);
+
+public:
     // Reconstructs the journal-tail overlay from the journal after a restart (a fresh instance's
     // overlay_ starts empty -- nothing else repopulates it). Walks (commit_lsn, last_append_lsn],
     // skipping missing/Empty-verdicted lsns, and applies the same highest-dLSN-wins rule write()'s
@@ -1314,6 +1319,8 @@ private:
     async_status run_catch_up();
     // Starts run_catch_up() through the journal backend's spawn(), off the caller (the apply queue).
     void start_catch_up_runner();
+    // A runner that couldn't start, or threw past its handlers: clears catch_up_running_ and resumes a waiting stop().
+    void abandon_catch_up_run();
     // One pass over `ranges` (the missing slots at or below the target): fetch_range requests of at most
     // catch_up_max_slots_ slots, each followed through its continuation, every returned slot installed. Returns how
     // many slots were resolved; fails only once the partition has faulted.

@@ -24,6 +24,7 @@
 #include <limits>
 #include <set>
 #include <thread>
+#include <atomic>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <gtest/gtest.h>
@@ -574,7 +575,6 @@ TEST_F(CraftVolumeTest, UnappliedJournalWritesSurviveARestart) {
     remove(id);
 }
 
-#ifdef _PRERELEASE
 namespace {
 // The peer plane to one other device in this process: its callee entry points, called directly.
 class PeerDevice : public CraftPeerFetcher {
@@ -588,8 +588,11 @@ public:
     }
     async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
                                                  uint32_t) override {
-        co_return co_await dev_->fetch_range(std::move(ranges), max_bytes);
+        auto r = co_await dev_->fetch_range(std::move(ranges), max_bytes);
+        ++range_calls;
+        co_return r;
     }
+    std::atomic< int > range_calls{0}; // fetch_range() replies given
     async_result< std::vector< QuorumSlotResponse > > fetch_from_quorum(std::vector< int64_t >, uint32_t) override {
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     }
@@ -631,7 +634,8 @@ TEST_F(CraftVolumeTest, CatchUpRefusesASlotServedWithoutItsPayload) {
     PeerDevice peer{(*holder)->craft_dev()};
     (*lagging)->craft_dev()->set_peer_fetcher(&peer);
     commit_sync(*lagging, 2 /* rs_commit_lsn */, 42 /* client_token */, 7 /* term */, 1001 /* raft_lsn */);
-    bool const backed_off = wait_until([&lagging] { return (*lagging)->craft_dev()->catch_up_retry_at().has_value(); });
+    // A second request is the retry after a pass without progress: the first pass, its installs included, is over.
+    bool const retried = wait_until([&peer] { return peer.range_calls.load() >= 2; });
     auto const commit_lsn = (*lagging)->craft_dev()->commit_lsn();
     auto const missing = (*lagging)->craft_dev()->missing_count();
     // Stopped and joined before `peer`, this frame's, goes, whether or not the wait timed out: a runner still fetching
@@ -640,12 +644,11 @@ TEST_F(CraftVolumeTest, CatchUpRefusesASlotServedWithoutItsPayload) {
     (*lagging)->craft_dev()->set_peer_fetcher(nullptr);
 
     ASSERT_TRUE(stopped);
-    ASSERT_TRUE(backed_off);
+    ASSERT_TRUE(retried);
     EXPECT_EQ(commit_lsn, -1);
     EXPECT_EQ(missing, 3u);
     EXPECT_FALSE(reads_back(*lagging, hdr, 2 /* read_lsn */, 0 /* dlsn */));
 }
-#endif
 
 // Slots a SyncRSCommitLSN committed to the index read back after a restart, as do those it left in the journal.
 TEST_F(CraftVolumeTest, CommittedSlotsSurviveARestart) {

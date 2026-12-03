@@ -16,6 +16,7 @@
 #include "craft_repl_dev.hpp"
 #include "../coro_helpers.hpp"
 
+#include <stdexcept>
 #include <algorithm>
 #include <coroutine>
 #include <cstring>
@@ -369,11 +370,34 @@ public:
 
     void expire_overdue() override { deadlines_.sweep(JournalWriteDeadlines::clock::now()); }
 
-    // On an IO reactor, not the caller's thread, because a detached coroutine runs inline until its first suspension:
-    // started from the apply queue, a runner whose fetch reads synchronously first (a journal read, an in-process
-    // peer) would hold the queue, and every Sync and login behind it, for that whole read.
+    // On one worker reactor other than the caller's, because a detached coroutine runs inline until its first
+    // suspension: started from the apply queue, a runner whose fetch reads synchronously first (a journal read, an
+    // in-process peer) would hold the queue, and every Sync and login behind it, for that whole read.
+    //
+    // random_worker sends to exactly one reactor (least_busy_io would send to every IO reactor, starting several
+    // runners). iomgr runs a message inline when the chosen reactor is the caller's own, so such a delivery is
+    // declined and another worker is drawn, up to k_spawn_draws times. Only a caller that is the sole worker (or
+    // unlucky every draw) then starts it inline, logged. Throws if no reactor took the message, so the caller can
+    // undo its bookkeeping.
+    static constexpr int k_spawn_draws = 8;
     void spawn(std::function< void() > fn) override {
-        iomanager.run_on_forget(iomgr::reactor_regex::least_busy_io, std::move(fn));
+        auto task = std::make_shared< std::function< void() > >(std::move(fn));
+        auto* const caller = iomanager.this_reactor();
+        for (int draw = 0; draw < k_spawn_draws; ++draw) {
+            auto declined = std::make_shared< bool >(false);
+            int const sent = iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [task, declined, caller] {
+                // Inline on the caller's own reactor: run_on_forget() hasn't returned, so the flag is read below.
+                if (caller != nullptr && iomanager.this_reactor() == caller) {
+                    *declined = true;
+                    return;
+                }
+                (*task)();
+            });
+            if (sent == 0) throw std::runtime_error("catch-up spawn: no worker reactor took the runner");
+            if (!*declined) return;
+        }
+        LOGW("catch-up spawn: every worker drawn was the caller's own reactor -- starting the runner inline");
+        (*task)();
     }
 
     // Reads and parses a slot's blob back into a JournalSlot. read_sync is a blocking call (no async
@@ -3586,6 +3610,17 @@ async_result< FetchRangeResult > CraftPeerFetcher::fetch_range(std::vector< LsnR
 }
 
 async_result< FetchRangeResult > CraftReplDev::fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes) {
+    auto r = co_await scan_range(std::move(ranges), max_bytes);
+    // A partition that faulted during the scan serves nothing, the prefix read before the fault included: as
+    // fetch_data() refuses a faulted partition's slots, its journal and state are no longer evidence.
+    if (r && faulted_.load(std::memory_order_acquire)) {
+        LOGE("fetch_range: the partition faulted during the scan -- failing the response");
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    }
+    co_return r;
+}
+
+async_result< FetchRangeResult > CraftReplDev::scan_range(std::vector< LsnRange > ranges, uint64_t max_bytes) {
     if (faulted_.load(std::memory_order_acquire)) { // as fetch_data()
         LOGE("fetch_range rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -3599,10 +3634,13 @@ async_result< FetchRangeResult > CraftReplDev::fetch_range(std::vector< LsnRange
     uint64_t bytes = 0;
     int64_t scanned = 0;
     // The journal's reclaim point, if it covers lsn: then reported, and the rest of the request served past it.
-    auto const reclaimed_over = [this, &out](int64_t lsn) -> std::optional< int64_t > {
+    // Reported capped at one past the request's last dLSN, because a requester rejects a floor above its request (it
+    // would set aside slots it never asked about); a later request past this one learns the rest.
+    int64_t const floor_cap = ranges.empty() ? -1 : ranges.back().second + 1;
+    auto const reclaimed_over = [this, &out, floor_cap](int64_t lsn) -> std::optional< int64_t > {
         std::lock_guard lk{state_mu_};
         if (lsn < 0 || lsn > reclaimed_upto_) return std::nullopt;
-        out.reclaimed_below = std::max(out.reclaimed_below, reclaimed_upto_ + 1);
+        out.reclaimed_below = std::max(out.reclaimed_below, std::min(reclaimed_upto_ + 1, floor_cap));
         return reclaimed_upto_;
     };
     for (size_t ri = 0; ri < ranges.size(); ++ri) {
@@ -5329,6 +5367,9 @@ async_status CraftReplDev::apply_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint6
 void CraftReplDev::request_catch_up(int64_t target) {
     {
         std::lock_guard lk{state_mu_};
+        // A target raised during a backoff gets a fresh failed-pass budget, as one raised during a pass does
+        // (run_catch_up()), but not a shorter backoff: Syncs keep committing while a peer is down.
+        if (target > catch_up_target_ && catch_up_retry_at_) catch_up_failed_passes_ = 0;
         catch_up_target_ = std::max(catch_up_target_, target);
         // An active runner takes the raised target before it stops, and a pending retry starts with it. A Sync doesn't
         // cut a backoff short, because Syncs keep committing while a peer is down.
@@ -5347,20 +5388,37 @@ void CraftReplDev::request_catch_up(int64_t target) {
 }
 
 void CraftReplDev::start_catch_up_runner() {
-    // catch_up_running_ is already set: a spawn that throws (iomgr shutting down, say) must clear it, or no runner
-    // would start again and stop() would wait for one that never ran.
+    // catch_up_running_ is already set. A spawn that throws (no worker reactor, say), or a runner that throws past its
+    // own handlers (an allocation), must clear it, or no runner would start again and stop() would wait for one that
+    // never ends.
+    auto run = [](std::shared_ptr< CraftReplDev > self) -> sisl::async::task< void > {
+        try {
+            co_await self->run_catch_up();
+        } catch (std::exception const& e) {
+            LOGE("catch-up: the runner threw: {} -- left for the next SyncRSCommitLSN", e.what());
+            self->abandon_catch_up_run();
+        } catch (...) {
+            LOGE("catch-up: the runner threw -- left for the next SyncRSCommitLSN");
+            self->abandon_catch_up_run();
+        }
+    };
     try {
-        journal_->spawn([self = shared_from_this()] { detail::detach(self->run_catch_up()); });
+        journal_->spawn([self = shared_from_this(), run] { detail::detach(run(self)); });
     } catch (...) {
         LOGE("catch-up: starting the runner failed -- left for the next SyncRSCommitLSN");
-        shared< sisl::async::value_awaitable< bool > > idle;
-        {
-            std::lock_guard lk{state_mu_};
-            catch_up_running_ = false;
-            idle = std::exchange(catch_up_idle_, nullptr);
-        }
-        if (idle) idle->complete(true);
+        abandon_catch_up_run();
     }
+}
+
+void CraftReplDev::abandon_catch_up_run() {
+    shared< sisl::async::value_awaitable< bool > > idle;
+    {
+        std::lock_guard lk{state_mu_};
+        if (!catch_up_running_) return; // the runner ended normally before it threw
+        catch_up_running_ = false;
+        idle = std::exchange(catch_up_idle_, nullptr);
+    }
+    if (idle) idle->complete(true);
 }
 
 void CraftReplDev::retry_catch_up(std::chrono::steady_clock::time_point now) {
@@ -5578,6 +5636,12 @@ async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > range
             // slot is at or below a committed Sync's watermark, and a login below a committed Sync is rejected.
             erase_login_dropped(r->slots, "catch-up");
             for (auto& slot : r->slots) {
+                {
+                    // Checked before each install, because a batch can be thousands of slots, each a journal write,
+                    // and a stop must not wait for all of them. An install already started finishes.
+                    std::lock_guard lk{state_mu_};
+                    if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
+                }
                 // An install that throws faults the partition, rather than counting as a failed fetch to retry,
                 // because it may have stopped after submitting its journal write or publishing part of the slot's
                 // state, which a retry can't tell apart from a slot nobody touched.
@@ -5693,20 +5757,30 @@ async_result< bool > CraftReplDev::install_fetched_slot(JournalSlot& slot) {
             co_return std::unexpected(r.error());
         }
     }
-    bool voided;
+    bool voided = false;
+    bool faulted_during_write = false;
     {
         std::lock_guard lk{state_mu_};
         // Unlike a write() or a pre-resolution fill, a login committing meanwhile can't have dropped this slot: it's
         // at or below a committed Sync's watermark, and a login below a committed Sync is rejected.
         DEBUG_ASSERT(!truncated_in_flight_.contains(slot.lsn), "catch-up fill dropped by a login");
-        // Same as pre_resolve_slots' fills: an Empty verdict applied during write_slot leaves this fill void;
-        // otherwise it's readable until commit indexes it.
-        voided = empty_lsns_.contains(slot.lsn);
-        if (!voided) {
-            missing_lsns_.erase(slot.lsn);
-            populate_overlay_from_slot(slot.lsn, slot, blkid);
+        // A fault during write_slot() (a login whose persist failed, say): nothing more is published, because a faulted
+        // partition's state stays as the fault left it. The slot stays missing; its blocks stay with the journal
+        // record that now references them.
+        if (faulted_.load(std::memory_order_acquire)) {
+            LOGW("catch-up: lsn={} journalled but not published: the partition faulted", slot.lsn);
+            faulted_during_write = true;
+        } else {
+            // Same as pre_resolve_slots' fills: an Empty verdict applied during write_slot leaves this fill void;
+            // otherwise it's readable until commit indexes it.
+            voided = empty_lsns_.contains(slot.lsn);
+            if (!voided) {
+                missing_lsns_.erase(slot.lsn);
+                populate_overlay_from_slot(slot.lsn, slot, blkid);
+            }
         }
     }
+    if (faulted_during_write) co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     // Freed while the claim is still held, as in pre_resolve_slots.
     if (voided && blkid_allocated) co_await free_once_durable(slot.lsn, blkid);
     co_return true; // installed, or voided: resolved either way

@@ -4723,6 +4723,48 @@ TEST_F(CraftRaftEntriesTest, FetchRangeReportsTheReclaimPointAndServesAboveIt) {
     EXPECT_EQ(r->reclaimed_below, 5);
 }
 
+// The reported floor is capped at one past the request: a requester rejects a floor above its request, so a request
+// wholly below a reclaim point further on would otherwise fail every time and never reach the slots above it.
+TEST_F(CraftRaftEntriesTest, FetchRangeCapsTheReportedReclaimPointAtTheRequest) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 4, 5}, /*zeros=*/true);
+    dev_->seed_lsns(5, {3});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0, /*empty_slots=*/{3}).has_value());
+    ASSERT_TRUE(keep_alive_with(*dev_, 4).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 4);
+
+    auto const r = homeblocks::detail::sync_get(dev_->fetch_range({{1, 2}}, /*max_bytes=*/1 << 20));
+
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(r->slots.empty());
+    EXPECT_EQ(r->next, -1);
+    EXPECT_EQ(r->reclaimed_below, 3);
+}
+
+// A partition that faults during the scan serves nothing, not even the prefix read before the fault: its slots are no
+// longer evidence, as fetch_data() refuses them.
+TEST_F(CraftRaftEntriesTest, FetchRangeFailsIfThePartitionFaultsDuringTheScan) {
+    journal_->slots = page_slots({2, 3, 4}, /*zeros=*/true);
+    dev_->seed_lsns(4, {});
+    journal_->hold_read = true; // the read of slot 2
+    std::optional< result< FetchRangeResult > > r;
+    homeblocks::detail::detach(
+        [](std::shared_ptr< CraftReplDev > dev, std::optional< result< FetchRangeResult > >& out) -> async_status {
+            out = co_await dev->fetch_range({{2, 4}}, /*max_bytes=*/1 << 20);
+            co_return ok();
+        }(dev_, r));
+    ASSERT_FALSE(r.has_value());
+
+    fault();
+    journal_->read_gate.complete(true);
+
+    ASSERT_TRUE(r.has_value());
+    ASSERT_FALSE(r->has_value());
+    EXPECT_EQ(r->error(), make_error_condition(volume_error::INTERNAL_ERROR));
+}
+
 // ── review of d360f8d ──
 
 // A `next` outside the request is rejected with the rest of the response, its retention floor included: trimming the
@@ -4831,6 +4873,73 @@ TEST_F(CraftRaftEntriesTest, StopDuringACatchUpPassStartsNoFurtherRequest) {
     EXPECT_TRUE(stopped);
     EXPECT_EQ(fetcher_.range_requests.size(), 1u) << "a request started after the stop";
     EXPECT_TRUE(dev_->is_missing(4));
+}
+
+// A stop while a response is in flight installs none of the batch it returns: a batch can be thousands of slots, each a
+// journal write, and the stop must not wait for them.
+TEST_F(CraftRaftEntriesTest, StopDuringAFetchInstallsNoneOfItsBatch) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.hold_range = true;
+    fetcher_.range_script = {FetchRangeResult{.slots = {zero_slot(3), zero_slot(4)}}};
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+    bool stopped = false;
+    homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, bool& done) -> async_status {
+        auto r = co_await dev->stop_apply();
+        done = true;
+        co_return r;
+    }(dev_, stopped));
+    ASSERT_FALSE(stopped);
+
+    fetcher_.range_gate.complete(true);
+
+    EXPECT_TRUE(stopped);
+    EXPECT_FALSE(journal_->has_slot(3));
+    EXPECT_FALSE(journal_->has_slot(4));
+    EXPECT_TRUE(dev_->is_missing(3));
+    EXPECT_TRUE(dev_->is_missing(4));
+}
+
+// A fault during a fill's journal write (a login whose persist failed, say) leaves the slot missing and unpublished,
+// though journalled: a faulted partition's state stays as the fault left it.
+TEST_F(CraftRaftEntriesTest, CatchUpFillFaultedDuringItsJournalWriteIsNotPublished) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.response = {zero_slot(3)};
+    journal_->on_write = [this](int64_t lsn) {
+        if (lsn == 3) fault();
+    };
+
+    auto const r = do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0);
+
+    EXPECT_FALSE(r.has_value());
+    EXPECT_TRUE(journal_->has_slot(3));
+    EXPECT_TRUE(dev_->is_missing(3));
+    EXPECT_FALSE(dev_->catch_up_running());
+}
+
+// A target raised during a backoff gets a fresh failed-pass budget, as one raised during a pass does, but not a shorter
+// backoff: the runner doesn't give up on the new target after a single further failure.
+TEST_F(CraftRaftEntriesTest, ATargetRaisedDuringABackoffGetsAFreshBudget) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.should_fail = true;
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0).has_value());
+    for (int i = 1; i < CraftReplDev::k_catch_up_max_failed_passes - 1; ++i) {
+        auto const at = dev_->catch_up_retry_at();
+        ASSERT_TRUE(at.has_value()) << "pass " << i;
+        retry_catch_up_at(*at);
+    }
+    ASSERT_EQ(failed_catch_up_passes(), CraftReplDev::k_catch_up_max_failed_passes - 1);
+    auto const due = dev_->catch_up_retry_at();
+    ASSERT_TRUE(due.has_value());
+
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+
+    EXPECT_EQ(failed_catch_up_passes(), 0);
+    EXPECT_EQ(dev_->catch_up_retry_at(), due) << "the backoff was shortened";
+    retry_catch_up_at(*due);
+    EXPECT_TRUE(dev_->catch_up_retry_at().has_value()) << "gave up on the raised target after one failure";
 }
 
 // An install that throws faults the partition instead of being retried as a failed fetch: it may have stopped after
