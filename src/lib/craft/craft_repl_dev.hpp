@@ -119,6 +119,19 @@ struct QuorumLsnResponse {
     RsCommitLsnReply reply{};
 };
 
+// A ranged, size-bounded catch-up fetch (docs/craft/resync.md §4.3, §4.7). `ranges` are inclusive [lo, hi] dLSN
+// ranges, ascending and non-overlapping. The responder returns slots in ascending dLSN order (absent slots omitted,
+// as with fetch_data) and stops once the payload reaches max_bytes (always returning at least one slot if any is
+// held); `next` is the first dLSN it did not cover (-1 when every range was covered). `reclaimed_below` is the
+// responder's journal floor when part of the request lies below it (-1 otherwise): those slots can no longer be
+// served from the journal and need baseline recovery (§4.9).
+using LsnRange = std::pair< int64_t, int64_t >;
+struct FetchRangeResult {
+    std::vector< JournalSlot > slots;
+    int64_t next{-1};
+    int64_t reclaimed_below{-1};
+};
+
 // ─── journal backend abstraction ─────────────────────────────────────────────
 //
 // Injected into CraftReplDev so unit tests can supply a mock without touching
@@ -226,6 +239,11 @@ public:
                                                                                     uint32_t timeout_ms) {
         return poll_quorum_lsns(term, /*is_login=*/false, timeout_ms);
     }
+    // Ranged, size-bounded variant used by catch-up (see FetchRangeResult). The default expands the ranges and
+    // delegates to fetch_data, covering everything in one response (next = -1) -- correct, just unbounded -- so
+    // existing transports keep working; a real transport (S9) overrides it to bound the response on the wire.
+    virtual async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
+                                                         uint32_t timeout_ms);
     virtual ~CraftPeerFetcher() = default;
 };
 
@@ -651,6 +669,14 @@ public:
     // Return raw journal data for the requested LSNs. Empty slots return
     // JournalSlot{.is_empty=true} rather than an error.
     async_result< std::vector< JournalSlot > > fetch_data(std::vector< int64_t > lsns);
+    // Callee side of CraftPeerFetcher::fetch_range: serves held slots in `ranges`, ascending, until the payload
+    // reaches max_bytes (at least one slot), and sets `next` to the first dLSN not covered. At most
+    // k_fetch_range_max_scan dLSNs are examined per call, so a huge sparse range is also served in pieces. Slots at or
+    // below the journal reclaim point are skipped and reported through reclaimed_below, rather than failing the whole
+    // request as fetch_data does, because a catch-up can't use them anyway and still wants the rest of its request
+    // (fetch_data's caller, a leader's resolution, must not read a reclaimed slot as not held).
+    async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes);
+    static constexpr int64_t k_fetch_range_max_scan = 65536;
 
     // Reconstructs the journal-tail overlay from the journal after a restart (a fresh instance's
     // overlay_ starts empty -- nothing else repopulates it). Walks (commit_lsn, last_append_lsn],
@@ -730,6 +756,21 @@ public:
     // Wires the server-to-server peer channel used by apply_sync_rs_commit_lsn catch-up.
     // Called by CraftConnector (S9) after construction; tests inject a mock.
     void set_peer_fetcher(CraftPeerFetcher* f) { peer_fetcher_ = f; }
+    // Catch-up request bounds (docs/craft/resync.md §4.3): at most max_slots dLSNs per fetch_range request, and
+    // max_bytes of payload per response. Both are clamped to at least 1, because a zero slot limit would build empty
+    // requests forever, and a response always carries at least one slot anyway.
+    void set_catch_up_chunk(uint64_t max_bytes, size_t max_slots) {
+        std::lock_guard lk{state_mu_};
+        catch_up_max_bytes_ = std::max< uint64_t >(max_bytes, 1);
+        catch_up_max_slots_ = std::max< size_t >(max_slots, 1);
+    }
+    // Catch-up retry (docs/craft/resync.md §4.3). A pass that makes no progress is tried again no earlier than a
+    // backoff later, starting at k_catch_up_min_backoff and doubling to k_catch_up_max_backoff; progress resets it.
+    // After k_catch_up_max_failed_passes passes in a row without progress the runner stops until the next
+    // SyncRSCommitLSN, because an unreachable peer must not be polled forever.
+    static constexpr std::chrono::milliseconds k_catch_up_min_backoff{100};
+    static constexpr std::chrono::milliseconds k_catch_up_max_backoff{5000};
+    static constexpr int k_catch_up_max_failed_passes = 10;
 
     // Test seam: a proposer the device doesn't own (a mock the test keeps), in place of create()'s.
     void set_raft_proposer(CraftRaftProposer* p) { raft_proposer_ = p; }
@@ -739,16 +780,19 @@ public:
     // HomeBlocks' timer, every second: a login past craft_login_timeout_ms has its waits ended, the proposals
     // (CraftRaftProposer::expire_overdue()) and the journal writes
     // (CraftJournalBackend::expire_overdue()) past their deadline fail, and a checkpoint trigger that didn't checkpoint
-    // is tried again (retry_checkpoint()), and the journal is reclaimed up to a floor that moved (request_reclaim()):
-    // neither of these two once the partition faulted (see faulted_).
+    // is tried again (retry_checkpoint()), the journal is reclaimed up to a floor that moved (request_reclaim()), and a
+    // catch-up whose backoff has passed runs again (retry_catch_up()): none of these three once the partition faulted
+    // (see faulted_).
     void expire_overdue() {
-        expire_login_deadline(std::chrono::steady_clock::now());
+        auto const now = std::chrono::steady_clock::now();
+        expire_login_deadline(now);
         try_unfinished_login_cleanup(); // a pending cleanup, until it succeeds
         if (raft_proposer_) raft_proposer_->expire_overdue();
         journal_->expire_overdue();
         if (is_faulted()) return; // its journal and index stay as the fault left them
         retry_checkpoint();
         request_reclaim(); // up to a floor writes and reads raised
+        retry_catch_up(now);
     }
     // Ends the proposals in flight (timed_out: they may still commit) and fails every later one, as stop() does. A
     // shutdown calls it before it waits for the requests in flight: one waiting on a proposal without a deadline
@@ -776,17 +820,18 @@ public:
     // this device exists) forwards to it.
     homestore::repl_dev_listener& raft_listener() { return raft_listener_; }
 
-    // Stops applying committed RAFT entries: waits out the one being applied, and fails the queued ones and any that
-    // commit later with operation_canceled, unapplied.
+    // Stops applying committed RAFT entries: waits out the one being applied and the catch-up runner, and fails the
+    // queued ones and any that commit later with operation_canceled, unapplied.
     async_status stop_apply();
 
     // Stops everything the device runs on its own, before what it works on goes away: the applies (waiting out the one
-    // in progress), the journal reclaim (waiting out a running one), the checkpoint triggers (waiting out those in
-    // flight), the watchdog and the proposer (CraftRaftProposer::stop()). keep_queued, for a shutdown: the queued
-    // entries, and any that commit later, stay queued unapplied, for HomeStore's last checkpoint to save with the
-    // partition's state; and once the checkpoint triggers in flight are done, a checkpoint takes the durable frontier
-    // to commit_lsn, freeing the blocks the slots up to it superseded, which HomeStore's last checkpoint then persists.
-    // Otherwise, for a destroy, they fail as in stop_apply(). A second call finds nothing more to stop.
+    // in progress), the catch-up runner and the journal reclaim (waiting out a running one), the checkpoint triggers
+    // (waiting out those in flight), the watchdog and the proposer (CraftRaftProposer::stop()). keep_queued, for a
+    // shutdown: the queued entries, and any that commit later, stay queued unapplied, for HomeStore's last checkpoint
+    // to save with the partition's state; and once the checkpoint triggers in flight are done, a checkpoint takes the
+    // durable frontier to commit_lsn, freeing the blocks the slots up to it superseded, which HomeStore's last
+    // checkpoint then persists. Otherwise, for a destroy, they fail as in stop_apply(). A second call finds nothing
+    // more to stop.
     async_status stop(bool keep_queued);
     // Cancels the watchdog and waits for any in-progress tick to finish (the same cancel stop() and the destructor
     // do): a blocking round on every worker, which hangs if two workers run one at once. A shutdown cancels every
@@ -875,6 +920,24 @@ public:
     void end_unfinished_login_backoff() {
         std::lock_guard lk{state_mu_};
         unfinished_login_retry_at_ = {};
+    }
+
+    // The commit mutex, so a test can hold a Sync's apply in its commit advance (advance_commit_for_sync()).
+    AsyncMutex& commit_mutex() { return commit_mu_; }
+
+    // When the catch-up runner's next retry is due (nullopt: none is pending), and whether a runner is active.
+    std::optional< std::chrono::steady_clock::time_point > catch_up_retry_at() const {
+        std::lock_guard lk{state_mu_};
+        return catch_up_retry_at_;
+    }
+    bool catch_up_running() const {
+        std::lock_guard lk{state_mu_};
+        return catch_up_running_;
+    }
+    // Ends the catch-up backoff, as if it had passed: the timer's next call retries at once.
+    void end_catch_up_backoff() {
+        std::lock_guard lk{state_mu_};
+        if (catch_up_retry_at_) catch_up_retry_at_ = std::chrono::steady_clock::time_point{};
     }
 
     // Highest watermark a committed append() proposed, or -1.
@@ -1226,11 +1289,35 @@ private:
     // locks.
     result< std::vector< int64_t > >
     install_sync_rs_commit_lsn(int64_t rs_commit_lsn, std::vector< int64_t > const& empty_slots, bool& fault_pending);
-    // Its I/O, run by the apply queue: frees the voided slots' blocks, catches up the slots still missing at or below
-    // rs_commit_lsn from a peer, and advances commit_lsn through commit(), which applies each slot it passes to the
-    // index.
+    // Its I/O, run by the apply queue: frees the voided slots' blocks, hands the slots still missing at or below
+    // rs_commit_lsn to the catch-up runner (request_catch_up()), and advances commit_lsn through commit(), which
+    // applies each slot it passes to the index.
     async_status finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint64_t client_token,
                                            std::vector< int64_t > to_free);
+
+    // ── follower catch-up (docs/craft/resync.md §4.3) ──
+    // One runner per partition fetches the slots still missing at or below catch_up_target_ (the highest applied Sync
+    // watermark) and installs them, off the apply queue, because a slow or unreachable peer must not hold back the
+    // logins and Syncs queued behind a Sync. A Sync's apply raises the target and starts the runner if none is active
+    // or waiting out a backoff; a runner already active picks the raised target up before it stops. Its fills are safe
+    // without the queue's ordering: each slot is at or below a committed Sync's watermark, which no later login can
+    // drop (a login below one is rejected at commit), and it claims each slot as write() does, so a login's drain
+    // waits for an install in progress.
+    void request_catch_up(int64_t target);
+    // Starts the runner if its backoff (catch_up_retry_at_) has passed by `now`. Called by expire_overdue(), because
+    // iomgr's one-shot timers can't carry a per-partition delay: HomeBlocks' recurring 1 s timer sweeps it instead.
+    void retry_catch_up(std::chrono::steady_clock::time_point now);
+    async_status run_catch_up();
+    // One pass over `ranges` (the missing slots at or below the target): fetch_range requests of at most
+    // catch_up_max_slots_ slots, each followed through its continuation, every returned slot installed. Returns how
+    // many slots were resolved; fails only once the partition has faulted.
+    async_result< size_t > catch_up_pass(std::vector< LsnRange > ranges);
+    // Installs one fetched slot. True if the slot is resolved afterwards (installed, Empty, or already held), false if
+    // it is still missing (a local alloc or write failure, or a client write still owns it); fails, having faulted the
+    // partition, on a journal write that timed out or blocks that can't be committed, as write() does.
+    async_result< bool > install_fetched_slot(JournalSlot& slot);
+    // stop(): no runner starts anymore, no retry is pending, and the active one is waited for.
+    sisl::async::task< void > stop_catch_up();
     // Both halves back to back, for tests that apply a Sync without the queue.
     async_status apply_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint64_t client_token,
                                           std::vector< int64_t > empty_slots);
@@ -1733,6 +1820,24 @@ private:
     void checkpoint_done();
     // Completed when the running reclaim ends, for a stop() waiting for it.
     shared< sisl::async::value_awaitable< bool > > reclaim_idle_;
+
+    // ── follower catch-up (see request_catch_up()), all guarded by state_mu_ ──
+    int64_t catch_up_target_{-1}; // highest Sync watermark handed to the runner
+    bool catch_up_running_{false};
+    bool catch_up_stopped_{false}; // stop(): no runner starts anymore
+    // When the next pass is due, after one that made no progress; nullopt while none is pending. Kept outside the
+    // runner, which ends while it waits, so a stop() has nothing to cancel.
+    std::optional< std::chrono::steady_clock::time_point > catch_up_retry_at_;
+    std::chrono::milliseconds catch_up_backoff_{k_catch_up_min_backoff};
+    int catch_up_failed_passes_{0};
+    // Slots below this were reported reclaimed by a responder during the current run: they need a baseline
+    // (snapshot, §4.9) and are left out of later passes. Reset when a run starts from idle, because it may reach a
+    // different responder.
+    int64_t catch_up_reclaimed_below_{-1};
+    uint64_t catch_up_max_bytes_{8ull * 1024 * 1024}; // per fetch_range response
+    size_t catch_up_max_slots_{4096};                 // per fetch_range request, which is itself a message
+    // Completed when the active runner ends, for a stop() waiting for it.
+    shared< sisl::async::value_awaitable< bool > > catch_up_idle_;
 };
 
 } // namespace homeblocks
