@@ -2977,8 +2977,9 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
 
 // ── codec ──
 
-// v6 carries a snapshot install's journal floor and read gate, v5 logged_out_term, v4 the fence and aborted_upto. An
-// older image decodes with the fields it lacks at their defaults, because none of them existed when it was written.
+// v6 carries a snapshot install's journal floor and read gate and the RetainFrom pins, v5 logged_out_term, v4 the fence
+// and aborted_upto. An older image decodes with the fields it lacks at their defaults, because none of them existed when
+// it was written.
 TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImages) {
     auto s = sample_state();
     s.fence_term = 4;
@@ -2994,7 +2995,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
     constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
-    constexpr size_t k_v6_header = k_v5_header + 2 * sizeof(int64_t);
+    constexpr size_t k_v6_header = k_v5_header + 2 * sizeof(int64_t) + sizeof(uint32_t); // and the pins' count
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
     auto const older = [&v6](size_t header, uint32_t version) {
         std::vector< uint8_t > img(v6.begin(), v6.begin() + header);
@@ -3038,6 +3039,38 @@ TEST(CraftDurableStateCodec, RoundTrips) {
         ASSERT_TRUE(d.has_value());
         EXPECT_EQ(*d, s);
     }
+}
+
+// RetainFrom and ReleaseRetain keys: a round trip, and a key of another size or version is refused.
+TEST(CraftRetainEntries, KeysRoundTripAndRejectOtherFormats) {
+    auto const pin = serialize_retain_from(40, 0xabcd, 7);
+    auto const r = parse_retain_from(sisl::blob{pin.data(), static_cast< uint32_t >(pin.size())});
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->raft_idx, 40);
+    EXPECT_EQ(r->digest, 0xabcdu);
+    EXPECT_EQ(r->w, 7);
+    auto const rel = serialize_release_retain(40, 0xabcd);
+    auto const u = parse_release_retain(sisl::blob{rel.data(), static_cast< uint32_t >(rel.size())});
+    ASSERT_TRUE(u);
+    EXPECT_EQ(u->raft_idx, 40);
+    EXPECT_EQ(u->digest, 0xabcdu);
+
+    EXPECT_FALSE(parse_retain_from(sisl::blob{rel.data(), static_cast< uint32_t >(rel.size())})) << "a release's key";
+    auto bad = pin;
+    bad[0] = RetainFromPayload::VERSION + 1;
+    EXPECT_FALSE(parse_retain_from(sisl::blob{bad.data(), static_cast< uint32_t >(bad.size())}));
+}
+
+// v5 carries the RetainFrom pins, after the pending entries.
+TEST(CraftDurableStateCodec, RetainPinsRoundTrip) {
+    auto s = sample_state();
+    s.retain_pins = {CraftRetainPin{.raft_idx = 40, .digest = 0xabcd, .w = 3},
+                     CraftRetainPin{.raft_idx = 90, .digest = 7, .w = 5}};
+    auto const bytes = encode_durable_state(s);
+    auto const d = decode_durable_state(bytes.data(), bytes.size());
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(*d, s);
+    EXPECT_FALSE(decode_durable_state(bytes.data(), bytes.size() - 1).has_value()) << "a pin cut short";
 }
 
 TEST(CraftDurableStateCodec, RejectsMalformedImages) {
@@ -4061,6 +4094,81 @@ TEST_F(CraftRaftEntriesTest, AWriteOrAReadAloneAdvancesTheReclaim) {
                    /*read_lsn=*/0, /*addr=*/0, k_page_size, sisl::sg_list{}));
     dev_->expire_overdue();
     EXPECT_EQ(dev_->reclaimed_upto(), 8);
+}
+
+// ── RetainFrom (resync.md 4.8) ──
+
+std::vector< uint8_t > retain_header(CraftEntryType type) {
+    CraftEntryHeader h{type};
+    auto const* p = reinterpret_cast< uint8_t const* >(&h);
+    return std::vector< uint8_t >(p, p + sizeof(h));
+}
+
+// A pin holds the reclaim floor at its W, whatever the client reports, until it is released.
+TEST_F(CraftRaftEntriesTest, APinHoldsTheReclaimFloorUntilReleased) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    dev_->pin_retain(100 /* L */, 7 /* digest */, 4 /* W */);
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 4) << "a receiver replays everything above W";
+    EXPECT_EQ(dev_->durable_state().retain_pins.size(), 1u);
+
+    dev_->unpin_retain(100, 7);
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 10);
+    EXPECT_TRUE(dev_->durable_state().retain_pins.empty());
+}
+
+// A pin that would keep more journal slots than craft_retain_max_slots is dropped: space is never traded for a
+// transfer.
+TEST_F(CraftRaftEntriesTest, APinPastItsSlotCapIsDropped) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(10, 0).has_value());
+    auto const cap = HB_DYNAMIC_CONFIG(craft_retain_max_slots);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_retain_max_slots = 3; });
+    dev_->pin_retain(100, 7, 2); // holds slots 3..10: 8 > 3
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 10);
+    EXPECT_TRUE(dev_->retain_pins().empty());
+    HB_SETTINGS_FACTORY().modifiable_settings([cap](auto& s) { s.craft_retain_max_slots = cap; });
+}
+
+// RetainFrom pins at commit (a member that had no device at pre-commit) and ReleaseRetain unpins; a RetainFrom rolled
+// back unpins; both complete their proposals without the apply queue.
+TEST_F(CraftRaftEntriesTest, RetainEntriesPinAndUnpin) {
+    commit(50, retain_header(CraftEntryType::RetainFrom), serialize_retain_from(40, 9, 3));
+    ASSERT_EQ(dev_->retain_pins().size(), 1u);
+    EXPECT_EQ(dev_->retain_pins().front(), (CraftRetainPin{.raft_idx = 40, .digest = 9, .w = 3}));
+    commit(51, retain_header(CraftEntryType::RetainFrom), serialize_retain_from(40, 9, 3));
+    EXPECT_EQ(dev_->retain_pins().size(), 1u) << "idempotent";
+    commit(52, retain_header(CraftEntryType::ReleaseRetain), serialize_release_retain(40, 9));
+    EXPECT_TRUE(dev_->retain_pins().empty());
+
+    dev_->pin_retain(41, 1, 5); // as pre-commit does
+    auto const h = retain_header(CraftEntryType::RetainFrom);
+    auto const k = serialize_retain_from(41, 1, 5);
+    cintrusive< homestore::repl_req_ctx > ctx{};
+    dev_->raft_listener().on_rollback(53, sisl::blob{h.data(), static_cast< uint32_t >(h.size())},
+                                      sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
+    EXPECT_TRUE(dev_->retain_pins().empty()) << "never committed: holds nothing";
+}
+
+// The pins in the durable image are held again after a restart.
+TEST_F(CraftRaftEntriesTest, PinsSurviveARestart) {
+    auto image = sample_state();
+    image.retain_pins = {CraftRetainPin{.raft_idx = 40, .digest = 9, .w = 1}};
+    restart(std::move(image), page_slots({2, 3})); // completes inline
+    ASSERT_FALSE(dev_->is_recovering());
+    ASSERT_EQ(dev_->retain_pins().size(), 1u);
+    EXPECT_EQ(dev_->retain_pins().front().w, 1);
 }
 
 // Without a state store the journal is the only copy: never reclaimed.
