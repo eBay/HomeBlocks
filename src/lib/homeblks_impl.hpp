@@ -46,20 +46,33 @@ struct hs_chunk_size_cfg_t {
     uint64_t data;
 };
 
-// The meta blk record holding a CRAFT RAFT group's last snapshot as HomeStore serializes it: this header, then ctx_len
-// bytes. One per group, removed with it.
+// The meta blk record holding a CRAFT RAFT group's last snapshot: this header, then ctx_len bytes (the context as
+// HomeStore serializes it), then meta_len bytes (the CRAFT snapshot's object 0 | 0 as create_snapshot captured it at
+// the snapshot's lsn, craft_snapshot::encode()). One per group, removed with it. Version 1 had no meta_len and no
+// object: such a record still loads, its snapshot unservable until the next one replaces it, because nothing captured
+// its tuple at its lsn.
 #pragma pack(push, 1)
 struct craft_snapshot_sb_t {
     static constexpr uint64_t k_magic = 0x50414E53'54465243ull; // "CRFTSNAP" little-endian
-    static constexpr uint32_t k_version = 1;
+    static constexpr uint32_t k_version = 2;
+    static constexpr uint32_t k_version_v1 = 1;
 
     uint64_t magic{k_magic};
     uint32_t version{k_version};
     volume_id_t group_id{};
     int64_t lsn{-1}; // the last RAFT entry it covers
     uint32_t ctx_len{0};
+    uint32_t meta_len{0}; // version 2
+
+    // The header's size in a record of this version.
+    static constexpr size_t header_size(uint32_t version) {
+        return version == k_version_v1 ? sizeof(craft_snapshot_sb_t) - sizeof(uint32_t) : sizeof(craft_snapshot_sb_t);
+    }
 };
 #pragma pack(pop)
+static_assert(offsetof(craft_snapshot_sb_t, meta_len) ==
+                  craft_snapshot_sb_t::header_size(craft_snapshot_sb_t::k_version_v1),
+              "version 2 only appends meta_len to version 1's header");
 inline const std::string craft_snapshot_meta_name{"CraftSnapshot"};
 
 // This node's metrics; each volume has its own (VolumeMetrics).
@@ -67,7 +80,11 @@ class HomeBlocksMetrics : public sisl::MetricsGroup {
 public:
     HomeBlocksMetrics() : sisl::MetricsGroup("homeblocks", "node") {
         REGISTER_COUNTER(craft_snapshot_transfers_refused,
-                         "RAFT snapshot transfers this node refused to send: CRAFT has no snapshots yet");
+                         "RAFT snapshot transfers this node couldn't serve (no record for the context, no replica, or "
+                         "its journal reclaimed past the snapshot's W)");
+        REGISTER_COUNTER(craft_snapshot_objects_sent, "CRAFT snapshot objects this node sent");
+        REGISTER_COUNTER(craft_snapshot_bytes_sent, "CRAFT snapshot object bytes this node sent");
+        REGISTER_COUNTER(craft_snapshot_read_errors, "CRAFT snapshot objects this node failed to read (retried)");
         REGISTER_GAUGE(craft_groups_without_replica,
                        "CRAFT groups this node is a member of without a replica here, until a partition move "
                        "replaces this member");
@@ -278,9 +295,18 @@ public:
     // reactor. Returns whether its DeleteVolume may delete the group without having applied here yet.
     bool remove_craft_group(volume_id_t const& id);
     // CRAFT: a RAFT group's last snapshot, in its own record: nuraft takes one every snapshot_freq_distance entries and
-    // compacts the log on it, and needs it back after a restart. Empty if the group has none.
-    sisl::io_blob_safe craft_snapshot(volume_id_t const& group_id);
-    void save_craft_snapshot(volume_id_t const& group_id, homestore::snapshot_context& ctx);
+    // compacts the log on it, and needs it back after a restart. With it, the CRAFT snapshot's object 0 | 0 captured at
+    // its lsn (resync.md 4.9), which a leader serves on every retry and after a restart, so a receiver always sees the
+    // tuple of that lsn, not one sampled when the object is read. Empty `meta`: this member had no replica to capture
+    // from (or the record predates it), so it can't serve that snapshot. nullopt if the group has none.
+    struct craft_snapshot_record {
+        int64_t lsn{-1};
+        sisl::io_blob_safe ctx{};
+        std::vector< uint8_t > meta{};
+    };
+    std::optional< craft_snapshot_record > craft_snapshot(volume_id_t const& group_id);
+    void save_craft_snapshot(volume_id_t const& group_id, homestore::snapshot_context& ctx,
+                             std::vector< uint8_t > const& meta);
     void remove_craft_snapshot(volume_id_t const& group_id);
     // CRAFT: applies a committed AddExposure, AddEndpoint or RemExposure of the group, its record written before the
     // handler hears of it, and completes this node's proposal of it. Nothing reaches the handler while `replaying`.

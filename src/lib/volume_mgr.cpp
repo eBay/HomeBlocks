@@ -120,36 +120,51 @@ void HomeBlocksImpl::on_craft_snapshot_meta_blk_found(sisl::byte_view const& buf
     superblk< craft_snapshot_sb_t > sb{craft_snapshot_meta_name};
     sb.load(buf, static_cast< homestore::meta_blk* >(cookie));
     // The CRC passed, so a bad header is a format bug: never rejoin a group without its snapshot.
-    RELEASE_ASSERT(
-        sb.size() >= sizeof(craft_snapshot_sb_t) && sb->magic == craft_snapshot_sb_t::k_magic &&
-            sb->version == craft_snapshot_sb_t::k_version && sb->ctx_len <= sb.size() - sizeof(craft_snapshot_sb_t),
-        "CRAFT snapshot record of {} bytes, magic {:#x} version {}: unknown format", sb.size(), sb->magic, sb->version);
+    // Version 1's header is version 2's without meta_len: read only once the version says it is there.
+    bool const known = sb.size() >= craft_snapshot_sb_t::header_size(craft_snapshot_sb_t::k_version_v1) &&
+        sb->magic == craft_snapshot_sb_t::k_magic &&
+        (sb->version == craft_snapshot_sb_t::k_version || sb->version == craft_snapshot_sb_t::k_version_v1);
+    auto const header = known ? craft_snapshot_sb_t::header_size(sb->version) : 0;
+    auto const payload =
+        known ? uint64_t{sb->ctx_len} + (sb->version == craft_snapshot_sb_t::k_version_v1 ? 0 : sb->meta_len) : 0;
+    RELEASE_ASSERT(known && sb.size() >= header && payload <= sb.size() - header,
+                   "CRAFT snapshot record of {} bytes, magic {:#x} version {}: unknown format", sb.size(), sb->magic,
+                   sb->version);
     volume_id_t const id = sb->group_id;
     std::lock_guard lk{craft_snapshot_mu_};
     auto const [it, added] = craft_snapshot_sbs_.try_emplace(id, std::move(sb));
     RELEASE_ASSERT(added, "two CRAFT snapshot records for group {}", boost::uuids::to_string(id));
 }
 
-sisl::io_blob_safe HomeBlocksImpl::craft_snapshot(volume_id_t const& group_id) {
+std::optional< HomeBlocksImpl::craft_snapshot_record > HomeBlocksImpl::craft_snapshot(volume_id_t const& group_id) {
     std::lock_guard lk{craft_snapshot_mu_};
     auto const it = craft_snapshot_sbs_.find(group_id);
-    if (it == craft_snapshot_sbs_.end() || it->second->ctx_len == 0) { return {}; }
-    auto& sb = it->second;
-    sisl::io_blob_safe ctx{sb->ctx_len};
-    std::memcpy(ctx.bytes(), sb.raw_buf()->cbytes() + sizeof(craft_snapshot_sb_t), sb->ctx_len);
-    return ctx;
+    if (it == craft_snapshot_sbs_.end() || it->second->ctx_len == 0) { return std::nullopt; }
+    auto& sb = it->second; // raw_buf() isn't const
+    auto const* const ctx = sb.raw_buf()->cbytes() + craft_snapshot_sb_t::header_size(sb->version);
+    craft_snapshot_record rec{.lsn = sb->lsn, .ctx = sisl::io_blob_safe{sb->ctx_len}};
+    std::memcpy(rec.ctx.bytes(), ctx, sb->ctx_len);
+    if (sb->version != craft_snapshot_sb_t::k_version_v1) {
+        rec.meta.assign(ctx + sb->ctx_len, ctx + sb->ctx_len + sb->meta_len);
+    }
+    return rec;
 }
 
-void HomeBlocksImpl::save_craft_snapshot(volume_id_t const& group_id, homestore::snapshot_context& ctx) {
+void HomeBlocksImpl::save_craft_snapshot(volume_id_t const& group_id, homestore::snapshot_context& ctx,
+                                         std::vector< uint8_t > const& meta) {
     auto const data = ctx.serialize();
     std::lock_guard lk{craft_snapshot_mu_};
     auto& sb = craft_snapshot_sbs_.try_emplace(group_id, craft_snapshot_meta_name).first->second;
-    // A new buffer each time, sized to this snapshot; the record keeps its meta blk.
-    sb.create(static_cast< uint32_t >(sizeof(craft_snapshot_sb_t) + data.size()));
+    // A new buffer each time, sized to this snapshot; the record keeps its meta blk. Always written in the current
+    // version, so a version 1 record is gone with the first snapshot after an upgrade.
+    sb.create(static_cast< uint32_t >(sizeof(craft_snapshot_sb_t) + data.size() + meta.size()));
     sb->group_id = group_id;
     sb->lsn = ctx.get_lsn();
     sb->ctx_len = static_cast< uint32_t >(data.size());
-    std::memcpy(sb.raw_buf()->bytes() + sizeof(craft_snapshot_sb_t), data.cbytes(), data.size());
+    sb->meta_len = static_cast< uint32_t >(meta.size());
+    auto* const tail = sb.raw_buf()->bytes() + sizeof(craft_snapshot_sb_t);
+    std::memcpy(tail, data.cbytes(), data.size());
+    if (!meta.empty()) { std::memcpy(tail + data.size(), meta.data(), meta.size()); }
     sb.write();
 }
 
