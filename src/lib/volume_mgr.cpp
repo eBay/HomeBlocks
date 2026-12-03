@@ -965,6 +965,12 @@ bool HomeBlocksImpl::start_volume_removal(volume_id_t const& id) {
 }
 
 void HomeBlocksImpl::note_craft_group_destroyed(volume_id_t const& id) {
+    {
+        // Here, on every destroy, not with the removal, because a member without a replica has nothing to remove: a
+        // volume created again gets a new group under this id, whose leader mustn't wait out this one's backoff.
+        std::lock_guard lk{craft_handoff_mu_};
+        craft_handed_off_at_.erase(id);
+    }
     std::lock_guard lk{craft_destroyed_mu_};
     craft_destroyed_.insert(id);
 }
@@ -1008,11 +1014,6 @@ void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {
 }
 
 void HomeBlocksImpl::on_craft_group_destroyed(volume_id_t const& id, volume_handle const& replica) {
-    {
-        // A volume created again gets a new group under this id, whose leader mustn't wait out this one's backoff.
-        std::lock_guard lk{craft_handoff_mu_};
-        craft_handed_off_at_.erase(id);
-    }
     auto const vol = get_volume(id);
     if (!vol) { return; } // never created here, or already removed
     // Only the replica of the destroyed group, because a create retried under the same id may have replaced it.
@@ -1083,7 +1084,7 @@ void HomeBlocksImpl::hand_off_craft_leadership(volume_id_t const& id) {
     // replica (the group's creator) unresponsive, two members without one would nominate each other forever.
     {
         std::lock_guard lk{craft_handoff_mu_};
-        // Again under the lock on_craft_group_destroyed() forgets the record under: a group destroyed since the check
+        // Again under the lock note_craft_group_destroyed() forgets the record under: a group destroyed since the check
         // above would otherwise leave a record that a group created later under the same id inherits.
         if (is_going_away(**rd)) { return; }
         auto const [it, first] = craft_handed_off_at_.try_emplace(id, now);
