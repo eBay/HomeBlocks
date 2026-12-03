@@ -409,6 +409,9 @@ private:
     // come first; it unmarks its own mark once its outcome is final (unfinished_deletes_).
     void mark_unfinished_delete(volume_id_t const& id);
     void unmark_unfinished_delete(volume_id_t const& id);
+    // This member left volume `id`'s group (a DeleteVolume's apply, a purge): ends its replica's proposals in flight,
+    // which can't commit here any more, well before the replica's removal waits for its requests in flight.
+    void end_craft_proposals(volume_id_t const& id);
     // The group this thread's create_repl_dev forms, and whether that call made it rather than was handed one a peer's
     // join installed: nuraft_mesg instantiates a group once, on the thread whose create or join won.
     struct craft_group_forming {

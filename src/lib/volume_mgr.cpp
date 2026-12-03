@@ -1006,8 +1006,8 @@ sisl::async::task< void > HomeBlocksImpl::do_remove_volume(volume_id_t id) {
 
     vol_ptr->state_change(volume_state::DESTROYING);
     // A CRAFT replica goes with its group: a request still waiting on a proposal can't see it commit here any more, and
-    // one without a deadline (craft_raft_propose_timeout_ms 0) would hold the destroy below forever. Ended now, as at a
-    // shutdown.
+    // one without a deadline (craft_raft_propose_timeout_ms 0) would hold the destroy below forever. Ended when this
+    // member left the group already (end_craft_proposals()), well before; here again for any left since.
     if (auto const dev = vol_ptr->craft_dev_ref()) { dev->stop_proposing(); }
 
     // Only the removal that claims the destroy runs it: another removal of this volume may run on another worker. One
@@ -1163,6 +1163,12 @@ status HomeBlocksImpl::delete_craft_volume(volume_id_t const& id) {
     return st;
 }
 
+void HomeBlocksImpl::end_craft_proposals(volume_id_t const& id) {
+    if (auto const vol = get_volume(id)) {
+        if (auto const dev = (*vol)->craft_dev_ref()) { dev->stop_proposing(); }
+    }
+}
+
 void HomeBlocksImpl::mark_unfinished_delete(volume_id_t const& id) {
     auto lg = std::scoped_lock(vol_lock_);
     unfinished_deletes_.insert(id);
@@ -1212,6 +1218,7 @@ void HomeBlocksImpl::on_delete_volume_commit(volume_id_t const& id, int64_t lsn,
         COUNTER_INCREMENT(metrics_, craft_partition_teardowns_failed, 1);
     } else {
         LOGI("vol={} lsn={}: deleted, this member left its RAFT group", id_str, lsn);
+        end_craft_proposals(id);
         COUNTER_INCREMENT(metrics_, craft_partitions_deleted, 1);
     }
     create_volume_ctx::complete(ctx, ok());
@@ -1572,6 +1579,7 @@ status HomeBlocksImpl::purge_craft_volume(volume_id_t const& id) {
             return std::unexpected(left.error());
         }
         LOGI("vol={}: purged here: this member left its RAFT group", id_str);
+        end_craft_proposals(id);
         COUNTER_INCREMENT(metrics_, craft_partitions_purged, 1);
         return ok();
     }

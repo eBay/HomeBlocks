@@ -395,6 +395,11 @@ TEST_F(VolumeTest, DestroyVolumeCrashRecovery) {
         // the destroys crash before the restart
         ASSERT_TRUE(wait_until([&vol_ids] { return destroying(vol_ids); }));
     }
+#ifdef _PRERELEASE
+    // A remove that backed off (a request in flight on the volume, such as a checkpoint saving its CRAFT state) left
+    // its destroy to the reaper: it resumes after the restart, and mustn't crash there.
+    g_helper->remove_flip("vol_destroy_crash_simulation");
+#endif
 
     g_helper->restart(2);
 
@@ -519,6 +524,11 @@ TEST_F(VolumeTest, DestroyVolumeAfterIndexCrashRecovery) {
         // the destroys crash before the restart
         ASSERT_TRUE(wait_until([&vol_ids] { return destroying(vol_ids); }));
     }
+#ifdef _PRERELEASE
+    // A remove that backed off (a request in flight on the volume, such as a checkpoint saving its CRAFT state) left
+    // its destroy to the reaper: it resumes after the restart, and mustn't crash there.
+    g_helper->remove_flip("vol_destroy_crash_after_index_destroy");
+#endif
 
     g_helper->restart(2);
 
