@@ -61,6 +61,7 @@ struct control_tuple {
     uint64_t client_token{0};
     uint64_t fence_term{0};              // the donor's login fence (CraftReplDev::fence_term())
     uint64_t aborted_upto{0};            // the highest login term a committed LoginAborted ended
+    uint64_t logged_out_term{0};         // the highest session term a committed InternalLogout ended
     int64_t data_watermark{-1};          // W: every slot at or below is in the index
     int64_t sync_watermark{-1};          // S: the highest rs_commit_lsn applied
     std::vector< int64_t > empty_lsns{}; // the Empty verdicts in (W, S], ascending

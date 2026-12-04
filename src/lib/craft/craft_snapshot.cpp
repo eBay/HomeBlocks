@@ -64,6 +64,7 @@ void put_tuple(writer& w, control_tuple const& t) {
     w.put(t.client_token);
     w.put(t.fence_term);
     w.put(t.aborted_upto);
+    w.put(t.logged_out_term);
     w.put(t.data_watermark);
     w.put(t.sync_watermark);
     w.put(static_cast< uint32_t >(t.empty_lsns.size()));
@@ -79,7 +80,7 @@ void put_tuple(writer& w, control_tuple const& t) {
 bool get_tuple(reader& r, control_tuple& t) {
     uint32_t n{0};
     if (!(r.get(t.session_term) && r.get(t.client_token) && r.get(t.fence_term) && r.get(t.aborted_upto) &&
-          r.get(t.data_watermark) && r.get(t.sync_watermark) && r.get(n)))
+          r.get(t.logged_out_term) && r.get(t.data_watermark) && r.get(t.sync_watermark) && r.get(n)))
         return false;
     if (r.left() / sizeof(int64_t) < n) return false;
     t.empty_lsns.resize(n);

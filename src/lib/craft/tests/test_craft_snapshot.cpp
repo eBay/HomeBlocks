@@ -30,6 +30,7 @@ control_tuple sample_tuple() {
                          .client_token = 0xfeed,
                          .fence_term = 8,
                          .aborted_upto = 8,
+                         .logged_out_term = 6,
                          .data_watermark = 100,
                          .sync_watermark = 110,
                          .empty_lsns = {101, 105},

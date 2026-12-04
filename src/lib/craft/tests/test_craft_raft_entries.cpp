@@ -64,6 +64,7 @@
 #include "craft/craft_repl_dev.hpp"
 #include "coro_helpers.hpp"
 #include "home_blks_config.hpp"
+#include "craft/craft_snapshot.hpp"
 #include "mock_journal_backend.hpp"
 
 SISL_LOGGING_DEF(HOMEBLOCKS_LOG_MODS)
@@ -786,8 +787,7 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithUnrequestedLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = 4},
-        JournalSlot{.lsn = 2, .is_empty = true},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = 4}, JournalSlot{.lsn = 2, .is_empty = true},
         JournalSlot{.lsn = 99, .is_empty = true}, // never requested -- only 1 and 2 were
     };
 
@@ -2978,8 +2978,8 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
 // ── codec ──
 
 // v6 carries a snapshot install's journal floor and read gate and the RetainFrom pins, v5 logged_out_term, v4 the fence
-// and aborted_upto. An older image decodes with the fields it lacks at their defaults, because none of them existed when
-// it was written.
+// and aborted_upto. An older image decodes with the fields it lacks at their defaults, because none of them existed
+// when it was written.
 TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImages) {
     auto s = sample_state();
     s.fence_term = 4;
@@ -4586,6 +4586,52 @@ TEST_F(CraftRaftEntriesTest, ARunnerTheBackendCantStartIsStartedByTheSweep) {
     EXPECT_EQ(fetcher_.range_requests.size(), 1u);
     EXPECT_EQ(dev_->commit_lsn(), 3);
     EXPECT_FALSE(dev_->catch_up_retry_at().has_value());
+}
+
+// A snapshot install holds the catch-up runner: pausing the apply queue doesn't stop it, because it runs off the queue,
+// and it would install fetched slots into a journal the install replaces. A retry due during the install waits, and
+// runs once the install completes.
+TEST_F(CraftRaftEntriesTest, ASnapshotInstallHoldsCatchUpUntilItCompletes) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    dev_->seed_commit_lsn(2);
+    fetcher_.range_script = {range_error(), FetchRangeResult{.slots = {zero_slot(3), zero_slot(4)}}};
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+    auto const at = dev_->catch_up_retry_at();
+    ASSERT_TRUE(at.has_value());
+
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    retry_catch_up_at(*at);
+    EXPECT_EQ(fetcher_.range_requests.size(), 1u) << "held: no pass during the install";
+
+    // Control only: the snapshot's W is below this member's commit_lsn.
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 0, .sync_watermark = 4}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/0, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    auto const due = dev_->catch_up_retry_at();
+    ASSERT_TRUE(due.has_value()) << "the retry is still due";
+    retry_catch_up_at(*due);
+
+    EXPECT_EQ(fetcher_.range_requests.size(), 2u);
+    EXPECT_EQ(dev_->commit_lsn(), 4);
+}
+
+// The snapshot carries the donor's logout: a member that missed the InternalLogout must not admit the logged-out client
+// again.
+TEST_F(CraftRaftEntriesTest, ASnapshotInstallTakesTheDonorsLogout) {
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100,
+        .tuple = craft_snapshot::control_tuple{
+            .session_term = 5, .client_token = 9, .fence_term = 5, .logged_out_term = 5, .data_watermark = -1}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->term(), 5u);
+    EXPECT_EQ(dev_->logged_out_term(), 5u);
+    EXPECT_TRUE(dev_->logged_out());
 }
 
 // Progress resets the backoff: a pass that fills some slots goes again at once for the rest.

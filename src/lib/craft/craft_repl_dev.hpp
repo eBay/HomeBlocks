@@ -987,6 +987,8 @@ public:
     status complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p,
                                      bool control_only);
     // Whether the install barrier is up (also after a restart that found one in progress).
+    // Lifts catch_up_held_; after a completed install (`installed`), with a fresh budget and the new tail as target.
+    void release_catch_up_hold(bool installed);
     bool snapshot_installing() const { return installing_.load(std::memory_order_acquire); }
     // The read gate: reads are NOT_ELIGIBLE while commit_lsn is below it.
     int64_t read_gate() const {
@@ -2012,6 +2014,9 @@ private:
     int64_t catch_up_target_{-1}; // highest Sync watermark handed to the runner
     bool catch_up_running_{false};
     bool catch_up_stopped_{false}; // stop(): no runner starts anymore
+    // begin_snapshot_install() to the install's end: no runner starts, and a running one installs nothing more and
+    // ends.
+    bool catch_up_held_{false};
     // When the next pass is due, after one that made no progress; nullopt while none is pending. Kept outside the
     // runner, which ends while it waits, so a stop() has nothing to cancel.
     std::optional< std::chrono::steady_clock::time_point > catch_up_retry_at_;

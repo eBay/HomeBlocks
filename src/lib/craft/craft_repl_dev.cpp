@@ -4955,6 +4955,10 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         // A snapshot install was in progress: the journal and the index are partly replaced, so the partition takes
         // no op until the install (the snapshot nuraft sends again) completes.
         installing_.store(true);
+        {
+            std::lock_guard lk{state_mu_};
+            catch_up_held_ = true;
+        }
         LOGW("restore_state: a snapshot install was in progress: the partition stays offline until it completes");
     }
     {
@@ -5493,7 +5497,8 @@ void CraftReplDev::request_catch_up(int64_t target) {
         catch_up_target_ = std::max(catch_up_target_, target);
         // An active runner takes the raised target before it stops, and a pending retry starts with it. A Sync doesn't
         // cut a backoff short, because Syncs keep committing while a peer is down.
-        if (catch_up_stopped_ || catch_up_running_ || catch_up_retry_at_ || faulted_.load(std::memory_order_acquire))
+        if (catch_up_stopped_ || catch_up_held_ || catch_up_running_ || catch_up_retry_at_ ||
+            faulted_.load(std::memory_order_acquire))
             return;
         // Nothing to fetch and no indexing a runner gave up on: nothing to do.
         if ((missing_lsns_.empty() || *missing_lsns_.begin() > catch_up_target_) && !catch_up_index_pending_) return;
@@ -5557,7 +5562,9 @@ void CraftReplDev::abandon_catch_up_run() {
 void CraftReplDev::retry_catch_up(std::chrono::steady_clock::time_point now) {
     {
         std::lock_guard lk{state_mu_};
-        if (catch_up_stopped_ || catch_up_running_ || !catch_up_retry_at_ || now < *catch_up_retry_at_) return;
+        if (catch_up_stopped_ || catch_up_held_ || catch_up_running_ || !catch_up_retry_at_ ||
+            now < *catch_up_retry_at_)
+            return;
         catch_up_retry_at_.reset();
         catch_up_running_ = true;
     }
@@ -5602,7 +5609,7 @@ async_status CraftReplDev::run_catch_up() {
             std::lock_guard lk{state_mu_};
             target = catch_up_target_;
             reclaimed_before = catch_up_reclaimed_below_;
-            bool const stop = catch_up_stopped_ || faulted_.load(std::memory_order_acquire);
+            bool const stop = catch_up_stopped_ || catch_up_held_ || faulted_.load(std::memory_order_acquire);
             bool below_floor = false;
             if (!stop) {
                 for (int64_t lsn : missing_lsns_) {
@@ -5674,7 +5681,8 @@ async_status CraftReplDev::run_catch_up() {
         }
 
         std::lock_guard lk{state_mu_};
-        if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) continue; // ends at the top
+        if (catch_up_stopped_ || catch_up_held_ || faulted_.load(std::memory_order_acquire))
+            continue; // ends at the top
         if (resolved > 0) {
             // Progress: go again straight away for whatever is left, with a fresh budget.
             catch_up_failed_passes_ = 0;
@@ -5740,7 +5748,7 @@ async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > range
                 // Checked before every request, because a stop must not wait for the rest of a large gap, and a
                 // faulted partition journals nothing more.
                 std::lock_guard lk{state_mu_};
-                if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
+                if (catch_up_stopped_ || catch_up_held_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
             }
             auto r = co_await peer_fetcher_->fetch_range(batch, max_bytes, peer_fetch_timeout_ms_);
             if (!r) {
@@ -5773,7 +5781,8 @@ async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > range
                     // Checked before each install, because a batch can be thousands of slots, each a journal write,
                     // and a stop must not wait for all of them. An install already started finishes.
                     std::lock_guard lk{state_mu_};
-                    if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
+                    if (catch_up_stopped_ || catch_up_held_ || faulted_.load(std::memory_order_acquire))
+                        co_return resolved;
                 }
                 // An install that throws faults the partition, rather than counting as a failed fetch to retry,
                 // because it may have stopped after submitting its journal write or publishing part of the slot's
@@ -6009,6 +6018,7 @@ craft_snapshot::control_tuple CraftReplDev::capture_snapshot_tuple() {
     // carrying it only quiesces the old session's writes there as it does here (resync.md 4.6 I8).
     t.fence_term = fence_term_;
     t.aborted_upto = aborted_upto_;
+    t.logged_out_term = logged_out_term_;
     t.logins.assign(login_rs_.begin(), login_rs_.end());
     t.data_watermark = state_.commit_lsn;
     t.sync_watermark = std::max(applied_sync_lsn_, state_.commit_lsn);
@@ -6088,6 +6098,10 @@ bool CraftReplDev::snapshot_read_blocks(homestore::blk_id const& blocks, uint8_t
 bool CraftReplDev::snapshot_drained() {
     if (active_ops_.load() != 0) return false;
     {
+        std::lock_guard lk{state_mu_};
+        if (catch_up_running_) return false; // ends at its next check, held by begin_snapshot_install()
+    }
+    {
         std::lock_guard lk{apply_mu_};
         if (apply_running_) return false;
     }
@@ -6099,11 +6113,18 @@ bool CraftReplDev::snapshot_drained() {
 result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds timeout) {
     if (installing_.exchange(true)) {
         std::lock_guard lk{state_mu_};
+        catch_up_held_ = true;         // a restart found one in progress: no runner started since (see restore_state())
         return state_.last_append_lsn; // already up: a transfer restarted, or a restart found one in progress
     }
     {
         std::lock_guard lk{apply_mu_};
         apply_paused_ = true; // nuraft delivers nothing during an install; what is queued waits
+    }
+    {
+        // The catch-up runner fills slots off the apply queue (request_catch_up()), so pausing the queue doesn't stop
+        // it: held, it starts no pass and installs no fetched slot into a journal the install is replacing.
+        std::lock_guard lk{state_mu_};
+        catch_up_held_ = true;
     }
     // Wait out what was admitted before the barrier: client and peer ops, the commit runner, the entry being applied
     // (its catch-up included), a reclaim round and checkpoint rounds.
@@ -6117,6 +6138,7 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
             }
             installing_.store(false);
             resume_apply_if_queued();
+            release_catch_up_hold(false);
             return std::unexpected(make_error_condition(std::errc::timed_out));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -6265,11 +6287,14 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         login_fence_term_ =
             std::max({login_fence_term_, state_.term, login_rs_.empty() ? uint64_t{0} : login_rs_.rbegin()->first});
         aborted_upto_ = std::max(aborted_upto_, t.aborted_upto);
+        // A logout the snapshot covers: without it this member would admit the logged-out client again.
+        logged_out_term_ = std::max(logged_out_term_, t.logged_out_term);
         // The donor's fence is for a login whose outcome follows L in the log, which this member applies; its own is
         // kept, because a login that polled it may not have ended yet, and only a committed outcome lifts a fence.
         fence_term_ = std::max({fence_term_, t.fence_term, state_.term});
         durable_.fence_term = fence_term_;
         durable_.aborted_upto = aborted_upto_;
+        durable_.logged_out_term = logged_out_term_;
         reclaimed_upto_ = std::max(reclaimed_upto_, commit); // a fetch at or below gets reclaimed_below
         read_gate_ = gate;
         last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, last_append);
@@ -6318,9 +6343,32 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     }
     installing_.store(false);
     resume_apply_if_queued();
+    release_catch_up_hold(true);
     LOGI("snapshot install complete at raft lsn {}: {} commit_lsn={} last_append_lsn={} read gate={} term={}",
          meta.raft_idx, control_only ? "control only," : "data and control,", commit, last_append, gate, term);
     return ok();
+}
+
+void CraftReplDev::release_catch_up_hold(bool installed) {
+    int64_t target;
+    bool retry_due;
+    {
+        std::lock_guard lk{state_mu_};
+        catch_up_held_ = false;
+        if (installed) {
+            // The journal and commit_lsn are the snapshot's: a budget spent, or an index failure, on the old ones no
+            // longer applies. Slots above the snapshot's data watermark up to its sync watermark are missing now, and
+            // reads wait for commit_lsn to reach the read gate, so catch-up starts now rather than at the next Sync.
+            catch_up_index_pending_ = false;
+            catch_up_failed_passes_ = 0;
+            catch_up_backoff_ = k_catch_up_min_backoff;
+            catch_up_reclaimed_below_ = -1;
+            catch_up_target_ = std::max(catch_up_target_, state_.last_append_lsn);
+        }
+        target = catch_up_target_;
+        retry_due = catch_up_retry_at_.has_value(); // the sweep starts it (retry_catch_up())
+    }
+    if (!retry_due) request_catch_up(target);
 }
 
 void CraftReplDev::resume_apply_if_queued() {
