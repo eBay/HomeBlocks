@@ -39,6 +39,8 @@
 #include "coro_helpers.hpp"
 #include "mock_journal_backend.hpp"
 
+#include <limits>
+
 SISL_LOGGING_DEF(HOMEBLOCKS_LOG_MODS)
 SISL_OPTIONS_ENABLE(logging)
 SISL_LOGGING_INIT(HOMEBLOCKS_LOG_MODS)
@@ -58,6 +60,7 @@ class MockCraftJournalBackend : public CraftJournalBackend {
 public:
     std::map< int64_t, JournalSlot > slots;
     std::optional< int64_t > fail_on_read;   // if set, read_slot for that LSN returns io_error
+    int reads{0};                            // read_slot calls
     std::function< void(int64_t) > on_write; // runs inside write_slot, while the write is in flight
 
     async_result< homestore::multi_blk_id > alloc_write_data(sisl::sg_list const& /* data */,
@@ -74,6 +77,7 @@ public:
     }
 
     async_result< JournalSlot > read_slot(int64_t lsn) override {
+        ++reads;
         if (fail_on_read && *fail_on_read == lsn)
             co_return std::unexpected(std::make_error_condition(std::errc::io_error));
         co_return co_await mock_read_slot(*this, lsn);
@@ -376,6 +380,129 @@ TEST_F(CraftPeerExchangeTest, FetchDataReadErrorPropagates) {
 
     auto r = do_fetch_data({1, 2, 3});
     EXPECT_FALSE(r.has_value()); // error propagated; partial result discarded
+}
+
+// ── fetch_range: ranged, size-bounded callee (docs/craft/resync.md §4.3, §4.7) ─────────────────────────
+
+auto do_fetch_range(CraftReplDev& d, std::vector< LsnRange > ranges, uint64_t max_bytes) {
+    return homeblocks::detail::sync_get(d.fetch_range(std::move(ranges), max_bytes));
+}
+
+std::vector< int64_t > lsns_of(FetchRangeResult const& r) {
+    std::vector< int64_t > v;
+    for (auto const& s : r.slots)
+        v.push_back(s.lsn);
+    return v;
+}
+
+TEST_F(CraftPeerExchangeTest, FetchRangeServesEverythingWithinBudget) {
+    for (int64_t l : {2, 3, 5})
+        add_slot(l, 0, /*len=*/4);
+    dev_->seed_lsns(5, {4});
+
+    auto r = do_fetch_range(*dev_, {{2, 5}}, /*max_bytes=*/1024);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(lsns_of(*r), (std::vector< int64_t >{2, 3, 5})); // 4 is missing here: omitted
+    EXPECT_EQ(r->next, -1);
+    EXPECT_EQ(r->reclaimed_below, -1);
+}
+
+TEST_F(CraftPeerExchangeTest, FetchRangeStopsAtBudgetWithContinuation) {
+    for (int64_t l = 0; l <= 4; ++l)
+        add_slot(l, 0, /*len=*/4);
+    dev_->seed_lsns(4, {});
+
+    auto r = do_fetch_range(*dev_, {{0, 4}}, /*max_bytes=*/8);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(lsns_of(*r), (std::vector< int64_t >{0, 1}));
+    EXPECT_EQ(r->next, 2);
+    // Reads stop at the budget: slots 0 and 1 fill it exactly, so slot 2 is never read.
+    EXPECT_EQ(journal_->reads, 2);
+}
+
+// A slot larger than the whole budget is still returned (alone), so a fetch always makes progress.
+TEST_F(CraftPeerExchangeTest, FetchRangeAlwaysReturnsAtLeastOneSlot) {
+    add_slot(0, 0, /*len=*/100);
+    add_slot(1, 0, /*len=*/4);
+    dev_->seed_lsns(1, {});
+
+    auto r = do_fetch_range(*dev_, {{0, 1}}, /*max_bytes=*/10);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(lsns_of(*r), (std::vector< int64_t >{0}));
+    EXPECT_EQ(r->next, 1);
+}
+
+// Empty and zero-write slots cost no payload, so they never exhaust the budget.
+TEST_F(CraftPeerExchangeTest, FetchRangeEmptyAndZeroSlotsAreFree) {
+    add_slot(0, 0, /*len=*/8, /*all_zeros=*/true);
+    dev_->seed_lsns(2, {});
+    dev_->seed_empty({1});
+    add_slot(2, 0, /*len=*/4);
+
+    auto r = do_fetch_range(*dev_, {{0, 2}}, /*max_bytes=*/4);
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(lsns_of(*r), (std::vector< int64_t >{0, 1, 2}));
+    EXPECT_TRUE(r->slots[1].is_empty);
+}
+
+// When the budget runs out at the end of one range, the continuation is the start of the next range.
+TEST_F(CraftPeerExchangeTest, FetchRangeContinuesIntoNextRange) {
+    for (int64_t l : {1, 2, 7, 8})
+        add_slot(l, 0, /*len=*/4);
+    dev_->seed_lsns(8, {});
+
+    auto r = do_fetch_range(*dev_, {{1, 2}, {7, 8}}, /*max_bytes=*/8);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(lsns_of(*r), (std::vector< int64_t >{1, 2}));
+    EXPECT_EQ(r->next, 7);
+}
+
+// A huge sparse range is served in pieces: at most k_fetch_range_max_scan dLSNs are examined per call.
+TEST_F(CraftPeerExchangeTest, FetchRangeCapsTheScan) {
+    dev_->seed_lsns(-1, {});
+    auto r = do_fetch_range(*dev_, {{0, CraftReplDev::k_fetch_range_max_scan + 10}}, /*max_bytes=*/1024);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(r->slots.empty());
+    EXPECT_EQ(r->next, CraftReplDev::k_fetch_range_max_scan);
+}
+
+// A request the callee couldn't walk safely is refused before any scan: an endpoint at INT64_MAX (`++lsn` would
+// overflow), a negative one, a range ending before it starts, and ranges out of order or overlapping (it would serve a
+// slot twice, or report a continuation behind one it passed).
+TEST_F(CraftPeerExchangeTest, FetchRangeRejectsRangesItCantWalk) {
+    dev_->seed_lsns(0, {}); // nothing held in 1..8: a request the callee accepts is answered with no slots
+    int64_t const max = std::numeric_limits< int64_t >::max();
+    for (auto const& ranges : std::vector< std::vector< LsnRange > >{
+             {{max - 1, max}}, {{-1, 2}}, {{5, 3}}, {{4, 8}, {1, 2}}, {{1, 5}, {4, 8}}, {{1, 2}, {2, 3}}}) {
+        auto r = do_fetch_range(*dev_, ranges, /*max_bytes=*/1024);
+        ASSERT_FALSE(r.has_value()) << ranges.front().first << ".." << ranges.front().second;
+        EXPECT_EQ(r.error(), std::make_error_condition(std::errc::invalid_argument));
+    }
+    EXPECT_TRUE(do_fetch_range(*dev_, {{1, 2}, {3, 4}}, /*max_bytes=*/1024).has_value());
+}
+
+// A read error after some slots were served ends the response there, keeping them, so a retry asks from the failing
+// slot instead of reading the same prefix again and failing at the same place.
+TEST_F(CraftPeerExchangeTest, FetchRangeEndsAtAReadErrorKeepingWhatItServed) {
+    for (int64_t l : {0, 1, 2})
+        add_slot(l, 0, /*len=*/4);
+    dev_->seed_lsns(2, {});
+    journal_->fail_on_read = 1;
+
+    auto r = do_fetch_range(*dev_, {{0, 2}}, /*max_bytes=*/1024);
+
+    ASSERT_TRUE(r.has_value());
+    EXPECT_EQ(lsns_of(*r), (std::vector< int64_t >{0}));
+    EXPECT_EQ(r->next, 1);
+}
+
+TEST_F(CraftPeerExchangeTest, FetchRangeReadErrorPropagates) {
+    add_slot(0, 0, /*len=*/4);
+    dev_->seed_lsns(0, {});
+    journal_->fail_on_read = 0;
+
+    auto r = do_fetch_range(*dev_, {{0, 0}}, /*max_bytes=*/1024);
+    EXPECT_FALSE(r.has_value());
 }
 
 } // namespace

@@ -16,6 +16,7 @@
 #include "craft_repl_dev.hpp"
 #include "../coro_helpers.hpp"
 
+#include <stdexcept>
 #include <algorithm>
 #include <coroutine>
 #include <cstring>
@@ -59,6 +60,56 @@ std::optional< int64_t > validate_fetch_response(std::vector< int64_t > const& r
         if (pending.erase(slot.lsn) == 0) return slot.lsn;
     }
     return std::nullopt;
+}
+
+// A fetch_range response must be strictly ascending, inside the requested ranges, and below `next` when `next` is set
+// (the responder covered everything before it). `next` itself is -1 or a dLSN inside the requested ranges, because the
+// requester trims its request to it, and one outside would have it skip slots or ask again for ones it was given.
+// `reclaimed_below` is -1 or at most one past the request's last dLSN, because a floor above the request would have
+// the requester set aside, for a baseline, missing slots it never asked about. Returns the first offending dLSN
+// (`next` or `reclaimed_below`, if that is what's wrong), if any.
+std::optional< int64_t > validate_range_response(std::vector< LsnRange > const& requested,
+                                                 FetchRangeResult const& response) {
+    int64_t const next = response.next;
+    auto const inside = [next](LsnRange r) { return r.first <= next && next <= r.second; };
+    if (next != -1 && std::none_of(requested.begin(), requested.end(), inside)) return next;
+    if (int64_t const floor = response.reclaimed_below;
+        floor < -1 || (floor >= 0 && (requested.empty() || floor > requested.back().second + 1)))
+        return floor;
+    int64_t prev = std::numeric_limits< int64_t >::min();
+    size_t ri = 0;
+    for (auto const& slot : response.slots) {
+        if (slot.lsn <= prev) return slot.lsn;
+        if (next >= 0 && slot.lsn >= next) return slot.lsn;
+        while (ri < requested.size() && requested[ri].second < slot.lsn)
+            ++ri;
+        if (ri == requested.size() || slot.lsn < requested[ri].first) return slot.lsn;
+        prev = slot.lsn;
+    }
+    return std::nullopt;
+}
+
+// Whether a fetched slot carries its whole payload: one buffer of exactly len_bytes, as write() requires of a client's.
+// Empty and all-zeros slots carry none. A fetched data slot without it is refused and stays missing, never journalled,
+// because alloc_write_data() would read past a short buffer, and an empty one would install a slot with no bytes
+// under its checksums. Responders don't serve payloads yet (resync.md §4.3, "Open: payload transfer"), so for now
+// this keeps a data slot from being filled by a peer at all.
+bool carries_payload(JournalSlot const& slot) {
+    if (slot.is_empty || slot.all_zeros) return true;
+    if (slot.data.size != slot.len_bytes) return false;
+    return slot.len_bytes == 0 || (slot.data.iovs.size() == 1 && slot.data.iovs[0].iov_len >= slot.len_bytes);
+}
+
+// Request ranges a responder can walk slot by slot: each [lo, hi] with 0 <= lo <= hi < INT64_MAX, ascending and apart.
+// Checked before any scan, because `++lsn` past INT64_MAX overflows, and ranges out of order or overlapping would have
+// the responder serve a slot twice or report a continuation behind one it already passed.
+bool scannable(std::vector< LsnRange > const& ranges) {
+    int64_t prev = -1;
+    for (auto const& [lo, hi] : ranges) {
+        if (lo < 0 || lo <= prev || hi < lo || hi == std::numeric_limits< int64_t >::max()) return false;
+        prev = hi;
+    }
+    return true;
 }
 
 // Counts one round's quorum replies by sender: only voters other than this member count, each once. Fails closed if
@@ -318,6 +369,36 @@ public:
     }
 
     void expire_overdue() override { deadlines_.sweep(JournalWriteDeadlines::clock::now()); }
+
+    // On one worker reactor other than the caller's, never inline, because a detached coroutine runs inline until its
+    // first suspension: started from the apply queue, a runner whose fetch reads synchronously first (a journal read,
+    // an in-process peer) would hold the queue, and every Sync and login behind it, for that whole read.
+    //
+    // random_worker sends to exactly one reactor (least_busy_io would send to every IO reactor, starting several
+    // runners). iomgr runs a message inline when its target is the caller's own reactor, so such a delivery is
+    // declined (draw_off_caller()) and another worker is drawn, up to k_spawn_draws times. If every draw is the caller
+    // (it is the only worker, or unlucky), returns false and the runner starts from HomeBlocks' sweep instead
+    // (start_catch_up_runner()): that timer runs on a user reactor, never a worker, so its first draw is never the
+    // caller. Not a dedicated user reactor, because HomeBlocks' all_user timers would be registered on it too, and
+    // iomgr can fire one there after its teardown. Throws if no reactor took a message.
+    static constexpr int k_spawn_draws = 8;
+    bool spawn(std::function< void() > fn) override {
+        auto const task = std::make_shared< std::function< void() > >(std::move(fn));
+        auto const deliver = [](auto const& msg) {
+            return iomanager.run_on_forget(iomgr::reactor_regex::random_worker, msg);
+        };
+        for (int draw = 0; draw < k_spawn_draws; ++draw) {
+            switch (draw_off_caller(deliver, task)) {
+            case SpawnDraw::delivered:
+                return true;
+            case SpawnDraw::not_taken:
+                throw std::runtime_error("catch-up spawn: no worker reactor took the runner");
+            case SpawnDraw::ran_inline:
+                break;
+            }
+        }
+        return false;
+    }
 
     // Reads and parses a slot's blob back into a JournalSlot. read_sync is a blocking call (no async
     // log-read API exists in HomeStore today) -- acceptable here: callers are commit/apply (inherently
@@ -2358,7 +2439,7 @@ async_result< int64_t > CraftReplDev::run_commit(AsyncMutex::Lock const& lock, i
 // A Sync's commit advance: unless commit_lsn already covers rs_commit_lsn, waits for a running commit, then runs its
 // own, so each slot it steps over reaches the index and nothing can lower commit_lsn afterwards. Best effort, like the
 // catch-up before it: a slot that can't be indexed stops the advance just below it.
-async_status CraftReplDev::advance_commit_for_sync(int64_t rs_commit_lsn) {
+async_status CraftReplDev::advance_commit_for_sync(int64_t rs_commit_lsn, bool* index_failed) {
     {
         // Already indexed this far: only the commit_mu_ holder writes commit_lsn, and it never decreases. Waiting for a
         // client's run would only park the apply queue behind it.
@@ -2367,10 +2448,23 @@ async_status CraftReplDev::advance_commit_for_sync(int64_t rs_commit_lsn) {
     }
     auto self = shared_from_this();
     auto const lock = co_await commit_mu_.lock();
+    // Checked again once the mutex is ours, because the wait for it can be long: catch-up may have faulted the
+    // partition meanwhile, and a faulted partition's index stays as the fault left it.
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGE("apply_sync_rs_commit_lsn: the partition faulted -- commit advance toward {} not made", rs_commit_lsn);
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    }
     CommitStop stop;
-    if (auto r = co_await run_commit(lock, rs_commit_lsn, index_ops(), &stop); !r)
+    if (auto r = co_await run_commit(lock, rs_commit_lsn, index_ops(), &stop); !r) {
+        // A fault during the run (commit_impl() checks after each of its waits) fails the advance, as above.
+        if (faulted_.load(std::memory_order_acquire)) {
+            LOGE("apply_sync_rs_commit_lsn: the partition faulted during the commit advance toward {}", rs_commit_lsn);
+            co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+        }
         LOGE("apply_sync_rs_commit_lsn: commit advance toward {} stopped at {}: {}", rs_commit_lsn, stop.lsn,
              r.error().message());
+        if (index_failed) *index_failed = true;
+    }
     co_return ok();
 }
 
@@ -2413,7 +2507,12 @@ async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::L
     } guard{this, &final_commit_lsn};
 
     int64_t const target = std::min(upto_lsn, last_append_lsn);
+    // A faulted partition's index stays as the fault left it. Checked at every slot and after the slot's journal read,
+    // because each wait in this loop (a read, a superseded block's release) lets the catch-up runner, which doesn't
+    // hold commit_mu_, fault the partition.
+    auto const faulted = [this] { return faulted_.load(std::memory_order_acquire); };
     for (int64_t lsn = commit_lsn + 1; lsn <= target; ++lsn) {
+        if (faulted()) co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
         bool is_missing, is_empty;
         {
             std::lock_guard lk{state_mu_};
@@ -2438,6 +2537,7 @@ async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::L
         if (!is_empty) {
             auto slot_r = co_await journal_->read_slot(lsn);
             if (!slot_r) co_return std::unexpected(slot_r.error());
+            if (faulted()) co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
             auto& slot = *slot_r;
 
             lba_t const start_lba = static_cast< lba_t >(slot.lba_off_bytes) / lba_size_;
@@ -3495,6 +3595,118 @@ async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector<
     co_return result;
 }
 
+// ─── ranged, size-bounded fetch (docs/craft/resync.md §4.3, §4.7) ────────────
+
+async_result< FetchRangeResult > CraftPeerFetcher::fetch_range(std::vector< LsnRange > ranges, uint64_t /*max_bytes*/,
+                                                               uint32_t timeout_ms) {
+    std::vector< int64_t > lsns;
+    for (auto [lo, hi] : ranges)
+        for (int64_t l = lo; l <= hi; ++l)
+            lsns.push_back(l);
+    auto r = co_await fetch_data(lsns, timeout_ms);
+    if (!r) co_return std::unexpected(r.error());
+    std::sort(r->begin(), r->end(), [](JournalSlot const& a, JournalSlot const& b) { return a.lsn < b.lsn; });
+    co_return FetchRangeResult{.slots = std::move(*r), .next = -1, .reclaimed_below = -1};
+}
+
+async_result< FetchRangeResult > CraftReplDev::fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes) {
+    auto r = co_await scan_range(std::move(ranges), max_bytes);
+    // A partition that faulted during the scan serves nothing, the prefix read before the fault included: as
+    // fetch_data() refuses a faulted partition's slots, its journal and state are no longer evidence.
+    if (r && faulted_.load(std::memory_order_acquire)) {
+        LOGE("fetch_range: the partition faulted during the scan -- failing the response");
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    }
+    co_return r;
+}
+
+async_result< FetchRangeResult > CraftReplDev::scan_range(std::vector< LsnRange > ranges, uint64_t max_bytes) {
+    if (faulted_.load(std::memory_order_acquire)) { // as fetch_data()
+        LOGE("fetch_range rejected: partition permanently faulted");
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    }
+    // A peer's request: scanned slot by slot below, so it must be safe to walk (see scannable()).
+    if (!scannable(ranges)) {
+        LOGW("fetch_range rejected: ranges out of order, overlapping, or with an unsafe endpoint");
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
+    FetchRangeResult out;
+    uint64_t bytes = 0;
+    int64_t scanned = 0;
+    // The journal's reclaim point, if it covers lsn: then reported, and the rest of the request served past it.
+    // Reported capped at one past the request's last dLSN, because a requester rejects a floor above its request (it
+    // would set aside slots it never asked about); a later request past this one learns the rest.
+    int64_t const floor_cap = ranges.empty() ? -1 : ranges.back().second + 1;
+    auto const reclaimed_over = [this, &out, floor_cap](int64_t lsn) -> std::optional< int64_t > {
+        std::lock_guard lk{state_mu_};
+        if (lsn < 0 || lsn > reclaimed_upto_) return std::nullopt;
+        out.reclaimed_below = std::max(out.reclaimed_below, std::min(reclaimed_upto_ + 1, floor_cap));
+        return reclaimed_upto_;
+    };
+    for (size_t ri = 0; ri < ranges.size(); ++ri) {
+        auto [lo, hi] = ranges[ri];
+        for (int64_t lsn = lo; lsn <= hi; ++lsn) {
+            if (scanned >= k_fetch_range_max_scan) {
+                out.next = lsn;
+                co_return out;
+            }
+            ++scanned;
+            // Below the floor nothing is served, Empty verdicts included: the requester leaves that whole part to a
+            // baseline, so it needs no slot by slot answer there.
+            if (auto const upto = reclaimed_over(lsn)) {
+                lsn = std::min(hi, *upto); // skip the rest of the reclaimed part of this range
+                continue;
+            }
+            // One slot at a time through fetch_data (same Empty / present / absent rules), so the budget is checked
+            // after every slot and at most one payload past it is read: a batched read would load and drop the surplus.
+            auto r = co_await fetch_data({lsn});
+            if (!r) {
+                // Reclaimed since the check above. Skipped only once the published reclaim point covers it: the
+                // reclaim truncates the journal before it publishes the new point, and skipping to an older one would
+                // rewind the scan and serve slots twice. Until then the caller gets the error and asks again.
+                if (r.error() == std::errc::result_out_of_range) {
+                    if (auto const upto = reclaimed_over(lsn)) {
+                        lsn = std::min(hi, *upto);
+                        continue;
+                    }
+                }
+                // Any other read error (EIO, say) ends the response at this slot, keeping what was served, because
+                // failing it would discard that prefix and a retry would read it again only to fail at the same slot:
+                // the requester could never get past it. Only with nothing served yet does the request fail.
+                if (!out.slots.empty() || out.reclaimed_below >= 0) {
+                    LOGW("fetch_range: reading lsn={} failed: {} -- ending the response there", lsn,
+                         r.error().message());
+                    out.next = lsn;
+                    co_return out;
+                }
+                co_return std::unexpected(r.error());
+            }
+            if (r->empty()) continue; // absent here
+            auto& slot = r->front();
+            // Always return at least one slot; past that, stop before exceeding max_bytes.
+            uint64_t const sz = (slot.is_empty || slot.all_zeros) ? 0 : slot.len_bytes;
+            if (!out.slots.empty() && bytes + sz > max_bytes) {
+                out.next = lsn;
+                co_return out;
+            }
+            bytes += sz;
+            out.slots.push_back(std::move(slot));
+            if (bytes >= max_bytes) {
+                // Budget reached: everything after this slot is the continuation.
+                if (lsn < hi) {
+                    out.next = lsn + 1;
+                    co_return out;
+                }
+                if (ri + 1 < ranges.size()) {
+                    out.next = ranges[ri + 1].first;
+                    co_return out;
+                }
+            }
+        }
+    }
+    co_return out; // next = -1: everything requested was covered
+}
+
 // ─── overlay rebuild on restart (S3) ─────────────────────────────────────────
 //
 // A fresh CraftReplDev's overlay_ starts empty -- nothing else repopulates the appended-but-not-
@@ -3910,6 +4122,9 @@ async_status CraftReplDev::apply_one(PendingApply const& entry) {
 }
 
 async_status CraftReplDev::stop_apply() {
+    // Catch-up first, before the wait for the apply below, because HomeBlocks' timer keeps sweeping meanwhile and would
+    // start a pending retry, and the apply in progress would start a runner.
+    refuse_catch_up();
     std::deque< PendingApply > dropped;
     bool wait;
     {
@@ -3924,6 +4139,9 @@ async_status CraftReplDev::stop_apply() {
         complete_proposal(entry.ctx, std::unexpected(std::make_error_condition(std::errc::operation_canceled)));
     if (!dropped.empty()) LOGI("apply queue stopped: {} committed entr(ies) not applied", dropped.size());
     if (wait) co_await apply_idle_;
+    // The catch-up runner fills slots off the queue, so it is stopped too: once this returns the volume may release
+    // the chunks it would write to.
+    co_await stop_catch_up();
     co_return ok();
 }
 
@@ -3938,6 +4156,7 @@ async_status CraftReplDev::stop(bool keep_queued) {
         cleanup = unfinished_login_cancel_;
     }
     if (cleanup) cleanup->cancel();
+    refuse_catch_up(); // before the wait for the apply below, as stop_apply() says
     if (keep_queued) {
         bool wait;
         {
@@ -3947,6 +4166,7 @@ async_status CraftReplDev::stop(bool keep_queued) {
             if (wait) apply_idle_wanted_ = true;
         }
         if (wait) co_await apply_idle_;
+        co_await stop_catch_up(); // a shutdown: the slots stay missing, for a Sync after the restart
     } else {
         (void)co_await stop_apply();
     }
@@ -4904,6 +5124,12 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
         // rationale this mirrors.
         homestore::multi_blk_id blkid{};
         bool blkid_allocated = false;
+        if (!carries_payload(*slot)) {
+            LOGW("pre_resolve_slots: lsn={} fetched without its payload ({} of {} bytes) -- leaving as unresolved",
+                 slot->lsn, slot->data.size, slot->len_bytes);
+            result.unresolved.push_back(slot->lsn);
+            continue;
+        }
         if (!slot->all_zeros) {
             auto alloc_res = co_await journal_->alloc_write_data(slot->data, slot->len_bytes);
             if (!alloc_res) {
@@ -4995,15 +5221,14 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
 // all-or-nothing gate on this apply. SyncRSCommitLSN verdicts are only ever defined for slots the leader
 // pre-resolved up to rs_commit_lsn (S5). client_token is NOT checked against the current session. Past the
 // range check, every step is best-effort
-// forward progress: empty_slots are reconciled and the newly-spanned range is marked missing, catch-up
-// attempts to fill in what it can from a peer, and last_append_lsn advances regardless of whether catch-up
+// forward progress: empty_slots are reconciled and the newly-spanned range is marked missing, the catch-up runner
+// (request_catch_up()) fills in what it can from a peer, and last_append_lsn advances regardless of whether catch-up
 // fully succeeded: a Sync only ever raises it (only a login's truncation lowers it). commit_lsn is different:
 // it's the local contiguous prefix (CRAFT-Design), so it only advances up to the first still-unresolved Missing slot,
 // skipping over Empty ones, even though rs_commit_lsn itself is a watermark the whole replica set already agreed on.
-// A peer's fetch_data response gets its own
-// all-or-nothing check (validate_fetch_response): unlike the range check above, this one can't gate the
-// whole apply (gap marking and last_append_lsn already advanced by the time the response arrives), so a
-// malformed response is instead treated exactly like a failed fetch
+// A peer's fetch_range response gets its own all-or-nothing check (validate_range_response): unlike the range check
+// above, this one can't gate the whole apply (gap marking and last_append_lsn already advanced by the time the
+// response arrives), so a malformed response is instead treated exactly like a failed fetch.
 
 result< std::vector< int64_t > > CraftReplDev::install_sync_rs_commit_lsn(int64_t rs_commit_lsn,
                                                                           std::vector< int64_t > const& empty_slots,
@@ -5103,110 +5328,17 @@ async_status CraftReplDev::finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint
         request_reclaim(); // the reclaim may pass them now
     }
 
-    std::vector< int64_t > to_fetch;
-    {
-        std::lock_guard lk{state_mu_};
-        for (int64_t lsn : missing_lsns_) {
-            if (lsn > rs_commit_lsn) break; // missing_lsns_ is ordered
-            to_fetch.push_back(lsn);
-        }
-    }
-
-    if (!to_fetch.empty()) {
-        if (peer_fetcher_ == nullptr) {
-            LOGW("apply_sync_rs_commit_lsn: {} lsn(s) missing but no peer_fetcher_ wired -- leaving as missing",
-                 to_fetch.size());
-        } else if (auto fetched = co_await peer_fetcher_->fetch_data(to_fetch, peer_fetch_timeout_ms_); !fetched) {
-            LOGE("apply_sync_rs_commit_lsn: fetch_data failed: {} -- leaving {} lsn(s) as missing",
-                 fetched.error().message(), to_fetch.size());
-        } else if (auto bad_lsn = validate_fetch_response(to_fetch, *fetched); bad_lsn) {
-            // fetch_data's contract is one entry per requested LSN (never one we didn't ask for, never
-            // repeated) -- any deviation means the response itself can't be trusted, so none of it is
-            // applied (same outcome as a fetch failure) rather than cherry-picking the entries that look
-            // fine from a peer that has already proven unreliable.
-            LOGE("apply_sync_rs_commit_lsn: peer response lsn={} not requested (or duplicated) -- rejecting "
-                 "entire batch, leaving {} lsn(s) as missing",
-                 *bad_lsn, to_fetch.size());
-        } else {
-            // A slot a login dropped, from a peer that missed the login, stays missing for a later catch-up to fill
-            // from another peer (CraftPeerFetcher::fetch_data()). A login committing after this check can't drop
-            // one: each slot is at or below this Sync's watermark, and a login below a committed Sync is rejected.
-            erase_login_dropped(*fetched, "apply_sync_rs_commit_lsn");
-            for (auto& slot : *fetched) {
-                if (slot.is_empty) {
-                    std::lock_guard lk{state_mu_};
-                    empty_lsns_.insert(slot.lsn);
-                    missing_lsns_.erase(slot.lsn);
-                    continue;
-                }
-                // Leave a slot with a write in flight to that write, and skip one that landed meanwhile (H1).
-                SlotClaim claim;
-                {
-                    std::lock_guard lk{state_mu_};
-                    claim = claim_slot_write_locked(slot.lsn);
-                }
-                if (claim != SlotClaim::claimed) continue;
-                SlotWriteClaim const release{this, slot.lsn};
-                // HS_DATA_LINKED, same as write(): allocate blocks and write the payload before
-                // journalling the block reference. all_zeros slots carry no data and skip alloc.
-                homestore::multi_blk_id blkid{};
-                bool blkid_allocated = false;
-                if (!slot.all_zeros) {
-                    auto alloc_res = co_await journal_->alloc_write_data(slot.data, slot.len_bytes);
-                    if (!alloc_res) {
-                        LOGE("apply_sync_rs_commit_lsn: alloc_write_data failed lsn={}: {} -- leaving as missing",
-                             slot.lsn, alloc_res.error().message());
-                        continue;
-                    }
-                    blkid = *alloc_res;
-                    blkid_allocated = true;
-                }
-
-                // FIXME: write_slot has no all_zeros branch -- it serializes whatever blkid it's given
-                // relying on multi_blk_id's own serialize()/serialized_size() to degrade safely for a
-                // default instance. That's an implicit, undocumented dependency on HomeStore's current
-                // behavior -- see SDSTOR-25613. At the slot's own term, as pre-resolution's fill journals it.
-                auto res = co_await journal_->write_slot(slot.lsn, slot.term, slot.lba_off_bytes, slot.len_bytes, blkid,
-                                                         slot.all_zeros, slot.csums);
-                if (!res) {
-                    LOGE("apply_sync_rs_commit_lsn: write_slot failed lsn={}: {} -- leaving as missing", slot.lsn,
-                         res.error().message());
-                    if (res.error() == std::errc::timed_out) { // as in write()
-                        fault();
-                        co_return std::unexpected(res.error());
-                    }
-                    // Awaited, not detached: once the apply ends, stop_apply() may let the volume release the chunks.
-                    if (blkid_allocated) {
-                        if (auto fr = co_await journal_->free_data(blkid); !fr)
-                            LOGE("apply_sync_rs_commit_lsn: free_data failed after write_slot failure lsn={}: {}",
-                                 slot.lsn, fr.error().message());
-                    }
-                    continue;
-                }
-                if (blkid_allocated) { // as in write()
-                    if (auto r = journal_->commit_data(blkid, /* recovering = */ false); !r) {
-                        fault();
-                        co_return std::unexpected(r.error());
-                    }
-                }
-                bool voided;
-                {
-                    std::lock_guard lk{state_mu_};
-                    // Unlike a write() or a pre-resolution fill, a login committing meanwhile can't have dropped this
-                    // slot: it's at or below this Sync's watermark, and a login below a committed Sync is rejected.
-                    DEBUG_ASSERT(!truncated_in_flight_.contains(slot.lsn), "catch-up fill dropped by a login");
-                    // Same as pre_resolve_slots' fills: an Empty verdict applied during write_slot leaves this fill
-                    // void; otherwise it's readable until commit indexes it.
-                    voided = empty_lsns_.contains(slot.lsn);
-                    if (!voided) {
-                        missing_lsns_.erase(slot.lsn);
-                        populate_overlay_from_slot(slot.lsn, slot, blkid);
-                    }
-                }
-                // Freed while the claim is still held, as in pre_resolve_slots.
-                if (voided && blkid_allocated) co_await free_once_durable(slot.lsn, blkid);
-            }
-        }
+    // The slots still missing at or below the watermark are the runner's, so a slow peer holds back no entry queued
+    // behind this one. With a peer that answers at once the runner has filled them by the time this returns.
+    request_catch_up(rs_commit_lsn);
+    // A runner started inline (a backend without reactors, see CraftJournalBackend::spawn()) may have faulted the
+    // partition before returning (a fill whose journal write timed out), and one on a reactor may have by now. Nothing
+    // more is indexed then, because the index must stay as the fault left it, the fills made before the
+    // fault included; and the apply fails, as it did when it ran the catch-up itself.
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGE("apply_sync_rs_commit_lsn: the partition faulted during catch-up -- rs_commit_lsn={} not applied",
+             rs_commit_lsn);
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
 
     // commit_lsn (CRAFT-Design) is the LOCAL CONTIGUOUS prefix, distinct from rs_commit_lsn (the
@@ -5214,7 +5346,7 @@ async_status CraftReplDev::finish_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint
     // advance past an unresolved Missing one, even if catch-up above left holes below rs_commit_lsn.
     // Mirrors craft_client's reference MemCraftReplica::apply_up_to. It goes through commit_impl(), like
     // every other advance, so each slot it steps over reaches the index (and the checkpoint cadence).
-    co_await advance_commit_for_sync(rs_commit_lsn);
+    if (auto r = co_await advance_commit_for_sync(rs_commit_lsn); !r) co_return r; // faulted while it waited
     LOGT("apply_sync_rs_commit_lsn ok rs_commit_lsn={} client_token={}", rs_commit_lsn, client_token);
     co_return ok();
 }
@@ -5228,6 +5360,459 @@ async_status CraftReplDev::apply_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint6
         co_return std::unexpected(to_free.error());
     }
     co_return co_await finish_sync_rs_commit_lsn(rs_commit_lsn, client_token, std::move(*to_free));
+}
+
+// ─── follower catch-up (docs/craft/resync.md §4.3) ───────────────────────────
+
+void CraftReplDev::request_catch_up(int64_t target) {
+    {
+        std::lock_guard lk{state_mu_};
+        // A target raised during a backoff gets a fresh failed-pass budget, as one raised during a pass does
+        // (run_catch_up()), but not a shorter backoff: Syncs keep committing while a peer is down.
+        if (target > catch_up_target_ && catch_up_retry_at_) catch_up_failed_passes_ = 0;
+        catch_up_target_ = std::max(catch_up_target_, target);
+        // An active runner takes the raised target before it stops, and a pending retry starts with it. A Sync doesn't
+        // cut a backoff short, because Syncs keep committing while a peer is down.
+        if (catch_up_stopped_ || catch_up_running_ || catch_up_retry_at_ || faulted_.load(std::memory_order_acquire))
+            return;
+        // Nothing to fetch and no indexing a runner gave up on: nothing to do.
+        if ((missing_lsns_.empty() || *missing_lsns_.begin() > catch_up_target_) && !catch_up_index_pending_) return;
+        catch_up_running_ = true;
+        // Started from idle by a new Sync: a fresh retry budget, and a responder's reclaim floor is asked again,
+        // because this run may reach a different one.
+        catch_up_failed_passes_ = 0;
+        catch_up_backoff_ = k_catch_up_min_backoff;
+        catch_up_reclaimed_below_ = -1;
+    }
+    start_catch_up_runner();
+}
+
+void CraftReplDev::start_catch_up_runner() {
+    // catch_up_running_ is already set. A spawn that throws (no worker reactor, say), or a runner that throws past its
+    // own handlers (an allocation), must clear it, or no runner would start again and stop() would wait for one that
+    // never ends.
+    auto run = [](std::shared_ptr< CraftReplDev > self) -> sisl::async::task< void > {
+        try {
+            co_await self->run_catch_up();
+        } catch (std::exception const& e) {
+            LOGE("catch-up: the runner threw: {} -- left for the next SyncRSCommitLSN", e.what());
+            self->abandon_catch_up_run();
+        } catch (...) {
+            LOGE("catch-up: the runner threw -- left for the next SyncRSCommitLSN");
+            self->abandon_catch_up_run();
+        }
+    };
+    try {
+        if (journal_->spawn([self = shared_from_this(), run] { detail::detach(run(self)); })) return;
+    } catch (...) {
+        LOGE("catch-up: starting the runner failed -- left for the next SyncRSCommitLSN");
+        abandon_catch_up_run();
+        return;
+    }
+    // The backend couldn't start it off this reactor: a retry due now, which HomeBlocks' sweep starts from another
+    // reactor (retry_catch_up()). Not a failed pass: nothing was fetched.
+    LOGD("catch-up: no reactor other than the caller's -- the runner starts from the next sweep");
+    shared< sisl::async::value_awaitable< bool > > idle;
+    {
+        std::lock_guard lk{state_mu_};
+        if (!catch_up_running_) return;
+        catch_up_running_ = false;
+        if (!catch_up_stopped_) catch_up_retry_at_ = std::chrono::steady_clock::now();
+        idle = std::exchange(catch_up_idle_, nullptr);
+    }
+    if (idle) idle->complete(true);
+}
+
+void CraftReplDev::abandon_catch_up_run() {
+    shared< sisl::async::value_awaitable< bool > > idle;
+    {
+        std::lock_guard lk{state_mu_};
+        if (!catch_up_running_) return; // the runner ended normally before it threw
+        catch_up_running_ = false;
+        idle = std::exchange(catch_up_idle_, nullptr);
+    }
+    if (idle) idle->complete(true);
+}
+
+void CraftReplDev::retry_catch_up(std::chrono::steady_clock::time_point now) {
+    {
+        std::lock_guard lk{state_mu_};
+        if (catch_up_stopped_ || catch_up_running_ || !catch_up_retry_at_ || now < *catch_up_retry_at_) return;
+        catch_up_retry_at_.reset();
+        catch_up_running_ = true;
+    }
+    start_catch_up_runner();
+}
+
+// The one runner: passes over the missing slots up to the target until none is left, the target rising meanwhile
+// included. A pass without progress ends it with a retry due a backoff later (retry_catch_up()), or for good after
+// k_catch_up_max_failed_passes of them; the next Sync starts it again.
+async_status CraftReplDev::run_catch_up() {
+    auto self = shared_from_this();                      // a detached runner: holds the device across every co_await
+    shared< sisl::async::value_awaitable< bool > > idle; // a stop() waiting for this runner to end
+    // The target of the last advance made after seeing no hole left to fetch: the runner ends only after one, because
+    // an advance after a pass can stop short (at a slot a client write still owned, which may publish while the
+    // advance holds commit_mu_, so the write's own piggybacked commit skips it), and nothing else would retry it.
+    std::optional< int64_t > advanced;
+    // The commit_lsn the last rerun of the final advance started from (see `rerun` below).
+    std::optional< int64_t > rerun_from;
+    // Best effort, like the apply's: an exception from the index faults the partition, as one escaping an apply does.
+    // Anything thrown is caught, not only std::exception, because one escaping here would end this detached runner
+    // with catch_up_running_ still set: no runner would start again, and stop() would wait for it forever.
+    // True if the index failed (commit_lsn stopped at a slot it could have indexed), as opposed to a stop at a hole.
+    auto const advance = [this](int64_t target) -> sisl::async::task< bool > {
+        if (faulted_.load(std::memory_order_acquire)) co_return false;
+        bool index_failed = false;
+        try {
+            co_await advance_commit_for_sync(target, &index_failed);
+        } catch (std::exception const& e) {
+            LOGE("catch-up: commit advance toward {} threw: {} -- faulting the partition", target, e.what());
+            fault();
+        } catch (...) {
+            LOGE("catch-up: commit advance toward {} threw -- faulting the partition", target);
+            fault();
+        }
+        co_return index_failed;
+    };
+    for (;;) {
+        int64_t target;
+        int64_t reclaimed_before;
+        std::vector< LsnRange > ranges; // missing slots <= target, as inclusive ranges
+        {
+            std::lock_guard lk{state_mu_};
+            target = catch_up_target_;
+            reclaimed_before = catch_up_reclaimed_below_;
+            bool const stop = catch_up_stopped_ || faulted_.load(std::memory_order_acquire);
+            bool below_floor = false;
+            if (!stop) {
+                for (int64_t lsn : missing_lsns_) {
+                    if (lsn > target) break; // missing_lsns_ is ordered
+                    // Past the responder's retention: these need a baseline (snapshot, §4.9), not another fetch.
+                    if (lsn < catch_up_reclaimed_below_) {
+                        below_floor = true;
+                        continue;
+                    }
+                    if (!ranges.empty() && ranges.back().second + 1 == lsn) {
+                        ranges.back().second = lsn;
+                    } else {
+                        ranges.emplace_back(lsn, lsn);
+                    }
+                }
+            }
+            bool const fetchable = !ranges.empty() && peer_fetcher_ != nullptr;
+            // The final advance stops at the first hole. If the slot just past commit_lsn isn't missing any more (a
+            // client write published it while the advance held commit_mu_, so the write's own piggybacked commit
+            // skipped it), nothing else would commit it, so the advance runs again. A slot still missing is left: the
+            // write that fills it commits it itself, commit_mu_ being free by then. A rerun that got nowhere isn't
+            // repeated, so this can't spin.
+            bool const done = !fetchable && advanced && *advanced >= target;
+            int64_t const next = state_.commit_lsn + 1;
+            bool const rerun = done && next <= std::min(target, state_.last_append_lsn) &&
+                !missing_lsns_.contains(next) && rerun_from != state_.commit_lsn;
+            if (rerun) rerun_from = state_.commit_lsn;
+            // Ended under the lock once nothing is left to fetch and commit_lsn has followed, so a Sync raising the
+            // target right now is either seen here or starts a runner of its own after this one.
+            if (stop || (done && !rerun)) {
+                if (!stop && below_floor)
+                    LOGW("catch-up: slots below {} are past the responder's retention -- left missing for baseline "
+                         "recovery",
+                         catch_up_reclaimed_below_);
+                if (!stop && !ranges.empty())
+                    LOGW("catch-up: missing slot(s) <= {} but no peer_fetcher_ wired -- leaving as missing", target);
+                catch_up_running_ = false;
+                idle = std::exchange(catch_up_idle_, nullptr);
+                break;
+            }
+            if (!fetchable) ranges.clear(); // advance commit_lsn, then look again
+        }
+        size_t resolved = 0;
+        if (ranges.empty()) {
+            // Nothing left to fetch: the final advance. A stop at a hole left for a baseline ends the runner; an index
+            // failure doesn't, because commit_lsn would then wait below the target for the next Sync. It is retried
+            // like a pass without progress, with its backoff and failed-pass limit.
+            bool const index_failed = co_await advance(target);
+            {
+                // Recorded for request_catch_up(): with every slot fetched, nothing is missing, so only this says a
+                // Sync arriving after the runner gave up must start one again.
+                std::lock_guard lk{state_mu_};
+                catch_up_index_pending_ = index_failed;
+            }
+            if (!index_failed) {
+                advanced = target;
+                continue;
+            }
+            LOGW("catch-up: indexing toward {} failed with nothing left to fetch -- retried", target);
+        } else {
+            // An exception (a transport that throws) counts as a pass without progress, because escaping here would
+            // leave catch_up_running_ set: no runner would start again, and stop() would wait forever.
+            try {
+                if (auto r = co_await catch_up_pass(std::move(ranges)); r) resolved = *r;
+            } catch (std::exception const& e) {
+                LOGE("catch-up: a pass toward {} threw: {}", target, e.what());
+            } catch (...) { LOGE("catch-up: a pass toward {} threw", target); }
+            co_await advance(target); // not the final one: see `advanced`
+        }
+
+        std::lock_guard lk{state_mu_};
+        if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) continue; // ends at the top
+        if (resolved > 0) {
+            // Progress: go again straight away for whatever is left, with a fresh budget.
+            catch_up_failed_passes_ = 0;
+            catch_up_backoff_ = k_catch_up_min_backoff;
+            continue;
+        }
+        // The pass learned that part of the range is past retention: not a failure, and nothing to wait for.
+        if (catch_up_reclaimed_below_ > reclaimed_before) continue;
+        // A Sync that raised the target during this pass saw an active runner and started none: the raised target
+        // gets a fresh failed-pass budget, rather than wait for the next Sync. The retry still waits out the backoff,
+        // which isn't reset, because Syncs keep committing while a peer is down and each would otherwise trigger an
+        // immediate fetch from it.
+        if (catch_up_target_ > target) catch_up_failed_passes_ = 0;
+        // No progress: the fetch failed, nobody returned the slots, their installs failed, or (with nothing left to
+        // fetch) the index did.
+        if (++catch_up_failed_passes_ >= k_catch_up_max_failed_passes) {
+            LOGW("catch-up: no progress toward {} after {} pass(es) -- stopping until the next SyncRSCommitLSN", target,
+                 catch_up_failed_passes_);
+        } else {
+            LOGD("catch-up: no progress toward {}, retrying in {} ms", target, catch_up_backoff_.count());
+            catch_up_retry_at_ = std::chrono::steady_clock::now() + catch_up_backoff_;
+            catch_up_backoff_ = std::min(catch_up_backoff_ * 2, k_catch_up_max_backoff);
+        }
+        catch_up_running_ = false;
+        idle = std::exchange(catch_up_idle_, nullptr);
+        break;
+    }
+    if (idle) idle->complete(true); // outside the lock: resumes stop()
+    co_return ok();
+}
+
+async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > ranges) {
+    uint64_t max_bytes;
+    size_t max_slots;
+    {
+        std::lock_guard lk{state_mu_};
+        max_bytes = catch_up_max_bytes_;
+        max_slots = catch_up_max_slots_;
+    }
+    size_t resolved = 0;
+    size_t i = 0;
+    while (i < ranges.size()) {
+        // Bound each request by slot count too: a request is itself a message.
+        std::vector< LsnRange > batch;
+        size_t slots = 0;
+        while (i < ranges.size() && slots < max_slots) {
+            auto [lo, hi] = ranges[i];
+            size_t const room = max_slots - slots;
+            if (static_cast< size_t >(hi - lo + 1) > room) {
+                int64_t const cut = lo + static_cast< int64_t >(room) - 1;
+                batch.emplace_back(lo, cut);
+                ranges[i].first = cut + 1;
+                slots += room;
+                break;
+            }
+            batch.emplace_back(lo, hi);
+            slots += static_cast< size_t >(hi - lo + 1);
+            ++i;
+        }
+        // Follow the responder's continuation until this batch is covered.
+        while (!batch.empty()) {
+            {
+                // Checked before every request, because a stop must not wait for the rest of a large gap, and a
+                // faulted partition journals nothing more.
+                std::lock_guard lk{state_mu_};
+                if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
+            }
+            auto r = co_await peer_fetcher_->fetch_range(batch, max_bytes, peer_fetch_timeout_ms_);
+            if (!r) {
+                LOGE("catch-up: fetch_range failed: {} -- leaving the slots missing", r.error().message());
+                co_return resolved;
+            }
+            // A response that breaks the contract can't be trusted, so none of it is applied, its retention floor
+            // included: rather than cherry-picking the entries that look fine from a peer that has already proven
+            // unreliable.
+            if (auto bad = validate_range_response(batch, *r); bad) {
+                LOGE("catch-up: fetch_range response lsn={} outside the request, out of order, or past `next` -- "
+                     "rejecting the response",
+                     *bad);
+                co_return resolved;
+            }
+            if (r->reclaimed_below >= 0) {
+                // Past retention on the responder: baseline recovery (§4.9) is the remedy, not a retry. Those slots
+                // stay missing but are left out of later passes; the rest of the request continues.
+                LOGW("catch-up: responder reclaimed below {} -- baseline recovery needed", r->reclaimed_below);
+                std::lock_guard lk{state_mu_};
+                catch_up_reclaimed_below_ = std::max(catch_up_reclaimed_below_, r->reclaimed_below);
+            }
+            bool const answered = !r->slots.empty();
+            // A slot a login dropped, from a peer that missed the login, stays missing for a later pass to fill from
+            // another peer (CraftPeerFetcher::fetch_data()). A login committing after this check can't drop one: each
+            // slot is at or below a committed Sync's watermark, and a login below a committed Sync is rejected.
+            erase_login_dropped(r->slots, "catch-up");
+            for (auto& slot : r->slots) {
+                {
+                    // Checked before each install, because a batch can be thousands of slots, each a journal write,
+                    // and a stop must not wait for all of them. An install already started finishes.
+                    std::lock_guard lk{state_mu_};
+                    if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
+                }
+                // An install that throws faults the partition, rather than counting as a failed fetch to retry,
+                // because it may have stopped after submitting its journal write or publishing part of the slot's
+                // state, which a retry can't tell apart from a slot nobody touched.
+                result< bool > installed = false;
+                try {
+                    installed = co_await install_fetched_slot(slot);
+                } catch (std::exception const& e) {
+                    LOGE("catch-up: installing lsn={} threw: {} -- faulting the partition", slot.lsn, e.what());
+                    installed = std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+                } catch (...) {
+                    LOGE("catch-up: installing lsn={} threw -- faulting the partition", slot.lsn);
+                    installed = std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+                }
+                if (!installed) {
+                    if (!faulted_.load(std::memory_order_acquire)) fault();
+                    co_return std::unexpected(installed.error());
+                }
+                if (*installed) ++resolved;
+            }
+            if (r->next < 0) break;
+            if (!answered && r->next <= batch.front().first) {
+                LOGE("catch-up: fetch_range made no progress (next={}) -- abandoning this batch", r->next);
+                break;
+            }
+            // Keep only the part of the batch at or after `next`.
+            std::vector< LsnRange > rest;
+            for (auto [lo, hi] : batch) {
+                if (hi < r->next) continue;
+                rest.emplace_back(std::max(lo, r->next), hi);
+            }
+            batch = std::move(rest);
+        }
+    }
+    co_return resolved;
+}
+
+async_result< bool > CraftReplDev::install_fetched_slot(JournalSlot& slot) {
+    // A fetch can outlast a fault (a later login whose persist failed, say): its slots are then installed nowhere,
+    // data or Empty, because a faulted partition's journal and state stay as the fault left them.
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGW("catch-up: lsn={} not installed: the partition is faulted", slot.lsn);
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    }
+    if (slot.is_empty) {
+        std::lock_guard lk{state_mu_};
+        empty_lsns_.insert(slot.lsn);
+        missing_lsns_.erase(slot.lsn);
+        co_return true;
+    }
+    if (!carries_payload(slot)) {
+        LOGW("catch-up: lsn={} fetched without its payload ({} of {} bytes) -- leaving as missing", slot.lsn,
+             slot.data.size, slot.len_bytes);
+        co_return false;
+    }
+    // Leave a slot with a write in flight to that write, and skip one that landed meanwhile (H1). One a client write
+    // still owns isn't resolved yet: counted as progress, a peer that keeps returning it would drive the runner around
+    // with no backoff.
+    SlotClaim claim;
+    {
+        std::lock_guard lk{state_mu_};
+        claim = claim_slot_write_locked(slot.lsn);
+    }
+    if (claim == SlotClaim::in_flight) co_return false;
+    if (claim == SlotClaim::held) co_return true;
+    SlotWriteClaim const release{this, slot.lsn};
+    // HS_DATA_LINKED, same as write(): allocate blocks and write the payload before
+    // journalling the block reference. all_zeros slots carry no data and skip alloc.
+    homestore::multi_blk_id blkid{};
+    bool blkid_allocated = false;
+    if (!slot.all_zeros) {
+        auto alloc_res = co_await journal_->alloc_write_data(slot.data, slot.len_bytes);
+        if (!alloc_res) {
+            LOGE("catch-up: alloc_write_data failed lsn={}: {} -- leaving as missing", slot.lsn,
+                 alloc_res.error().message());
+            co_return false;
+        }
+        blkid = *alloc_res;
+        blkid_allocated = true;
+    }
+    // Checked again after the allocation's wait, during which a login whose persist failed may have faulted the
+    // partition: nothing more is journalled then. The blocks are freed now, while nothing references them.
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGW("catch-up: lsn={} not journalled: the partition faulted", slot.lsn);
+        if (blkid_allocated) {
+            if (auto fr = co_await journal_->free_data(blkid); !fr)
+                LOGE("catch-up: free_data failed lsn={}: {}", slot.lsn, fr.error().message());
+        }
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    }
+
+    // FIXME: write_slot has no all_zeros branch -- it serializes whatever blkid it's given
+    // relying on multi_blk_id's own serialize()/serialized_size() to degrade safely for a
+    // default instance. That's an implicit, undocumented dependency on HomeStore's current
+    // behavior -- see SDSTOR-25613. At the slot's own term, as pre-resolution's fill journals it.
+    auto res = co_await journal_->write_slot(slot.lsn, slot.term, slot.lba_off_bytes, slot.len_bytes, blkid,
+                                             slot.all_zeros, slot.csums);
+    if (!res) {
+        LOGE("catch-up: write_slot failed lsn={}: {} -- leaving as missing", slot.lsn, res.error().message());
+        if (res.error() == std::errc::timed_out) { // as in write()
+            fault();
+            co_return std::unexpected(res.error());
+        }
+        // Awaited, not detached: once the runner ends, stop() may let the volume release the chunks.
+        if (blkid_allocated) {
+            if (auto fr = co_await journal_->free_data(blkid); !fr)
+                LOGE("catch-up: free_data failed after write_slot failure lsn={}: {}", slot.lsn, fr.error().message());
+        }
+        co_return false;
+    }
+    if (blkid_allocated) { // as in write()
+        if (auto r = journal_->commit_data(blkid, /* recovering = */ false); !r) {
+            fault();
+            co_return std::unexpected(r.error());
+        }
+    }
+    bool voided = false;
+    bool faulted_during_write = false;
+    {
+        std::lock_guard lk{state_mu_};
+        // Unlike a write() or a pre-resolution fill, a login committing meanwhile can't have dropped this slot: it's
+        // at or below a committed Sync's watermark, and a login below a committed Sync is rejected.
+        DEBUG_ASSERT(!truncated_in_flight_.contains(slot.lsn), "catch-up fill dropped by a login");
+        // A fault during write_slot() (a login whose persist failed, say): nothing more is published, because a faulted
+        // partition's state stays as the fault left it. The slot stays missing; its blocks stay with the journal
+        // record that now references them.
+        if (faulted_.load(std::memory_order_acquire)) {
+            LOGW("catch-up: lsn={} journalled but not published: the partition faulted", slot.lsn);
+            faulted_during_write = true;
+        } else {
+            // Same as pre_resolve_slots' fills: an Empty verdict applied during write_slot leaves this fill void;
+            // otherwise it's readable until commit indexes it.
+            voided = empty_lsns_.contains(slot.lsn);
+            if (!voided) {
+                missing_lsns_.erase(slot.lsn);
+                populate_overlay_from_slot(slot.lsn, slot, blkid);
+            }
+        }
+    }
+    if (faulted_during_write) co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    // Freed while the claim is still held, as in pre_resolve_slots.
+    if (voided && blkid_allocated) co_await free_once_durable(slot.lsn, blkid);
+    co_return true; // installed, or voided: resolved either way
+}
+
+void CraftReplDev::refuse_catch_up() {
+    std::lock_guard lk{state_mu_};
+    catch_up_stopped_ = true;
+    catch_up_retry_at_.reset();
+}
+
+sisl::async::task< void > CraftReplDev::stop_catch_up() {
+    refuse_catch_up();
+    shared< sisl::async::value_awaitable< bool > > idle;
+    {
+        std::lock_guard lk{state_mu_};
+        if (catch_up_running_) idle = catch_up_idle_ = std::make_shared< sisl::async::value_awaitable< bool > >();
+    }
+    if (idle) co_await *idle;
 }
 
 // ─── InternalLogin apply (S5 / SDSTOR-22887, S7 / SDSTOR-22909) ──────────────

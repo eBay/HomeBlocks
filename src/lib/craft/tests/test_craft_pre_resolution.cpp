@@ -101,6 +101,14 @@ public:
 
 // ── peer fetcher mock ─────────────────────────────────────────────────────────
 //
+// A peer serves a data slot's bytes with it (catch-up and pre-resolution refuse a data slot without them): a slot a
+// test built without any gets a zero-filled buffer of its length. Shared and never written, so slots can be copied.
+inline void attach_payload(JournalSlot& slot) {
+    if (slot.is_empty || slot.all_zeros || slot.len_bytes == 0 || slot.data.size != 0) return;
+    static std::vector< uint8_t > zeros(1 << 20, 0);
+    slot.data = sisl::sg_list{.size = slot.len_bytes, .iovs = {iovec{zeros.data(), slot.len_bytes}}};
+}
+
 // Records the LSN list fetch_from_quorum was last called with; returns a programmable response (one
 // QuorumSlotResponse per simulated responding member; an untagged reply is tagged test_member_id(i + 1) unless
 // tag_untagged is false) or an injected error. fetch_data isn't exercised
@@ -123,12 +131,7 @@ public:
         co_return RsCommitLsnReply{};
     }
 
-    // When set, the next fetch_data() (a Sync apply's catch-up) waits for fetch_gate: the apply is held mid-flight.
-    bool hold_fetch{false};
-    sisl::async::value_awaitable< bool > fetch_gate;
-
     async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >&, uint32_t) override {
-        if (std::exchange(hold_fetch, false)) co_await fetch_gate;
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     }
 
@@ -137,6 +140,7 @@ public:
     bool hold_quorum_fetch{false};
     sisl::async::value_awaitable< bool > quorum_gate;
 
+    bool send_payload{true}; // data slots in replies carry their bytes (attach_payload())
     async_result< std::vector< QuorumSlotResponse > > fetch_from_quorum(std::vector< int64_t > lsns,
                                                                         uint32_t timeout_ms) override {
         ++call_count;
@@ -148,6 +152,10 @@ public:
         auto tagged = response; // an untagged reply is the i-th distinct member
         for (size_t i = 0; i < tagged.size(); ++i)
             if (tag_untagged && tagged[i].member.is_nil()) tagged[i].member = test_member_id(i + 1);
+        if (send_payload)
+            for (auto& reply : tagged)
+                for (auto& slot : reply.slots)
+                    attach_payload(slot);
         co_return tagged;
     }
 
@@ -359,6 +367,23 @@ TEST_F(CraftPreResolutionTest, SinglePresentDataSlotWrittenAndErasedFromMissing)
     EXPECT_TRUE(r->empty_slots.empty());
     EXPECT_TRUE(journal_->has_slot(3));
     EXPECT_FALSE(dev_->is_missing(3));
+}
+
+// A data slot a quorum reply carries without its bytes (a responder serving only the journal record) isn't filled:
+// never journalled, and left unresolved rather than Empty, because a member holds it.
+TEST_F(CraftPreResolutionTest, DataSlotWithoutItsPayloadIsLeftUnresolved) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(5, {3});
+    fetcher_.send_payload = false;
+    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = 4}}}};
+
+    auto r = do_pre_resolve(/*upto=*/5);
+
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(r->empty_slots.empty());
+    EXPECT_EQ(r->unresolved, (std::vector< int64_t >{3}));
+    EXPECT_FALSE(journal_->has_slot(3));
+    EXPECT_TRUE(dev_->is_missing(3));
 }
 
 TEST_F(CraftPreResolutionTest, SinglePresentZeroWriteSlotWrittenAndErasedFromMissing) {
@@ -1053,6 +1078,14 @@ protected:
         return homeblocks::detail::sync_get(dev_->append(sync_to, token, dev_->term()));
     }
 
+    // Holds every commit advance until the lock is released: a Sync's apply waits in its own, so the entries committed
+    // behind it stay queued. (Its catch-up runs off the queue, so a held fetch no longer holds it.)
+    AsyncMutex::Lock hold_commits() {
+        auto lock = dev_->commit_mutex().try_lock();
+        EXPECT_TRUE(lock.has_value());
+        return std::move(*lock);
+    }
+
     // One-block data write at dlsn (write() CRCs the payload, so it needs a real buffer). commit_lsn is the
     // client's piggybacked resolved prefix (-1 = not sent).
     auto do_write(int64_t dlsn, uint64_t term = 0, int64_t commit_lsn = -1) {
@@ -1377,12 +1410,12 @@ TEST_F(CraftAppendTest, NoFreshEmptyAtOrBelowAppliedWatermark) {
 }
 
 // The same floor holds while that Sync is still waiting in the apply queue: it settled its slots as present when it
-// committed, so a round must not vote them Empty before the queue reaches it. Sync(3)'s catch-up is held, Sync(5) is
+// committed, so a round must not vote them Empty before the queue reaches it. Sync(3)'s apply is held, Sync(5) is
 // queued behind it, and the responder lacks 3..5 (self + 1 is a quorum of 3).
 TEST_F(CraftAppendTest, NoFreshEmptyAtOrBelowQueuedWatermark) {
     dev_->seed_lsns(2, {});
-    fetcher_.hold_fetch = true;
-    commit_sync(3); // held in catch-up
+    auto held = hold_commits();
+    commit_sync(3); // held in its commit advance
     commit_sync(5); // queued behind it
 
     auto r = do_pre_resolve(/*upto=*/5);
@@ -1391,7 +1424,7 @@ TEST_F(CraftAppendTest, NoFreshEmptyAtOrBelowQueuedWatermark) {
     EXPECT_TRUE(r->empty_slots.empty());
     EXPECT_EQ(r->unresolved, (std::vector< int64_t >{3, 4, 5}));
 
-    fetcher_.fetch_gate.complete(true);
+    held.reset();
 }
 
 // A verdict voting slot 0 Empty applies while write(0) is inside write_slot. The write must not be acked (every
@@ -1839,14 +1872,14 @@ TEST_F(CraftAppendTest, LoginWaitsOutARunningRound) {
 
 // ── a committed login fences the old session (SDSTOR-26655) ───────────────────
 //
-// Each test holds a Sync(5) apply mid-catch-up (slots 3..5 are missing), so an InternalLogin committed behind it
-// stays queued: its fence is up, but the device's term is still the old session's.
+// Each test holds a Sync(5) apply in its commit advance (slots 3..5 are missing), so an InternalLogin committed behind
+// it stays queued: its fence is up, but the device's term is still the old session's.
 
 // An old-session round is rejected from the login's commit, before it fetches or proposes anything.
 TEST_F(CraftAppendTest, QueuedLoginFencesOldSessionRounds) {
     dev_->seed_lsns(2, {});
-    fetcher_.hold_fetch = true;
-    commit_sync(5);  // held in catch-up
+    auto held = hold_commits();
+    commit_sync(5);  // held in its commit advance
     commit_login(5); // queued behind it
     ASSERT_EQ(dev_->term(), 0u);
     auto const stale = craft::make_error_condition(craft::craft_error::STALE_TERM);
@@ -1863,14 +1896,14 @@ TEST_F(CraftAppendTest, QueuedLoginFencesOldSessionRounds) {
     EXPECT_EQ(fetcher_.call_count, 0);
     EXPECT_TRUE(proposer_.proposed.empty());
 
-    fetcher_.fetch_gate.complete(true);
+    held.reset();
 }
 
 // A round already past its first check when the login commits stops at the next one, writing nothing.
 TEST_F(CraftAppendTest, LoginCommittedDuringFetchStopsOldSessionRound) {
     dev_->seed_lsns(2, {});
-    fetcher_.hold_fetch = true;
-    commit_sync(5); // held in catch-up
+    auto held = hold_commits();
+    commit_sync(5); // held in its commit advance
     fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}};
     fetcher_.on_fetch = [this] { commit_login(5); }; // queued behind the Sync
 
@@ -1883,7 +1916,7 @@ TEST_F(CraftAppendTest, LoginCommittedDuringFetchStopsOldSessionRound) {
     EXPECT_EQ(dev_->term(), 0u); // stopped by the fence, not by the login's apply
 
     fetcher_.on_fetch = nullptr;
-    fetcher_.fetch_gate.complete(true);
+    held.reset();
 }
 
 // ── a fence landing between a write's post-flight check and its ack (SDSTOR-22889) ──
