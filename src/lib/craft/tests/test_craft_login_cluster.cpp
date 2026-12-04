@@ -28,10 +28,13 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <map>
+#include <optional>
 #include <vector>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
 
+#include <craft/peer.hpp>
+#include "craft/craft_peer_transport.hpp"
 #include "craft/craft_repl_dev.hpp"
 #include "home_blks_config.hpp"
 #include "coro_helpers.hpp"
@@ -92,12 +95,26 @@ private:
     uint32_t self_;
 };
 
+// One member's end of the group's channel: a call reaches the callee's responder through the peer-plane codec, as over
+// the production transport. A member that is down doesn't answer.
+class ClusterRpc : public CraftGroupRpc {
+public:
+    ClusterRpc(MockCluster& cluster, uint32_t self) : cluster_{cluster}, self_{self} {}
+    std::vector< craft::peer_id_t > others() const override;
+    async_result< std::vector< uint8_t > > call(craft::peer_id_t to, std::string_view verb,
+                                                std::vector< uint8_t > request) override;
+
+private:
+    MockCluster& cluster_;
+    uint32_t self_;
+};
+
 class MockCluster {
 public:
     struct Member {
         ClusterJournal* journal{nullptr};
         MockCraftRaftProposer proposer;
-        std::unique_ptr< ClusterFetcher > fetcher;
+        std::unique_ptr< CraftPeerFetcher > fetcher;
         std::shared_ptr< CraftReplDev > dev;
         bool up{true};
         struct Entry {
@@ -107,7 +124,8 @@ public:
         std::vector< Entry > missed; // entries RAFT owes it
     };
 
-    MockCluster() {
+    // over_wire: each member's fetcher is the production one, over a ClusterRpc.
+    explicit MockCluster(bool over_wire = false) {
         for (uint32_t i = 0; i < k_members; ++i) {
             auto& m = members_[i];
             auto journal = std::make_unique< ClusterJournal >();
@@ -117,7 +135,10 @@ public:
             m.proposer.members = k_members;
             m.proposer.leader = i == 0;
             m.proposer.leader_hint = test_member_id(0);
-            m.fetcher = std::make_unique< ClusterFetcher >(*this, i);
+            if (over_wire)
+                m.fetcher = make_craft_peer_fetcher(std::make_unique< ClusterRpc >(*this, i), volume_id_t{});
+            else
+                m.fetcher = std::make_unique< ClusterFetcher >(*this, i);
             m.dev->set_raft_proposer(&m.proposer);
             m.dev->set_peer_fetcher(m.fetcher.get());
             // RAFT: each entry takes the next log index, the same on every member. The proposer's own member gets the
@@ -142,8 +163,9 @@ public:
     }
 
     Member& operator[](uint32_t i) { return members_[i]; }
-    bool fail_fetches{false}; // a pre-resolution broadcast gets no answer
-    bool fail_polls{false};   // a GetRSCommitLSN broadcast fails
+    bool fail_fetches{false};          // a pre-resolution broadcast gets no answer
+    bool fail_polls{false};            // a GetRSCommitLSN broadcast fails
+    std::optional< uint32_t > garbled; // this member's replies over a ClusterRpc arrive truncated
     CraftReplDev& dev(uint32_t i) { return *members_[i].dev; }
 
     void down(uint32_t i) { members_[i].up = false; }
@@ -253,6 +275,26 @@ async_result< std::vector< QuorumLsnResponse > > ClusterFetcher::poll_quorum_lsn
         if (r) out.push_back(QuorumLsnResponse{.member = test_member_id(j), .reply = *r});
     }
     co_return out;
+}
+
+std::vector< craft::peer_id_t > ClusterRpc::others() const {
+    std::vector< craft::peer_id_t > out;
+    for (uint32_t j = 0; j < k_members; ++j)
+        if (j != self_) out.push_back(test_member_id(j));
+    return out;
+}
+
+async_result< std::vector< uint8_t > > ClusterRpc::call(craft::peer_id_t to, std::string_view verb,
+                                                        std::vector< uint8_t > request) {
+    EXPECT_EQ(verb, craft::peer::k_get_rs_commit_lsn);
+    for (uint32_t j = 0; j < k_members; ++j) {
+        if (test_member_id(j) != to) continue;
+        if (!cluster_[j].up) break;
+        auto r = co_await serve_get_rs_commit_lsn(cluster_.dev(j), volume_id_t{}, request);
+        if (r && cluster_.garbled == j) r->resize(1);
+        co_return r;
+    }
+    co_return std::unexpected(std::make_error_condition(std::errc::host_unreachable));
 }
 
 class CraftLoginClusterTest : public ::testing::Test {
@@ -508,6 +550,133 @@ TEST_F(CraftLoginClusterTest, LoginOnAFollowerRedirects) {
     ASSERT_TRUE(r.has_value()) << r.error().message();
     EXPECT_EQ(r->term, 0u);
     EXPECT_EQ(r->leader_hint, test_member_id(0));
+}
+
+class CraftPeerWireTest : public ::testing::Test {
+protected:
+    MockCluster cluster_{/*over_wire=*/true};
+    CraftPeerFetcher& fetcher(uint32_t i) { return *cluster_[i].fetcher; }
+    auto poll(uint32_t i, uint64_t term, bool is_login) {
+        return homeblocks::detail::sync_get(fetcher(i).poll_quorum_lsns(term, is_login, /*timeout_ms=*/0));
+    }
+};
+
+std::vector< craft::peer_id_t > members_of(std::vector< QuorumLsnResponse > const& replies) {
+    std::vector< craft::peer_id_t > out;
+    for (auto const& r : replies)
+        out.push_back(r.member);
+    return out;
+}
+
+// The leader's login polls every other member over the group's channel and installs the session everywhere.
+TEST_F(CraftPeerWireTest, ALeaderLoginPollsEveryMember) {
+    for (auto i : {0u, 1u, 2u})
+        for (int64_t l : {0, 1, 2, 3})
+            cluster_.write(i, l, /*lba=*/l);
+
+    auto r = cluster_.login(0, /*client_token=*/42);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->term, 1u);
+    EXPECT_EQ(r->dLSN, 3);
+    cluster_.expect_converged({0, 1, 2}, /*dlsn=*/3, /*term=*/1);
+}
+
+TEST_F(CraftPeerWireTest, ALoginSucceedsWithOneMemberDown) {
+    for (auto i : {0u, 1u})
+        for (int64_t l : {0, 1})
+            cluster_.write(i, l, /*lba=*/l);
+    cluster_.down(2);
+
+    auto r = cluster_.login(0, /*client_token=*/42);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->term, 1u);
+    cluster_.expect_converged({0, 1}, /*dlsn=*/1, /*term=*/1);
+}
+
+// Each reply carries its member's watermarks and terms, tagged with that member; this member and a member that doesn't
+// answer are absent.
+TEST_F(CraftPeerWireTest, APollTagsEachReplyWithItsMember) {
+    for (int64_t l : {0, 1, 2})
+        cluster_.write(1, l, /*lba=*/l);
+    cluster_.down(2);
+
+    auto r = poll(0, /*term=*/0, /*is_login=*/false);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(members_of(*r), std::vector< craft::peer_id_t >{test_member_id(1)});
+    EXPECT_EQ((*r)[0].reply.lsns.last_append_lsn, 2);
+    EXPECT_EQ((*r)[0].reply.lsns.commit_lsn, cluster_.dev(1).commit_lsn());
+    EXPECT_EQ((*r)[0].reply.term, 0u);
+    EXPECT_EQ((*r)[0].reply.fence_term, 0u);
+}
+
+TEST_F(CraftPeerWireTest, ALoginPollFencesEveryResponder) {
+    auto r = poll(0, /*term=*/5, /*is_login=*/true);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->size(), 2u);
+    for (auto const& reply : *r)
+        EXPECT_EQ(reply.reply.fence_term, 5u);
+    for (auto i : {1u, 2u}) {
+        EXPECT_EQ(cluster_.dev(i).fence_term(), 5u);
+        EXPECT_FALSE(cluster_.admitted(i, /*dlsn=*/0, /*term=*/0)) << "member " << i;
+    }
+}
+
+TEST_F(CraftPeerWireTest, TheWatchdogAndCleanupPollsFenceNothing) {
+    ASSERT_TRUE(poll(0, /*term=*/5, /*is_login=*/false).has_value());
+    ASSERT_TRUE(
+        homeblocks::detail::sync_get(fetcher(0).poll_every_member_lsns(/*term=*/6, /*timeout_ms=*/0)).has_value());
+
+    for (auto i : {1u, 2u}) {
+        EXPECT_EQ(cluster_.dev(i).fence_term(), 0u);
+        EXPECT_TRUE(cluster_.admitted(i, /*dlsn=*/0, /*term=*/0)) << "member " << i;
+    }
+}
+
+TEST_F(CraftPeerWireTest, AnUndecodableReplyCountsAsNoAnswer) {
+    cluster_.garbled = 1;
+
+    auto r = poll(0, /*term=*/0, /*is_login=*/false);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(members_of(*r), std::vector< craft::peer_id_t >{test_member_id(2)});
+}
+
+TEST_F(CraftPeerWireTest, AResponderRefusesAnotherPartitionsPoll) {
+    auto const request = craft::peer::encode_get_rs_commit_lsn_req(
+        craft::peer_ctx{.partition_id = test_member_id(7), .session_term = 5}, /*is_login=*/true);
+
+    auto r = homeblocks::detail::sync_get(serve_get_rs_commit_lsn(cluster_.dev(1), volume_id_t{}, request));
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::invalid_argument));
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 0u);
+}
+
+TEST_F(CraftPeerWireTest, AResponderRefusesAnUndecodableRequest) {
+    std::vector< uint8_t > const request{1, 2, 3};
+
+    auto r = homeblocks::detail::sync_get(serve_get_rs_commit_lsn(cluster_.dev(1), volume_id_t{}, request));
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::bad_message));
+}
+
+TEST_F(CraftPeerWireTest, TheSlotFetchesAreNotSupported) {
+    auto const error_of = [](auto task) {
+        auto const r = homeblocks::detail::sync_get(std::move(task));
+        return r ? std::error_condition{} : r.error();
+    };
+    auto const not_supported = std::make_error_condition(std::errc::not_supported);
+    auto& f = fetcher(0);
+
+    EXPECT_EQ(error_of(f.get_rs_commit_lsn(0, false)), not_supported);
+    EXPECT_EQ(error_of(f.fetch_data({0}, 0)), not_supported);
+    EXPECT_EQ(error_of(f.fetch_from_quorum({0}, 0)), not_supported);
+    EXPECT_EQ(error_of(f.fetch_range({{0, 0}}, 0, 0)), not_supported);
 }
 
 } // namespace

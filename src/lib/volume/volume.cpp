@@ -17,11 +17,14 @@
 #include "lib/homeblks_impl.hpp"
 #include "coro_helpers.hpp"
 #include "home_blks_config.hpp"
+#include "craft/craft_peer_transport.hpp"
+#include <craft/peer.hpp>
 #include <homestore/logstore/log_store.hpp>
 #include <homestore/logstore_service.hpp>
 #include <homestore/replication_service.hpp>
 #include <iomgr/iomgr_flip.hpp>
 #include <iomgr/io_environment.hpp>
+#include <sisl/grpc/generic_service.hpp>
 #include <thread>
 
 namespace homeblocks {
@@ -230,6 +233,7 @@ bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, pee
     state_change(volume_state::ONLINE);
 
     craft_dev_ = make_craft_dev(std::move(journal), my_id); // a new partition: nothing to recover
+    serve_craft_peers();
     LOGI("Created CRAFT volume: {} uuid: {} ordinal: {} size: {} pdev: {} num_chunks: {} journal: {}/{}",
          vol_info_->name, id_str(), ordinal(), vol_info_->size_bytes, pdev_id, chunk_ids.size(), logdev_id,
          sb_->journal_store_id);
@@ -286,6 +290,7 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
         }
         delivered += held.size();
     }
+    serve_craft_peers();
     LOGI("CRAFT volume: {} uuid: {} reattached to its journal, {} entr(ies) held meanwhile", vol_info_->name, id_str(),
          delivered);
     co_return recovered;
@@ -325,6 +330,35 @@ bool volume::deliver_craft_entry(int64_t lsn, sisl::blob const& header, sisl::bl
     return true;
 }
 
+namespace {
+async_result< std::vector< uint8_t > > answer_peer_poll(std::weak_ptr< volume > const& weak,
+                                                        sisl::io_blob const& request) {
+    auto const vol = weak.lock();
+    if (!vol) co_return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+    co_return co_await serve_peer_poll(vol, std::span{request.cbytes(), request.size()});
+}
+
+void refuse_peer_poll(boost::intrusive_ptr< sisl::GenericRpcData > const& rpc, std::string const& why) {
+    grpc::Status status{grpc::StatusCode::UNAVAILABLE, why};
+    rpc->set_status(status);
+    rpc->send_response();
+}
+
+sisl::async::task< void > respond_to_peer_poll(std::weak_ptr< volume > weak,
+                                               boost::intrusive_ptr< sisl::GenericRpcData > rpc) {
+    auto reply = co_await answer_peer_poll(weak, rpc->request_blob());
+    if (!reply) {
+        refuse_peer_poll(rpc, reply.error().message());
+        co_return;
+    }
+    // Sent from the buffer in place, so it lives until gRPC is done with it.
+    auto const bytes = std::make_shared< std::vector< uint8_t > >(std::move(*reply));
+    rpc->set_comp_cb([bytes](boost::intrusive_ptr< sisl::GenericRpcData >&) {});
+    rpc->send_response(
+        sisl::io_blob_list_t{sisl::io_blob{bytes->data(), static_cast< uint32_t >(bytes->size()), false}});
+}
+} // namespace
+
 shared< CraftReplDev > volume::make_craft_dev(shared< homestore::home_log_store > journal, peer_id_t const& my_id) {
     // The device keeps the index table it is given; without one it could neither apply commits nor serve reads.
     RELEASE_ASSERT(indx_tbl_ != nullptr, "CRAFT volume: {} uuid: {} has no index table to attach its device to",
@@ -339,7 +373,19 @@ shared< CraftReplDev > volume::make_craft_dev(shared< homestore::home_log_store 
     dev->set_checkpoint_trigger(make_homestore_checkpoint_trigger_fn());
     dev->set_peer_fetch_timeout_ms(HB_DYNAMIC_CONFIG(peer_fetch_timeout_ms));
     dev->set_checkpoint_lsn_interval(HB_DYNAMIC_CONFIG(sync_rs_commit_lsn_interval));
+    dev->adopt_peer_fetcher(make_craft_peer_fetcher(make_homestore_group_rpc(rd_, my_id), id()));
     return dev;
+}
+
+void volume::serve_craft_peers() {
+    // A peer's poll arrives on a gRPC thread, and its answer may persist a login fence.
+    auto const answer = [weak = weak_from_this()](boost::intrusive_ptr< sisl::GenericRpcData >& rpc) {
+        if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                    [weak, rpc] { detail::detach(respond_to_peer_poll(weak, rpc)); }) == 0)
+            refuse_peer_poll(rpc, "no worker reactor");
+    };
+    if (!rd_->add_data_rpc_service(std::string{craft::peer::k_get_rs_commit_lsn}, answer))
+        LOGW("CRAFT volume: {} uuid: {}: its group already serves peer polls", vol_info_->name, id_str());
 }
 
 // Runs once, by the removal that claimed it (try_start_destroy).

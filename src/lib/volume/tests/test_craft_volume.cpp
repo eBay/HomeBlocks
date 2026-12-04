@@ -40,6 +40,8 @@
 #include "test_common.hpp"
 #include <volume/volume.hpp>
 #include "craft/craft_repl_dev.hpp" // CraftPeerFetcher, CraftRaftProposer: the login tests' stand-ins
+#include "craft/craft_peer_transport.hpp"
+#include <craft/peer.hpp>
 
 SISL_LOGGING_INIT(HOMEBLOCKS_LOG_MODS)
 SISL_OPTION_GROUP(test_craft_volume_setup,
@@ -934,6 +936,11 @@ TEST_F(CraftVolumeTest, GroupDestroyRemovesReplica) {
     auto early = homeblocks::detail::sync_get(homeblocks::keep_alive(*vol, hdr));
     ASSERT_FALSE(early);
     EXPECT_EQ(early.error(), std::errc::operation_not_supported);
+    // So are its peers' polls, which would otherwise count it toward a login's quorum.
+    auto const poll = homeblocks::detail::sync_get(serve_peer_poll(
+        *vol, craft::peer::encode_get_rs_commit_lsn_req(craft::peer_ctx{.partition_id = id}, /*is_login=*/true)));
+    ASSERT_FALSE(poll);
+    EXPECT_EQ(poll.error(), std::errc::operation_not_supported);
     // Nor does a proposer read the group's RAFT server anymore, which the reaper frees: the device's watchdog, or a
     // resolution resuming from an await, still asks until the volume's destroy stops it.
     EXPECT_FALSE(proposer->is_leader());

@@ -36,9 +36,10 @@
 #include <homeblks/home_blocks.hpp>
 
 #include "craft/craft_repl_dev.hpp" // CraftReplDev: the concrete backend
-#include "homeblks_impl.hpp"        // the system-level guards
-#include "home_blks_config.hpp"     // HB_DYNAMIC_CONFIG: craft_max_io_len_mb, login's max_tx
-#include "volume/volume.hpp"        // volume::craft_dev()
+#include "craft/craft_peer_transport.hpp"
+#include "homeblks_impl.hpp"    // the system-level guards
+#include "home_blks_config.hpp" // HB_DYNAMIC_CONFIG: craft_max_io_len_mb, login's max_tx
+#include "volume/volume.hpp"    // volume::craft_dev()
 
 namespace homeblocks {
 
@@ -116,6 +117,13 @@ async_result< craft::LoginResult > login(volume_handle const& vol, uint64_t clie
     auto const capped = std::min< uint64_t >(max_io_bytes, std::numeric_limits< uint32_t >::max());
     result->max_tx = static_cast< uint32_t >(capped / page * page);
     co_return result;
+}
+
+async_result< std::vector< uint8_t > > serve_peer_poll(volume_handle const& vol, std::span< uint8_t const > request) {
+    if (!vol) co_return no_craft_backend();
+    vol_io_guard const guard{vol};
+    if (auto const err = craft_unavailable(vol, "peer poll")) co_return std::unexpected(*err);
+    co_return co_await serve_get_rs_commit_lsn(*vol->craft_dev(), vol->id(), request);
 }
 
 async_status logout(volume_handle const& vol, craft::client_hdr hdr) {

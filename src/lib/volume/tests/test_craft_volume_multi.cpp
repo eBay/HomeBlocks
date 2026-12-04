@@ -466,7 +466,7 @@ TEST_F(CraftVolumeMultiTest, OnlyTheLeaderRunsAResolution) {
 
 // A leader cut off from its group doesn't wait out the outage: its proposal times out, outcome unknown.
 // A follower's login redirects to the leader (S7, SDSTOR-22893), with no geometry: homeblocks::login() fills it in only
-// for a session it installed. A redirect needs no peer transport, which isn't wired yet.
+// for a session it installed. A redirect needs no peer transport.
 TEST_F(CraftVolumeMultiTest, LoginOnAFollowerRedirectsWithoutGeometry) {
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(16);

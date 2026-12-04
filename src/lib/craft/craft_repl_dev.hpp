@@ -81,8 +81,7 @@ struct CraftPartitionState {
 // One journal slot returned by fetch_data() (server-to-server resync; never crosses the CLIENT wire). Four-way:
 // data (is_empty=false, all_zeros=false), zero write (all_zeros=true, no data), Empty (is_empty=true), or
 // omitted from the response (not-present-here). A fetched slot must carry its real journal term: one left at 0 looks
-// written before every login, so after the first login a live copy counts as dropped. Don't wire a transport whose
-// wire has no term (craft_client's slot_desc today; craft-client-changes.md 3.6).
+// written before every login, so after the first login a live copy counts as dropped.
 struct JournalSlot {
     int64_t lsn{-1};
     uint64_t term{0}; // session term the slot was written at; a requester rejects one a later login dropped
@@ -235,8 +234,8 @@ unique< CraftJournalBackend > make_homestore_journal_backend(shared< homestore::
 // Abstraction over the server-to-server peer plane (mirrors craft::peer::craft_peer in
 // craft_client 1:1, so a wire-backed implementation can forward each call straight into
 // craft_client's peer codec (peer_codec.cpp) with no translation). Injected into CraftReplDev
-// so unit tests can stub peer communication without a live network. Production wires
-// CraftConnector (S9). Default (null) leaves catch-up/resolution stubbed.
+// so unit tests can stub peer communication without a live network. Production's is
+// make_craft_peer_fetcher()'s, over the group's own channel. Default (null) leaves catch-up/resolution stubbed.
 //
 // Two distinct call shapes, for two distinct purposes: fetch_data is single-peer, used by
 // apply_sync_rs_commit_lsn's best-effort, non-gating catch-up; fetch_from_quorum is a broadcast,
@@ -247,10 +246,8 @@ class CraftPeerFetcher {
 public:
     virtual async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t term, bool is_login) = 0;
     // `timeout_ms` is the deadline this call must complete within (CraftReplDev passes
-    // peer_fetch_timeout_ms_, set from home_blks_config.fbs's peer_fetch_timeout_ms). A real transport
-    // (S9) must treat a missed deadline as a hard failure, same as an unreachable peer -- this interface
-    // only carries the contract; there's nothing to enforce yet since today's only implementations are
-    // direct function calls (production is unwired, tests call synchronously).
+    // peer_fetch_timeout_ms_, set from home_blks_config.fbs's peer_fetch_timeout_ms). A transport must treat a missed
+    // deadline as a hard failure, same as an unreachable peer.
     // Each slot comes back with its journal term (see JournalSlot). A slot the peer holds but a login dropped stays
     // missing here until a later catch-up reaches a member holding the live one, so don't keep asking the same peer.
     virtual async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >& lsns,
@@ -771,6 +768,11 @@ public:
         std::lock_guard lk{state_mu_};
         return fence_term_;
     }
+    // The journal is reclaimed up to here (entries at or below it are gone).
+    int64_t reclaimed_upto() const {
+        std::lock_guard lk{state_mu_};
+        return reclaimed_upto_;
+    }
     uint64_t aborted_upto() const {
         std::lock_guard lk{state_mu_};
         return aborted_upto_;
@@ -795,9 +797,13 @@ public:
     // applied here, or with the proposal's error.
     async_status propose_exposure(CraftEntryType type, std::vector< uint8_t > key);
 
-    // Wires the server-to-server peer channel used by apply_sync_rs_commit_lsn catch-up.
-    // Called by CraftConnector (S9) after construction; tests inject a mock.
+    // Wires the server-to-server peer channel. A test's fetcher must outlive every round that uses it.
     void set_peer_fetcher(CraftPeerFetcher* f) { peer_fetcher_ = f; }
+    // As set_peer_fetcher(), owning `f` for the device's lifetime.
+    void adopt_peer_fetcher(unique< CraftPeerFetcher > f) {
+        owned_peer_fetcher_ = std::move(f);
+        peer_fetcher_ = owned_peer_fetcher_.get();
+    }
     // Catch-up request bounds (docs/craft/resync.md §4.3): at most max_slots dLSNs per fetch_range request, and
     // max_bytes of payload per response. Both are clamped to at least 1, because a zero slot limit would build empty
     // requests forever, and a response always carries at least one slot anyway.
@@ -1029,12 +1035,6 @@ public:
     CraftDurableState durable_state() const {
         std::lock_guard lk{state_mu_};
         return durable_;
-    }
-
-    // The journal is reclaimed up to here (entries at or below it are gone).
-    int64_t reclaimed_upto() const {
-        std::lock_guard lk{state_mu_};
-        return reclaimed_upto_;
     }
 
     // Returns the recorded lsn for lba's overlay entry, or -1 if no overlay entry exists for lba.
@@ -1670,11 +1670,11 @@ private:
     bool login_in_progress_{false};
     std::mutex login_mu_;
     CraftRaftListener raft_listener_;
-    // TODO(S9): a raw pointer the device doesn't own, yet background work (pre-resolution, the watchdog, apply
-    // catch-up) uses it after awaits while holding only the device. Whoever wires it must make it outlive every
-    // round, e.g. by giving the device ownership, as for the proposer.
-    CraftPeerFetcher* peer_fetcher_{nullptr}; // null until S9 wires CraftConnector
-    uint32_t peer_fetch_timeout_ms_{5000};    // deadline for fetch_data; overridden via set_peer_fetch_timeout_ms()
+    // Background work (pre-resolution, the watchdog, apply catch-up) uses the fetcher after awaits while holding only
+    // the device, so production's is owned here.
+    unique< CraftPeerFetcher > owned_peer_fetcher_;
+    CraftPeerFetcher* peer_fetcher_{nullptr};
+    uint32_t peer_fetch_timeout_ms_{5000}; // deadline for fetch_data; overridden via set_peer_fetch_timeout_ms()
     // The proposer every round uses: the one create() was given, which the device owns, or a test's
     // (set_raft_proposer). Null: nothing is proposed.
     unique< CraftRaftProposer > owned_raft_proposer_;
