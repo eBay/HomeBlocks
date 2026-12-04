@@ -333,10 +333,7 @@ async_result< std::vector< uint8_t > > answer_peer_poll(std::weak_ptr< volume > 
                                                         sisl::io_blob const& request) {
     auto const vol = weak.lock();
     if (!vol) co_return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
-    vol_io_guard const guard{vol};
-    auto const dev = vol->is_destroying() ? nullptr : vol->craft_dev_ref();
-    if (!dev) co_return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
-    co_return co_await serve_get_rs_commit_lsn(*dev, vol->id(), std::span{request.cbytes(), request.size()});
+    co_return co_await serve_peer_poll(vol, std::span{request.cbytes(), request.size()});
 }
 
 void refuse_peer_poll(boost::intrusive_ptr< sisl::GenericRpcData > const& rpc, std::string const& why) {

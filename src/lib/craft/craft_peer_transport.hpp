@@ -40,6 +40,10 @@ unique< CraftGroupRpc > make_homestore_group_rpc(shared< homestore::repl_dev > r
 // fetches and the single-peer poll return not_supported.
 unique< CraftPeerFetcher > make_craft_peer_fetcher(unique< CraftGroupRpc > rpc, volume_id_t partition);
 
+// Answers a peer's encoded GetRSCommitLSN request for `vol`'s replica here, refused as any CRAFT op is while the
+// replica can't serve.
+async_result< std::vector< uint8_t > > serve_peer_poll(volume_handle const& vol, std::span< uint8_t const > request);
+
 // Answers a peer's encoded GetRSCommitLSN request from `dev`, the replica of `partition` here.
 async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev, volume_id_t const& partition,
                                                                std::span< uint8_t const > request);
