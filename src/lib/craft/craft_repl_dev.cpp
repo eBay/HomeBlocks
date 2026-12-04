@@ -17,6 +17,9 @@
 #include "../coro_helpers.hpp"
 
 #include <stdexcept>
+#include <atomic>
+#include <latch>
+#include <mutex>
 #include <algorithm>
 #include <coroutine>
 #include <cstring>
@@ -256,6 +259,36 @@ static uint32_t slot_blob_size(uint32_t nlbas, uint32_t blkid_sz) { return blkid
 //
 // Production backend: wraps a HomeStore home_log_store.
 
+namespace {
+// The reactor catch-up runners start on (HomeStoreCraftJournalBackend::spawn()), shared by every partition in the
+// process. Created on first use; cleared when iomgr stops it, so a HomeStore restart in the same process creates a new
+// one. Null only if it couldn't be created, and spawn() then uses a worker.
+std::atomic< iomgr::IOReactor* > g_catch_up_reactor{nullptr};
+std::mutex g_catch_up_reactor_mu; // serializes creation
+
+iomgr::IOReactor* catch_up_reactor() {
+    if (auto* const r = g_catch_up_reactor.load(std::memory_order_acquire)) return r;
+    std::lock_guard const lk{g_catch_up_reactor_mu};
+    if (auto* const r = g_catch_up_reactor.load(std::memory_order_acquire)) return r;
+    auto started = std::make_shared< std::latch >(1);
+    try {
+        iomanager.create_reactor("craft_catch_up", iomgr::INTERRUPT_LOOP, [started](bool is_started) {
+            if (is_started) {
+                g_catch_up_reactor.store(iomanager.this_reactor(), std::memory_order_release);
+                started->count_down();
+            } else {
+                g_catch_up_reactor.store(nullptr, std::memory_order_release);
+            }
+        });
+    } catch (std::exception const& e) {
+        LOGE("catch-up reactor not created: {} -- runners start on a worker", e.what());
+        return nullptr;
+    }
+    started->wait();
+    return g_catch_up_reactor.load(std::memory_order_acquire);
+}
+} // namespace
+
 class HomeStoreCraftJournalBackend : public CraftJournalBackend {
 public:
     explicit HomeStoreCraftJournalBackend(shared< homestore::home_log_store > logstore, uint64_t vol_ordinal,
@@ -370,34 +403,21 @@ public:
 
     void expire_overdue() override { deadlines_.sweep(JournalWriteDeadlines::clock::now()); }
 
-    // On one worker reactor other than the caller's, because a detached coroutine runs inline until its first
-    // suspension: started from the apply queue, a runner whose fetch reads synchronously first (a journal read, an
-    // in-process peer) would hold the queue, and every Sync and login behind it, for that whole read.
+    // Always on another reactor, never inline, because a detached coroutine runs inline until its first suspension:
+    // started from the apply queue, a runner whose fetch reads synchronously first (a journal read, an in-process
+    // peer) would hold the queue, and every Sync and login behind it, for that whole read.
     //
-    // random_worker sends to exactly one reactor (least_busy_io would send to every IO reactor, starting several
-    // runners). iomgr runs a message inline when the chosen reactor is the caller's own, so such a delivery is
-    // declined and another worker is drawn, up to k_spawn_draws times. Only a caller that is the sole worker (or
-    // unlucky every draw) then starts it inline, logged. Throws if no reactor took the message, so the caller can
-    // undo its bookkeeping.
-    static constexpr int k_spawn_draws = 8;
+    // Runners go to one process-wide user reactor (catch_up_reactor()). iomgr runs a message inline when its target
+    // is the caller's own reactor, so a caller on that reactor sends to one IO worker instead: a user reactor is never
+    // a worker, so the target is never the caller. This holds with a single worker too. A dedicated reactor rather than
+    // the workers, because the runner's synchronous reads then stall no client IO. Throws if no reactor took the
+    // message, so the caller can undo its bookkeeping.
     void spawn(std::function< void() > fn) override {
-        auto task = std::make_shared< std::function< void() > >(std::move(fn));
-        auto* const caller = iomanager.this_reactor();
-        for (int draw = 0; draw < k_spawn_draws; ++draw) {
-            auto declined = std::make_shared< bool >(false);
-            int const sent = iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [task, declined, caller] {
-                // Inline on the caller's own reactor: run_on_forget() hasn't returned, so the flag is read below.
-                if (caller != nullptr && iomanager.this_reactor() == caller) {
-                    *declined = true;
-                    return;
-                }
-                (*task)();
-            });
-            if (sent == 0) throw std::runtime_error("catch-up spawn: no worker reactor took the runner");
-            if (!*declined) return;
-        }
-        LOGW("catch-up spawn: every worker drawn was the caller's own reactor -- starting the runner inline");
-        (*task)();
+        auto* const target = catch_up_reactor();
+        int const sent = (target != nullptr && iomanager.this_reactor() != target)
+            ? iomanager.run_on_forget(target, std::move(fn))
+            : iomanager.run_on_forget(iomgr::reactor_regex::random_worker, std::move(fn));
+        if (sent == 0) throw std::runtime_error("catch-up spawn: no reactor took the runner");
     }
 
     // Reads and parses a slot's blob back into a JournalSlot. read_sync is a blocking call (no async
