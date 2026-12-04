@@ -14,10 +14,10 @@
  *********************************************************************************/
 #include "craft_peer_transport.hpp"
 
+#include <coroutine>
 #include <optional>
 #include <craft/peer.hpp>
 #include <iomgr/iomgr.hpp>
-#include <sisl/async/value_awaitable.hpp>
 #include <sisl/async/when_all.hpp>
 
 namespace homeblocks {
@@ -26,12 +26,15 @@ namespace {
 
 std::error_condition not_supported() { return std::make_error_condition(std::errc::not_supported); }
 
-sisl::async::task< void > resume_on_a_worker() {
-    auto const resumed = std::make_shared< sisl::async::value_awaitable< bool > >();
-    if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [resumed] { resumed->complete(true); }) == 0)
-        co_return;
-    co_await *resumed;
-}
+// Resumes the awaiting coroutine on a worker reactor, posted only once it has suspended (the worker may resume it
+// before await_suspend returns, so nothing here is touched after the post). False if no worker took it (shutdown).
+struct resume_on_a_worker {
+    bool await_ready() const { return iomanager.am_i_worker_reactor(); }
+    bool await_suspend(std::coroutine_handle<> h) const {
+        return iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [h] { h.resume(); }) != 0;
+    }
+    bool await_resume() const { return iomanager.am_i_worker_reactor(); }
+};
 
 class HomeStoreGroupRpc final : public CraftGroupRpc {
 public:
@@ -57,7 +60,8 @@ public:
             out = std::unexpected(rsp.error());
         }
         // A reply resumes on HomeStore's data-client thread, which every group's data RPCs share.
-        co_await resume_on_a_worker();
+        if (!co_await resume_on_a_worker{})
+            co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
         co_return out;
     }
 
