@@ -184,9 +184,14 @@ public:
     // Fails the writes in flight past their deadline (see JournalWriteDeadlines). HomeBlocks calls it every second.
     virtual void expire_overdue() {}
     // Runs `fn` off the caller, on a reactor of the backend's choosing: how the catch-up runner leaves the serial apply
-    // queue (request_catch_up()). The default runs it inline, for a test backend that has no reactors; the runner then
-    // holds its caller until its first suspension, which a mock peer that answers at once never reaches.
-    virtual void spawn(std::function< void() > fn) { fn(); }
+    // queue (request_catch_up()). Returns false, without running it, if no reactor other than the caller's can take it
+    // now; the runner is then started by the next retry_catch_up(). The default runs it inline, for a test backend
+    // that has no reactors; the runner then holds its caller until its first suspension, which a mock peer that
+    // answers at once never reaches.
+    virtual bool spawn(std::function< void() > fn) {
+        fn();
+        return true;
+    }
     virtual ~CraftJournalBackend() = default;
 };
 

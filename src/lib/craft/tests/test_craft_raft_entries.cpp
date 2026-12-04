@@ -93,6 +93,16 @@ public:
     std::errc read_error{std::errc::io_error};    // what fail_read fails with
     std::vector< std::vector< uint8_t > > stored; // the payload of every alloc_write_data(), in order
 
+    int refused_spawns{0}; // spawn() declines this many times, as a backend with no other reactor would
+    bool spawn(std::function< void() > fn) override {
+        if (refused_spawns > 0) {
+            --refused_spawns;
+            return false;
+        }
+        fn();
+        return true;
+    }
+
     std::function< void() > on_alloc; // runs inside alloc_write_data(), while the allocation is in flight
     async_result< homestore::multi_blk_id > alloc_write_data(sisl::sg_list const& data, lba_count_t) override {
         if (on_alloc) on_alloc();
@@ -4376,6 +4386,27 @@ TEST_F(CraftRaftEntriesTest, ASyncDuringABackoffWaitsForTheRetry) {
     retry_catch_up_at(*at);
     ASSERT_EQ(fetcher_.range_requests.size(), 2u);
     EXPECT_EQ(fetcher_.range_requests[1], (std::vector< LsnRange >{{3, 5}}));
+}
+
+// A runner the backend can't start off the caller's reactor isn't run there: a retry is due at once, without costing a
+// failed pass, and the next sweep starts it.
+TEST_F(CraftRaftEntriesTest, ARunnerTheBackendCantStartIsStartedByTheSweep) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.range_script = {FetchRangeResult{.slots = {zero_slot(3)}}};
+    journal_->refused_spawns = 1;
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0).has_value());
+
+    EXPECT_TRUE(fetcher_.range_requests.empty());
+    auto const at = dev_->catch_up_retry_at();
+    ASSERT_TRUE(at.has_value());
+    EXPECT_EQ(next_catch_up_backoff(), CraftReplDev::k_catch_up_min_backoff);
+
+    retry_catch_up_at(*at);
+
+    EXPECT_EQ(fetcher_.range_requests.size(), 1u);
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+    EXPECT_FALSE(dev_->catch_up_retry_at().has_value());
 }
 
 // Progress resets the backoff: a pass that fills some slots goes again at once for the rest.
