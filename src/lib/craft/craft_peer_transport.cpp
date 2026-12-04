@@ -16,6 +16,8 @@
 
 #include <optional>
 #include <craft/peer.hpp>
+#include <iomgr/iomgr.hpp>
+#include <sisl/async/value_awaitable.hpp>
 #include <sisl/async/when_all.hpp>
 
 namespace homeblocks {
@@ -23,6 +25,46 @@ namespace homeblocks {
 namespace {
 
 std::error_condition not_supported() { return std::make_error_condition(std::errc::not_supported); }
+
+sisl::async::task< void > resume_on_a_worker() {
+    auto const resumed = std::make_shared< sisl::async::value_awaitable< bool > >();
+    if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [resumed] { resumed->complete(true); }) == 0)
+        co_return;
+    co_await *resumed;
+}
+
+class HomeStoreGroupRpc final : public CraftGroupRpc {
+public:
+    HomeStoreGroupRpc(shared< homestore::repl_dev > rd, craft::peer_id_t my_id) : rd_{std::move(rd)}, my_id_{my_id} {}
+
+    std::vector< craft::peer_id_t > others() const override {
+        if (is_going_away(*rd_)) return {};
+        auto ids = rd_->get_replication_quorum();
+        std::erase(ids, my_id_);
+        return ids;
+    }
+
+    async_result< std::vector< uint8_t > > call(craft::peer_id_t to, std::string_view verb,
+                                                 std::vector< uint8_t > request) override {
+        auto rsp = co_await rd_->data_request_bidirectional(
+            to, std::string{verb},
+            sisl::io_blob_list_t{sisl::io_blob{request.data(), static_cast< uint32_t >(request.size()), false}});
+        result< std::vector< uint8_t > > out = std::unexpected(std::error_condition{});
+        if (rsp) {
+            auto const blob = rsp->response_blob();
+            out = std::vector< uint8_t >(blob.cbytes(), blob.cbytes() + blob.size());
+        } else {
+            out = std::unexpected(rsp.error());
+        }
+        // A reply resumes on HomeStore's data-client thread, which every group's data RPCs share.
+        co_await resume_on_a_worker();
+        co_return out;
+    }
+
+private:
+    shared< homestore::repl_dev > rd_;
+    craft::peer_id_t my_id_;
+};
 
 class GroupPeerFetcher final : public CraftPeerFetcher {
 public:
@@ -88,6 +130,10 @@ private:
 };
 
 } // namespace
+
+unique< CraftGroupRpc > make_homestore_group_rpc(shared< homestore::repl_dev > rd, craft::peer_id_t my_id) {
+    return std::make_unique< HomeStoreGroupRpc >(std::move(rd), my_id);
+}
 
 unique< CraftPeerFetcher > make_craft_peer_fetcher(unique< CraftGroupRpc > rpc, volume_id_t partition) {
     return std::make_unique< GroupPeerFetcher >(std::move(rpc), partition);

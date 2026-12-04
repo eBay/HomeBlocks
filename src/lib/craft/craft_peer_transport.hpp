@@ -33,6 +33,9 @@ public:
                                                          std::vector< uint8_t > request) = 0;
 };
 
+// The channel over HomeStore's data RPC between the members of `rd`'s group; my_id is this member.
+unique< CraftGroupRpc > make_homestore_group_rpc(shared< homestore::repl_dev > rd, craft::peer_id_t my_id);
+
 // The peer fetcher of `partition`'s replica, over its group's `rpc`. Only GetRSCommitLSN goes over the wire; the slot
 // fetches and the single-peer poll return not_supported.
 unique< CraftPeerFetcher > make_craft_peer_fetcher(unique< CraftGroupRpc > rpc, volume_id_t partition);

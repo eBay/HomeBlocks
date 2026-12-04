@@ -1400,7 +1400,10 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         LOGW("login rejected: overlay rebuild in progress after restart");
         co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     }
-    if (raft_proposer_ == nullptr) co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    if (raft_proposer_ == nullptr) {
+        LOGE("login rejected: the partition has no RAFT group wired");
+        co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    }
     // A follower redirects before anything else: that needs no peer transport, only the group's view of its leader.
     if (!raft_proposer_->is_leader()) {
         auto const leader = raft_proposer_->leader_id();
@@ -1414,7 +1417,10 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         redirect.leader_hint = leader; // term 0: a redirect
         co_return redirect;
     }
-    if (peer_fetcher_ == nullptr) co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    if (peer_fetcher_ == nullptr) {
+        LOGE("login rejected: the partition has no peer transport wired");
+        co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    }
     // Right after an election the new leader's committed state may be behind its log: the old leader's last logins
     // and Syncs may not have applied here yet.
     if (!raft_proposer_->is_ready_for_traffic()) {
@@ -1449,7 +1455,9 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
     login_attempt_term_ = 0;
     login_fenced_ = false;
     try {
-        co_return co_await run_login(client_token, *cancel, deadline);
+        auto r = co_await run_login(client_token, *cancel, deadline);
+        if (!r) LOGI("login: failed: {}", r.error().message());
+        co_return r;
     } catch (std::exception const& e) { LOGE("login: threw: {}", e.what()); } catch (...) {
         LOGE("login: threw");
     }
