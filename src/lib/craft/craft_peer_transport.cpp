@@ -45,7 +45,7 @@ public:
     }
 
     async_result< std::vector< uint8_t > > call(craft::peer_id_t to, std::string_view verb,
-                                                 std::vector< uint8_t > request) override {
+                                                std::vector< uint8_t > request) override {
         auto rsp = co_await rd_->data_request_bidirectional(
             to, std::string{verb},
             sisl::io_blob_list_t{sisl::io_blob{request.data(), static_cast< uint32_t >(request.size()), false}});
@@ -85,8 +85,7 @@ public:
     }
 
     // Every poll waits for every member: each call ends at the transport's own deadline.
-    async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t term, bool is_login,
-                                                                      uint32_t) override {
+    async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t term, bool is_login, uint32_t) override {
         co_return co_await poll(term, is_login);
     }
     async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns(uint64_t term, uint32_t) override {
@@ -96,9 +95,8 @@ public:
 private:
     async_result< std::vector< QuorumLsnResponse > > poll(uint64_t term, bool is_login) {
         // leader_raft_term stays 0: homestore::repl_dev has no term accessor, so responders don't check it.
-        auto const request =
-            craft::peer::encode_get_rs_commit_lsn_req(craft::peer_ctx{.partition_id = partition_, .session_term = term},
-                                                      is_login);
+        auto const request = craft::peer::encode_get_rs_commit_lsn_req(
+            craft::peer_ctx{.partition_id = partition_, .session_term = term}, is_login);
         std::vector< sisl::async::task< std::optional< QuorumLsnResponse > > > calls;
         for (auto const& member : rpc_->others())
             calls.push_back(poll_one(member, request));
@@ -140,7 +138,7 @@ unique< CraftPeerFetcher > make_craft_peer_fetcher(unique< CraftGroupRpc > rpc, 
 }
 
 async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev, volume_id_t const& partition,
-                                                                 std::span< uint8_t const > request) {
+                                                               std::span< uint8_t const > request) {
     auto const req = craft::peer::decode_get_rs_commit_lsn_req(request);
     if (!req) {
         LOGW("peer poll refused: undecodable request ({})", static_cast< int >(req.error()));
@@ -153,10 +151,8 @@ async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev
     }
     auto const r = co_await dev.get_rs_commit_lsn(req->ctx.session_term, req->is_login);
     if (!r) co_return std::unexpected(r.error());
-    co_return craft::peer::encode_get_rs_commit_lsn_rsp(craft::poll_reply{.lsns = r->lsns,
-                                                                          .session_term = r->term,
-                                                                          .fence_term = r->fence_term,
-                                                                          .journal_floor = dev.reclaimed_upto()});
+    co_return craft::peer::encode_get_rs_commit_lsn_rsp(craft::poll_reply{
+        .lsns = r->lsns, .session_term = r->term, .fence_term = r->fence_term, .journal_floor = dev.reclaimed_upto()});
 }
 
 } // namespace homeblocks

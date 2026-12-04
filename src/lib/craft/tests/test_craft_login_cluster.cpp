@@ -102,7 +102,7 @@ public:
     ClusterRpc(MockCluster& cluster, uint32_t self) : cluster_{cluster}, self_{self} {}
     std::vector< craft::peer_id_t > others() const override;
     async_result< std::vector< uint8_t > > call(craft::peer_id_t to, std::string_view verb,
-                                                 std::vector< uint8_t > request) override;
+                                                std::vector< uint8_t > request) override;
 
 private:
     MockCluster& cluster_;
@@ -163,8 +163,8 @@ public:
     }
 
     Member& operator[](uint32_t i) { return members_[i]; }
-    bool fail_fetches{false}; // a pre-resolution broadcast gets no answer
-    bool fail_polls{false};   // a GetRSCommitLSN broadcast fails
+    bool fail_fetches{false};          // a pre-resolution broadcast gets no answer
+    bool fail_polls{false};            // a GetRSCommitLSN broadcast fails
     std::optional< uint32_t > garbled; // this member's replies over a ClusterRpc arrive truncated
     CraftReplDev& dev(uint32_t i) { return *members_[i].dev; }
 
@@ -285,7 +285,7 @@ std::vector< craft::peer_id_t > ClusterRpc::others() const {
 }
 
 async_result< std::vector< uint8_t > > ClusterRpc::call(craft::peer_id_t to, std::string_view verb,
-                                                         std::vector< uint8_t > request) {
+                                                        std::vector< uint8_t > request) {
     EXPECT_EQ(verb, craft::peer::k_get_rs_commit_lsn);
     for (uint32_t j = 0; j < k_members; ++j) {
         if (test_member_id(j) != to) continue;

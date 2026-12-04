@@ -30,7 +30,7 @@ public:
     virtual std::vector< craft::peer_id_t > others() const = 0;
     // The reply's payload, or an error if `to` didn't answer or refused.
     virtual async_result< std::vector< uint8_t > > call(craft::peer_id_t to, std::string_view verb,
-                                                         std::vector< uint8_t > request) = 0;
+                                                        std::vector< uint8_t > request) = 0;
 };
 
 // The channel over HomeStore's data RPC between the members of `rd`'s group; my_id is this member.
@@ -42,6 +42,6 @@ unique< CraftPeerFetcher > make_craft_peer_fetcher(unique< CraftGroupRpc > rpc, 
 
 // Answers a peer's encoded GetRSCommitLSN request from `dev`, the replica of `partition` here.
 async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev, volume_id_t const& partition,
-                                                                 std::span< uint8_t const > request);
+                                                               std::span< uint8_t const > request);
 
 } // namespace homeblocks

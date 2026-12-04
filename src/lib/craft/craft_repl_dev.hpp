@@ -1675,7 +1675,7 @@ private:
     // the device, so production's is owned here.
     unique< CraftPeerFetcher > owned_peer_fetcher_;
     CraftPeerFetcher* peer_fetcher_{nullptr};
-    uint32_t peer_fetch_timeout_ms_{5000};    // deadline for fetch_data; overridden via set_peer_fetch_timeout_ms()
+    uint32_t peer_fetch_timeout_ms_{5000}; // deadline for fetch_data; overridden via set_peer_fetch_timeout_ms()
     // The proposer every round uses: the one create() was given, which the device owns, or a test's
     // (set_raft_proposer). Null: nothing is proposed.
     unique< CraftRaftProposer > owned_raft_proposer_;
