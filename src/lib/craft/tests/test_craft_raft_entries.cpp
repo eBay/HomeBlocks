@@ -3515,6 +3515,62 @@ TEST_F(CraftRaftEntriesTest, AnInstallVoidsTheTailBeforeItFreesAndAWriteUnvoidsI
     EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{5})) << "the write's record is live";
 }
 
+// A write that replaced an install-voided record isn't acked until an image saying so is durable, and neither is a
+// duplicate of it: a restart in between would void the acked record again.
+TEST_F(CraftRaftEntriesTest, AWriteOverAVoidedSlotAcksOnlyOnceThatIsDurable) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5}, /*zeros=*/true);
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+
+    auto const write4 = [this] {
+        return homeblocks::detail::sync_get(
+            dev_->write(craft::client_hdr{.term = 0, .commit_lsn = -1, .all_committed_lsn = -1}, /*dlsn=*/4,
+                        /*addr=*/0, /*len=*/k_page_size, sisl::sg_list{}));
+    };
+    store->fail_persist = true;
+    EXPECT_FALSE(write4().has_value()) << "landed, but the image saying so isn't durable";
+    EXPECT_FALSE(write4().has_value()) << "a duplicate waits for the same save";
+    store->fail_persist = false;
+    auto const dup = write4();
+    ASSERT_TRUE(dup.has_value()) << dup.error().message();
+    EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{5}));
+}
+
+// A barrier whose save failed isn't taken as up by the next attempt: it saves it before anything is replaced or freed.
+TEST_F(CraftRaftEntriesTest, ABarrierWhoseSaveFailedIsSavedOnTheNextAttempt) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5}, /*zeros=*/true);
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::seconds{1}));
+    store->fail_persist = false;
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{4, 5}));
+}
+
+// A full install marks every slot up to its read gate missing, those past S too: catch-up fetches them, and reads open
+// once commit_lsn reaches the gate.
+TEST_F(CraftRaftEntriesTest, AFullInstallMarksTheSlotsUpToItsReadGateMissing) {
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/5, *p, /*control_only=*/false);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+    EXPECT_TRUE(dev_->is_missing(4));
+    EXPECT_TRUE(dev_->is_missing(5));
+}
+
 // A queued entry the snapshot covers still frees the slots it chose at commit (a Sync's voided ones here): truncate()
 // skips them, as they are Empty, so the install frees them once the image no longer holds the entry.
 TEST_F(CraftRaftEntriesTest, AnInstallFreesTheSlotsOfTheEntriesItCovers) {

@@ -2002,6 +2002,21 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         co_return std::unexpected(make_error_condition(std::errc::invalid_argument));
     }
 
+    // A duplicate of a write whose record replaced an install-voided one: the image saying so must be durable before
+    // the duplicate acks (the first write's own save may have failed, or still be running).
+    for (;;) {
+        bool save;
+        {
+            std::lock_guard lock{state_mu_};
+            save = unvoided_unsaved_.contains(dlsn);
+        }
+        if (!save) break;
+        if (auto r = co_await persist_state(); !r) {
+            LOGW("write not acked: dlsn={} is not durably out of the install-voided set: {}", dlsn,
+                 r.error().message());
+            co_return std::unexpected(r.error());
+        }
+    }
     {
         std::lock_guard lock{state_mu_};
         // state_.term is guarded by state_mu_ like the rest of state_ -- read it under the same lock
@@ -2034,6 +2049,12 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         }
         // Idempotent: slot already successfully written — return snapshot without a second write_slot call.
         if (dlsn <= state_.last_append_lsn && !missing_lsns_.contains(dlsn)) {
+            // Its record replaced an install-voided one, and no durable image says so yet (saved above, unless a write
+            // landed it since): not acked, or a restart could void what was acked. Retried.
+            if (unvoided_unsaved_.contains(dlsn)) {
+                LOGW("write not acked: dlsn={} is written, but not durably out of the install-voided set", dlsn);
+                co_return std::unexpected(make_error_condition(std::errc::operation_in_progress));
+            }
             LOGT("write idempotent: dlsn={} already written", dlsn);
             co_return craft::lsn_pair{state_.commit_lsn, state_.last_append_lsn};
         }
@@ -2166,6 +2187,7 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
             // Its record replaces one a snapshot install voided: live now, and acked only once the image says so,
             // or a restart would void it again.
             unvoided = durable_.install_voided.erase(dlsn) > 0;
+            if (unvoided) unvoided_unsaved_.insert(dlsn);
             // Locally readable ahead of commit() indexing it. Under state_mu_, so an Empty verdict either voids this
             // write above or retires this entry.
             populate_overlay(dlsn, static_cast< lba_t >(addr) / lba_size_, static_cast< uint32_t >(len / lba_size_),
@@ -4926,6 +4948,7 @@ async_status CraftReplDev::run_persist() {
         bool frontier_persisted = false;
         if (r) {
             std::lock_guard lk{state_mu_};
+            std::erase_if(unvoided_unsaved_, [&image](int64_t l) { return !image.install_voided.contains(l); });
             if (image.durable_commit_lsn > persisted_durable_commit_) {
                 persisted_durable_commit_ = image.durable_commit_lsn;
                 frontier_persisted = true;
@@ -5002,6 +5025,7 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         {
             std::lock_guard lk{state_mu_};
             catch_up_held_ = true;
+            install_barrier_durable_ = true; // read from the image
         }
         LOGW("restore_state: a snapshot install was in progress: the partition stays offline until it completes");
     }
@@ -5363,7 +5387,7 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
                 missing_lsns_.erase(slot->lsn);
                 // Live over an install-voided record. Persisted with the next image; a restart before that only
                 // fetches it again.
-                durable_.install_voided.erase(slot->lsn);
+                if (durable_.install_voided.erase(slot->lsn) > 0) unvoided_unsaved_.insert(slot->lsn);
                 // Record a slot filled above the frontier the way write() does (C2a).
                 for (int64_t gap = state_.last_append_lsn + 1; gap < slot->lsn; ++gap)
                     if (!empty_lsns_.contains(gap)) missing_lsns_.insert(gap);
@@ -5968,7 +5992,7 @@ async_result< bool > CraftReplDev::install_fetched_slot(JournalSlot& slot) {
             voided = empty_lsns_.contains(slot.lsn);
             if (!voided) {
                 missing_lsns_.erase(slot.lsn);
-                durable_.install_voided.erase(slot.lsn); // as in pre_resolve_slots
+                if (durable_.install_voided.erase(slot.lsn) > 0) unvoided_unsaved_.insert(slot.lsn); // as above
                 populate_overlay_from_slot(slot.lsn, slot, blkid);
             }
         }
@@ -6168,9 +6192,24 @@ bool CraftReplDev::snapshot_drained() {
 
 result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds timeout) {
     if (installing_.exchange(true)) {
-        std::lock_guard lk{state_mu_};
-        catch_up_held_ = true;         // a restart found one in progress: no runner started since (see restore_state())
-        return state_.last_append_lsn; // already up: a transfer restarted, or a restart found one in progress
+        bool durable;
+        int64_t p;
+        {
+            std::lock_guard lk{state_mu_};
+            catch_up_held_ = true; // a restart found one in progress: no runner started since (see restore_state())
+            durable = install_barrier_durable_;
+            p = state_.last_append_lsn; // already up: a transfer restarted, or a restart found one in progress
+        }
+        // The barrier's save failed when it went up: nothing may be replaced or freed before it is durable.
+        if (!durable) {
+            if (auto r = detail::sync_get(persist_state()); !r) {
+                LOGE("snapshot install: persisting the barrier failed again: {}", r.error().message());
+                return std::unexpected(r.error());
+            }
+            std::lock_guard lk{state_mu_};
+            install_barrier_durable_ = true;
+        }
+        return p;
     }
     {
         std::lock_guard lk{apply_mu_};
@@ -6229,6 +6268,7 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
     }
     {
         std::lock_guard lk{state_mu_};
+        install_barrier_durable_ = true;
         persisted_durable_commit_ = std::max(persisted_durable_commit_, own_commit);
         last_checkpoint_lsn_ = std::max(last_checkpoint_lsn_, own_commit);
     }
@@ -6339,8 +6379,11 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         std::lock_guard al{apply_mu_};
         std::lock_guard sl{state_mu_};
         commit = control_only ? own_commit : t.data_watermark;
-        last_append = control_only ? std::max({p, t.sync_watermark, own_commit}) : std::max(commit, t.sync_watermark);
         gate = control_only ? p : std::max(w_hi, p);
+        // Up to the read gate at least: every slot above commit_lsn up to it is missing, so catch-up fetches it (its
+        // target is last_append_lsn) and reads open once commit_lsn reaches the gate. Stopping at max(W, S) would leave
+        // (S, W_hi] unknown here until a later Sync.
+        last_append = std::max({commit, t.sync_watermark, gate, control_only ? own_commit : int64_t{-1}});
         // The Empty verdicts: this member's at or below the new commit_lsn (indexed history), and the shipped ones,
         // which include the donor's at or below its W.
         std::erase_if(empty_lsns_, [commit](int64_t e) { return e > commit; });
@@ -6439,6 +6482,10 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         std::lock_guard lk{apply_mu_};
         apply_paused_ = false;
     }
+    {
+        std::lock_guard lk{state_mu_};
+        install_barrier_durable_ = false;
+    }
     installing_.store(false);
     resume_apply_if_queued();
     release_catch_up_hold(true);
@@ -6515,6 +6562,12 @@ void CraftReplDev::unpin_retain(int64_t raft_idx, uint32_t digest) {
     LOGI("retain: released the pin of the snapshot at raft lsn {}", raft_idx);
 }
 
+bool CraftReplDev::holds_retain_pin(int64_t raft_idx, uint32_t digest) {
+    std::lock_guard lk{state_mu_};
+    prune_retain_pins_locked();
+    return retain_pins_.contains({raft_idx, digest});
+}
+
 std::vector< CraftRetainPin > CraftReplDev::retain_pins() const {
     std::lock_guard lk{state_mu_};
     std::vector< CraftRetainPin > out;
@@ -6583,7 +6636,13 @@ async_result< bool > CraftReplDev::sources_hold_above(int64_t w, std::vector< cr
         if (std::max(reclaimed_upto_, reclaim_target_) > w) co_return false;
     }
     if (!peer_fetcher_) {
-        LOGW("retain: no peer plane here: only this member's journal is checked against W={}", w);
+        // Not failed closed, because without the peer plane (S9) the receiver fetches nothing above W from any source
+        // either: what a source reclaimed can't be missed, and the receiver's read gate stays shut until its commit
+        // reaches W_hi. Refusing would instead leave a member behind the RAFT compaction with no way to catch up its
+        // log. The sources are checked once the plane is wired, before the receiver can fetch from them.
+        LOGW("retain: no peer plane here: {} journal source(s) not checked against W={}; the receiver fetches nothing "
+             "above it until the plane is wired",
+             sources.size(), w);
         co_return true;
     }
     // Each source must answer a fetch of w + 1: fetch_data refuses a slot reclaimed, or being reclaimed, outright, an

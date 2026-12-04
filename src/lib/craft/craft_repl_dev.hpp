@@ -956,6 +956,9 @@ public:
     void pin_retain(int64_t raft_idx, uint32_t digest, int64_t w);
     void unpin_retain(int64_t raft_idx, uint32_t digest);
     std::vector< CraftRetainPin > retain_pins() const;
+    // Whether the pin of the snapshot {raft_idx, digest} still holds, after dropping the pins past their age or slot
+    // cap: a donor serves the snapshot only while it does.
+    bool holds_retain_pin(int64_t raft_idx, uint32_t digest);
     // The leader's side of the round (resync.md 4.8): propose RetainFrom / ReleaseRetain through the group.
     async_status propose_retain(int64_t raft_idx, uint32_t digest, int64_t w);
     async_status propose_release_retain(int64_t raft_idx, uint32_t digest);
@@ -2009,6 +2012,12 @@ private:
     // The floor the running reclaim works to, reclaimed_upto_ when none runs. A slot at or below it is treated as
     // reclaimed already, because a pin can't stop a reclaim that captured its floor before the pin came.
     int64_t reclaim_target_{-1};
+    // The dLSNs a write or fill took out of durable_.install_voided since the last image that holds that: a write to
+    // one acks only once an image without it is durable, a duplicate of that write included (write()).
+    std::set< int64_t > unvoided_unsaved_;
+    // Whether the install barrier, with its voided records, is durable (begin_snapshot_install()). A restart that found
+    // one in progress restored it from the image.
+    bool install_barrier_durable_{false};
     bool reclaim_unsupported_{false}; // the backend said not_supported: stop asking
     bool reclaim_stopped_{false};     // stop(): no reclaim runs anymore
     // The slots committed Syncs void and free when they apply (from the commit, or the re-queue at a restart, until the

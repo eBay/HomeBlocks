@@ -308,6 +308,20 @@ TEST(CraftSnapshotReader, AnEmptyVolumeIsMetaThenTrailer) {
     EXPECT_TRUE(std::holds_alternative< snapshot_trailer >(objs.back()));
 }
 
+// A receiver that installed every region before a restart resumes at the trailer: a fresh reader (a restarted or new
+// donor) serves it after the metadata, not only after the last region.
+TEST(CraftSnapshotReader, AFreshReaderServesTheTrailerAsAResumeCursor) {
+    fake_volume v;
+    v.lbas = 32;
+    v.append_lsn = 9;
+    auto const meta = meta_for(v, 16); // regions 1 and 2, the trailer 3|0
+    snapshot_reader rd{meta, v, 64 * k_lba, k_seed};
+    ASSERT_EQ(rd.serve(id(0, 0)).st, snapshot_reader::status::ok);
+    auto const trailer = rd.serve(id(meta.region_count + 1, 0));
+    ASSERT_EQ(trailer.st, snapshot_reader::status::ok);
+    EXPECT_EQ(std::get< snapshot_trailer >(*decode(trailer.blob.data(), trailer.blob.size())).w_hi, 9);
+}
+
 TEST(CraftSnapshotReader, AResendRebuildsTheSameRange) {
     fake_volume v;
     v.lbas = 16;

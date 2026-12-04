@@ -192,6 +192,7 @@ constexpr homestore::csum_t k_craft_crc16_seed = 0x8005; // CraftReplDev's check
 // One transfer, held in nuraft's user_ctx from its first object until free_user_snp_ctx.
 struct snapshot_transfer {
     int64_t lsn;
+    uint32_t digest;    // with lsn, the transfer identity its RetainFrom pin is keyed by
     shared< void > pin; // the RetainFrom round (CraftGroupListener::pin_round), shared with its thread
     unique< craft_snapshot::snapshot_source > source; // declared before the reader, which reads through it
     craft_snapshot::snapshot_reader reader;
@@ -286,7 +287,8 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         // The receiver replays every slot above W from the members' journals: no object goes out before W is pinned
         // on every journal source and validated (resync.md 4.8). Until then nuraft asks again.
         if (dev->journal_reclaimed_upto() > meta.tuple.data_watermark) {
-            return refuse_snapshot(lsn, "this member's journal is reclaimed past its W");
+            ask_newer_snapshot(lsn); // this one can't be served again: one past the reclaim is
+            return refuse_snapshot(lsn, "this member's journal is reclaimed past its W; a newer snapshot is coming");
         }
         auto const round = start_pin_round(dev, lsn, meta.digest, meta.tuple.data_watermark);
         if (round->st.load() != pin_round::state::pinned) {
@@ -298,11 +300,23 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         auto source = CraftReplDev::make_snapshot_source(dev, meta.total_lbas);
         auto& src = *source;
         auto const batch_bytes = HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb) * k_mib;
+        auto const digest = meta.digest;
         t = new snapshot_transfer{
-            lsn, round, std::move(source),
+            lsn, digest, round, std::move(source),
             craft_snapshot::snapshot_reader{std::move(meta), src, batch_bytes, k_craft_crc16_seed}};
         slot = t;
         LOGI("group={}: serving the snapshot at raft lsn {}", boost::uuids::to_string(group_id_), lsn);
+    }
+    // Served only while its pin holds on this member: one dropped past its age or slot cap no longer keeps the sources'
+    // tail, which the receiver needs to open its read gate. The transfer ends, and so does this snapshot: a newer one
+    // is pinned and validated afresh.
+    if (auto const dev = craft_device(); !dev || !dev->holds_retain_pin(lsn, t->digest)) {
+        auto const round = std::static_pointer_cast< pin_round >(t->pin);
+        round->st.store(pin_round::state::failed); // refused from now on, by start_pin_round()
+        delete t;
+        slot = nullptr;
+        ask_newer_snapshot(lsn);
+        return refuse_snapshot(lsn, "its RetainFrom pin expired mid-transfer; a newer snapshot is coming");
     }
     auto reply = t->reader.serve(snp_obj->offset);
     using st = craft_snapshot::snapshot_reader::status;
@@ -330,6 +344,17 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
     }
     COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_read_errors, 1);
     return -1; // nuraft asks for the same object again
+}
+
+void CraftGroupListener::ask_newer_snapshot(int64_t lsn) {
+    // Once per snapshot: nuraft asks at every heartbeat.
+    for (auto asked = newer_snapshot_asked_.load(); asked < lsn;) {
+        if (!newer_snapshot_asked_.compare_exchange_weak(asked, lsn)) continue;
+        if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); rd) {
+            (*rd)->trigger_snapshot_creation((*rd)->get_last_commit_lsn(), false /* wait_for_commit */);
+        }
+        return;
+    }
 }
 
 void CraftGroupListener::free_user_snp_ctx(void*& user_snp_ctx) {

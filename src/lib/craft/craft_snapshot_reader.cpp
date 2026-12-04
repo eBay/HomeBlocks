@@ -40,7 +40,9 @@ bool snapshot_reader::accept(obj_id id) {
         ++resends_;
         return true;
     }
-    if (id == obj_id{}) return true;                                                     // from the start
+    if (id == obj_id{}) return true; // from the start
+    // The trailer: a receiver that installed every region before a restart (or a new leader) resumes there.
+    if (id == obj_id{.region = meta_.region_count + 1, .batch = 0}) return true;
     if (id.batch == 1 && id.region >= 1 && id.region <= meta_.region_count) return true; // (re)start a region
     auto const next = expected_next();
     return next && id == *next;

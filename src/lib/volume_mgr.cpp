@@ -971,6 +971,9 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
 
 status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
     auto const id = info.id;
+    // As on_create_volume_commit() does: parse_create_volume() checks only the encoding, and an unsupported geometry
+    // (a zero page size, say) must not reach the allocation below.
+    if (auto const valid = validate_craft_volume(info); !valid) return std::unexpected(valid.error());
     auto const guard = hold_off_shutdown();
     if (!guard) {
         LOGW("vol={}: HomeBlocks is shutting down, no replica created from the snapshot", boost::uuids::to_string(id));

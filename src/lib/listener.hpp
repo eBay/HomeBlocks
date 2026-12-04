@@ -154,6 +154,9 @@ private:
     std::vector< uint8_t > capture_snapshot_meta(int64_t lsn);
     // Refuses a transfer: counted, logged once (nuraft asks again at every heartbeat).
     int refuse_snapshot(int64_t lsn, char const* why);
+    // Asks nuraft for a snapshot newer than the one at lsn, which can't be served (once per lsn).
+    void ask_newer_snapshot(int64_t lsn);
+    std::atomic< int64_t > newer_snapshot_asked_{-1};
 
     HomeBlocksImpl* hb_;
     homestore::group_id_t group_id_;
