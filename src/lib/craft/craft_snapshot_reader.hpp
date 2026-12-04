@@ -36,6 +36,9 @@ public:
     virtual std::optional< std::vector< index_entry > > read_index(lba_t start, lba_t end) = 0;
     // Reads the contiguous run `blocks` into buf (blocks.blk_count() * lba_size() bytes). False on an IO error.
     virtual bool read_blocks(homestore::blk_id const& blocks, uint8_t* buf) = 0;
+    // Moves before any block the index referenced is freed. Unchanged across an index read and the block reads after
+    // it, no block read was freed and reused in between: a matching checksum alone doesn't prove that.
+    virtual uint64_t free_epoch() const { return 0; }
     virtual ~snapshot_source() = default;
 };
 

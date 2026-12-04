@@ -71,7 +71,17 @@ snapshot_reader::reply snapshot_reader::serve(uint64_t raw) {
         starts_.clear();
         return reply{.st = status::bad_cursor};
     }
-    auto batch = build_batch(id->region, id->batch);
+    // Built again if a block was freed meanwhile (source_.free_epoch()): one the index pointed to may hold another
+    // LBA's bytes by now, whatever its checksum says.
+    std::optional< region_batch > batch;
+    for (int attempt = 0; attempt < k_reread_attempts && !batch; ++attempt) {
+        auto const epoch = source_.free_epoch();
+        batch = build_batch(id->region, id->batch);
+        if (batch && source_.free_epoch() != epoch) {
+            ++checksum_retries_;
+            batch.reset();
+        }
+    }
     if (!batch) return reply{.st = status::error}; // cursor kept: the same id is asked again
     cur_ = id;
     cur_last_in_region_ = batch->last_in_region;

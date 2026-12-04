@@ -2410,6 +2410,8 @@ void CraftReplDev::keep_replay_owned(int64_t lsn, std::vector< homestore::blk_id
 }
 
 async_status CraftReplDev::free_blocks(int64_t lsn, std::vector< homestore::blk_id > blocks) {
+    // Before the frees: a snapshot read that sees the epoch unchanged after its block reads read none of these.
+    if (!blocks.empty()) blocks_freed_epoch_.fetch_add(1, std::memory_order_acq_rel);
     for (auto const& blk : blocks) {
         if (auto fr = co_await journal_->free_data(homestore::multi_blk_id{blk}); !fr)
             LOGE("free_data failed reclaiming blk={} lsn={}: {}", blk.to_string(), lsn, fr.error().message());
@@ -4581,12 +4583,13 @@ struct DurableHeaderV5 : DurableHeaderV4 {
 struct DurableHeader : DurableHeaderV5 {
     int64_t journal_floor;
     int64_t read_gate;
+    int64_t install_p;
     uint32_t n_voided;
     uint32_t n_pins;
 };
 static_assert(sizeof(DurableHeaderV4) == sizeof(DurableHeaderV3) + 2 * sizeof(uint64_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV5) == sizeof(DurableHeaderV4) + sizeof(uint64_t), "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV5) + 2 * sizeof(int64_t) + 2 * sizeof(uint32_t),
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV5) + 3 * sizeof(int64_t) + 2 * sizeof(uint32_t),
               "the image header is packed");
 struct PinRecord {
     int64_t raft_idx;
@@ -4634,6 +4637,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.logged_out_term = s.logged_out_term;
     h.journal_floor = s.journal_floor;
     h.read_gate = s.read_gate;
+    h.install_p = s.install_p;
     h.n_voided = static_cast< uint32_t >(s.install_voided.size());
     h.n_pins = static_cast< uint32_t >(s.retain_pins.size());
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
@@ -4684,6 +4688,7 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     if (h.magic != k_durable_magic) return std::nullopt;
     h.journal_floor = -1; // no install ever: the log store's floor alone, no read gate, nothing voided
     h.read_gate = -1;
+    h.install_p = -1;
     h.n_voided = 0;
     h.n_pins = 0;
     size_t hsize;
@@ -4711,7 +4716,8 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                         .aborted_upto = h.aborted_upto,
                         .logged_out_term = h.logged_out_term,
                         .journal_floor = h.journal_floor,
-                        .read_gate = h.read_gate};
+                        .read_gate = h.read_gate,
+                        .install_p = h.install_p};
     int64_t prev = -1;
     for (uint32_t i = 0; i < h.n_empty; ++i) {
         int64_t lsn;
@@ -6125,6 +6131,7 @@ public:
     bool read_blocks(homestore::blk_id const& blocks, uint8_t* buf) override {
         return dev_->snapshot_read_blocks(blocks, buf);
     }
+    uint64_t free_epoch() const override { return dev_->blocks_freed_epoch(); }
 
 private:
     shared< CraftReplDev > dev_;
@@ -6198,7 +6205,9 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
             std::lock_guard lk{state_mu_};
             catch_up_held_ = true; // a restart found one in progress: no runner started since (see restore_state())
             durable = install_barrier_durable_;
-            p = state_.last_append_lsn; // already up: a transfer restarted, or a restart found one in progress
+            // Already up: a transfer restarted, or a restart found one in progress. P is the one saved with the
+            // barrier, because a restart trimmed the tail to the durable commit since.
+            p = durable_.install_p >= 0 ? durable_.install_p : state_.last_append_lsn;
         }
         // The barrier's save failed when it went up: nothing may be replaced or freed before it is durable.
         if (!durable) {
@@ -6254,6 +6263,7 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
         p = state_.last_append_lsn;
         own_commit = state_.commit_lsn;
         durable_.read_gate = k_install_in_progress;
+        durable_.install_p = p;
         durable_.durable_commit_lsn = std::max(durable_.durable_commit_lsn, own_commit);
         // Every record above it is dropped by the install (its blocks freed by truncate()), and a restart must not
         // read one as live: voided before anything is freed. A missing slot has no record of its own here (one a
@@ -6380,10 +6390,11 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         std::lock_guard sl{state_mu_};
         commit = control_only ? own_commit : t.data_watermark;
         gate = control_only ? p : std::max(w_hi, p);
-        // Up to the read gate at least: every slot above commit_lsn up to it is missing, so catch-up fetches it (its
-        // target is last_append_lsn) and reads open once commit_lsn reaches the gate. Stopping at max(W, S) would leave
-        // (S, W_hi] unknown here until a later Sync.
-        last_append = std::max({commit, t.sync_watermark, gate, control_only ? own_commit : int64_t{-1}});
+        // A full install's tail stops at S, not at the read gate: catch-up fetches a slot only below a committed Sync's
+        // watermark, because a login can't drop one there (the runner relies on it). (S, W_hi] isn't certified anywhere
+        // yet; the Sync or login that certifies it marks it missing then, and reads here stay refused until commit_lsn
+        // reaches the gate. A control-only install keeps this member's own tail, P.
+        last_append = control_only ? std::max({p, t.sync_watermark, own_commit}) : std::max(commit, t.sync_watermark);
         // The Empty verdicts: this member's at or below the new commit_lsn (indexed history), and the shipped ones,
         // which include the donor's at or below its W.
         std::erase_if(empty_lsns_, [commit](int64_t e) { return e > commit; });
@@ -6431,6 +6442,7 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         durable_.last_applied_raft_idx = std::max(durable_.last_applied_raft_idx, meta.raft_idx);
         durable_.journal_floor = commit;
         durable_.read_gate = gate;
+        durable_.install_p = -1;
         // The voided records at or below the new commit_lsn are ones recovery no longer reads; those above stay voided
         // until a write or fill replaces them.
         durable_.install_voided.erase(durable_.install_voided.begin(), durable_.install_voided.upper_bound(commit));

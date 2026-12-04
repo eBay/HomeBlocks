@@ -186,10 +186,13 @@ struct fake_volume : snapshot_source {
     int block_reads{0};
     bool fail_reads{false};
     std::function< void() > before_read{};
+    uint64_t epoch{0};
+    int frees_during_reads{0}; // block reads that see a free happen, one each
 
     uint32_t lba_size() const override { return k_lba; }
     uint64_t total_lbas() const override { return lbas; }
     int64_t last_append_lsn() const override { return append_lsn; }
+    uint64_t free_epoch() const override { return epoch; }
     std::optional< std::vector< index_entry > > read_index(lba_t start, lba_t end) override {
         std::vector< index_entry > out;
         for (auto it = index.lower_bound(start); it != index.end() && it->first < end; ++it)
@@ -200,6 +203,10 @@ struct fake_volume : snapshot_source {
         ++block_reads;
         if (fail_reads) return false;
         if (auto hook = std::exchange(before_read, nullptr)) hook();
+        if (frees_during_reads > 0) {
+            --frees_during_reads;
+            ++epoch;
+        }
         for (homestore::blk_count_t i = 0; i < b.blk_count(); ++i) {
             auto const& blk = blocks.at(b.blk_num() + i);
             std::copy(blk.begin(), blk.end(), buf + i * k_lba);
@@ -320,6 +327,28 @@ TEST(CraftSnapshotReader, AFreshReaderServesTheTrailerAsAResumeCursor) {
     auto const trailer = rd.serve(id(meta.region_count + 1, 0));
     ASSERT_EQ(trailer.st, snapshot_reader::status::ok);
     EXPECT_EQ(std::get< snapshot_trailer >(*decode(trailer.blob.data(), trailer.blob.size())).w_hi, 9);
+}
+
+// A block freed between the index read and the block reads may hold another LBA's bytes with a matching checksum:
+// the batch is built again, and given up (asked again) if frees keep coming.
+TEST(CraftSnapshotReader, ABatchReadAcrossABlockFreeIsBuiltAgain) {
+    fake_volume v;
+    v.lbas = 16;
+    v.write(1, 0xaa);
+    auto const meta = meta_for(v, 16);
+    {
+        snapshot_reader rd{meta, v, 64 * k_lba, k_seed};
+        ASSERT_EQ(rd.serve(id(0, 0)).st, snapshot_reader::status::ok);
+        v.frees_during_reads = 1;
+        EXPECT_EQ(rd.serve(id(1, 1)).st, snapshot_reader::status::ok);
+        EXPECT_EQ(rd.checksum_retries(), 1u);
+    }
+    {
+        snapshot_reader rd{meta, v, 64 * k_lba, k_seed};
+        ASSERT_EQ(rd.serve(id(0, 0)).st, snapshot_reader::status::ok);
+        v.frees_during_reads = 100;
+        EXPECT_EQ(rd.serve(id(1, 1)).st, snapshot_reader::status::error);
+    }
 }
 
 TEST(CraftSnapshotReader, AResendRebuildsTheSameRange) {

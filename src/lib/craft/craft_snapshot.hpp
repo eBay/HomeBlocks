@@ -159,7 +159,7 @@ std::optional< snapshot_object > decode(uint8_t const* buf, size_t len);
 #pragma pack(push, 1)
 struct snapshot_receive_sb_t {
     static constexpr uint64_t k_magic = 0x5643'5250'4e53'4643ull; // "CFSNPRCV" little-endian
-    static constexpr uint32_t k_version = 1;
+    static constexpr uint32_t k_version = 2;                      // 2: the donor (never released with 1)
 
     uint64_t magic{k_magic};
     uint32_t version{k_version};
@@ -170,6 +170,9 @@ struct snapshot_receive_sb_t {
     uint64_t next_region{1}; // regions before it are installed and durable
     uint8_t control_only{0};
     uint8_t completed{0}; // completion is durable; apply_snapshot is still to come
+    // The member that served the installed regions. Regions are fuzzy (newer than W, up to the donor's tail as each
+    // was read), and the trailer's W_hi bounds them only for its own donor: a transfer resumes only from it.
+    boost::uuids::uuid donor{};
     uint32_t meta_len{0};
 };
 #pragma pack(pop)

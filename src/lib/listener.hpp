@@ -15,6 +15,7 @@
  *********************************************************************************/
 #pragma once
 
+#include <limits>
 #include <map>
 #include <homestore/replication/repl_dev.hpp>
 #include "homeblks_impl.hpp"
@@ -154,9 +155,12 @@ private:
     std::vector< uint8_t > capture_snapshot_meta(int64_t lsn);
     // Refuses a transfer: counted, logged once (nuraft asks again at every heartbeat).
     int refuse_snapshot(int64_t lsn, char const* why);
-    // Asks nuraft for a snapshot newer than the one at lsn, which can't be served (once per lsn).
-    void ask_newer_snapshot(int64_t lsn);
+    // Asks nuraft for a snapshot newer than the one at lsn {digest}, which can't be served. nuraft takes one only past
+    // the last snapshot, so with nothing committed past lsn the snapshot's pin is released first, which commits an
+    // entry past it. Once per lsn; a release that fails is asked again at the next request.
+    void ask_newer_snapshot(int64_t lsn, uint32_t digest);
     std::atomic< int64_t > newer_snapshot_asked_{-1};
+    shared< std::atomic< int64_t > > newer_snapshot_releasing_{std::make_shared< std::atomic< int64_t > >(-1)};
 
     HomeBlocksImpl* hb_;
     homestore::group_id_t group_id_;
@@ -177,7 +181,10 @@ private:
     struct pin_round {
         enum class state : uint8_t { pinning, pinned, failed };
         std::atomic< state > st{state::pinning};
-        std::atomic< int64_t > w_hi{-1}; // the transfer's W_hi, once its last object was served
+        // The transfer's W_hi, once its last object was served. -1 is a valid one (a volume never written), so the
+        // transfer still running is told apart by a value no watermark takes.
+        static constexpr int64_t k_unsent = std::numeric_limits< int64_t >::min();
+        std::atomic< int64_t > w_hi{k_unsent};
     };
     // Shared with the rounds' threads, which can outlive this listener (a group destroyed mid-round).
     struct pin_registry {

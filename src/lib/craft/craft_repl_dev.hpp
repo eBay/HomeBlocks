@@ -500,6 +500,9 @@ struct CraftDurableState {
     // dropped it), whatever the log store reports. read_gate: reads are refused until commit_lsn reaches it.
     int64_t journal_floor{-1};
     int64_t read_gate{-1};
+    // While an install is in progress: this member's last_append_lsn when its barrier went up (P), saved with the
+    // barrier, because a restart before the receive record is saved would otherwise take P from the trimmed tail.
+    int64_t install_p{-1};
     // The dLSNs whose journal records a snapshot install drops: the records stay on disk, their blocks freed, so
     // recovery treats each as missing (CraftReplDev::voided_by_install_locked()). Persisted when the install barrier
     // goes up, before anything is freed. A write or fill that lands on one takes it out, since its record is live.
@@ -1011,6 +1014,8 @@ public:
 
     // What CraftReplDevSnapshotSource reads (see make_snapshot_source()).
     int64_t snapshot_last_append_lsn() const;
+    // snapshot_source::free_epoch(): moves before free_blocks() frees anything.
+    uint64_t blocks_freed_epoch() const { return blocks_freed_epoch_.load(std::memory_order_acquire); }
     std::optional< std::vector< craft_snapshot::index_entry > > snapshot_read_index(lba_t start, lba_t end);
     bool snapshot_read_blocks(homestore::blk_id const& blocks, uint8_t* buf);
 
@@ -1961,6 +1966,7 @@ private:
     // Blocks an index write superseded, each with the slot that replaced it, until the durable commit frontier reaches
     // that slot. Lost on a crash: a bounded leak. Guarded by state_mu_.
     std::vector< std::pair< int64_t, homestore::blk_id > > deferred_frees_;
+    std::atomic< uint64_t > blocks_freed_epoch_{0};
 
     // ── snapshot install ──
     // Ops in progress, counted by admit_op(); installing_ refuses new ones. Both seq_cst: an op either sees the
