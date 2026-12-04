@@ -3618,6 +3618,21 @@ TEST_F(CraftRaftEntriesTest, ABarrierWhoseSaveFailedIsSavedOnTheNextAttempt) {
     EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{4, 5}));
 }
 
+// A replica created for an install has nothing to checkpoint or void: its barrier goes up in memory, before the
+// replica is published, and the install's begin saves it.
+TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedWhenItsInstallBegins) {
+    auto* store = with_store();
+    dev_->hold_new_replica_for_install();
+    EXPECT_TRUE(dev_->snapshot_installing());
+    EXPECT_FALSE(store->saved) << "in memory only";
+    dev_->hold_new_replica_for_install(); // a second hold changes nothing
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_TRUE(store->saved->install_voided.empty());
+}
+
 // A full install marks missing only up to S: catch-up fills a slot only below a committed Sync's watermark, where no
 // login can drop it. (S, W_hi] waits for the Sync or login that certifies it, and reads stay refused until then.
 TEST_F(CraftRaftEntriesTest, AFullInstallFetchesNothingAboveS) {

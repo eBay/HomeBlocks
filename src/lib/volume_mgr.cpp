@@ -474,6 +474,17 @@ HomeBlocksImpl::craft_snapshot_receive_record(volume_id_t const& group) {
     return craft_snapshot_receive{.hdr = *sb.get(), .meta = std::vector< uint8_t >(tail, tail + sb->meta_len)};
 }
 
+void HomeBlocksImpl::hold_pending_snapshot_install(volume_id_t const& group, CraftReplDev& dev) {
+    if (dev.snapshot_installing() || dev.is_faulted()) return;
+    auto const rec = craft_snapshot_receive_record(group);
+    if (!rec || rec->hdr.completed || rec->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending) {
+        return;
+    }
+    LOGW("vol={}: created for a snapshot install that hadn't begun: held behind the barrier until it does",
+         boost::uuids::to_string(group));
+    dev.hold_new_replica_for_install();
+}
+
 void HomeBlocksImpl::remove_craft_snapshot_receive(volume_id_t const& group) {
     std::lock_guard lk{craft_snapshot_mu_};
     if (auto it = craft_snapshot_recv_sbs_.find(group); it != craft_snapshot_recv_sbs_.end()) {
@@ -985,16 +996,13 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.insert(id);
     }
-    // The install barrier goes up before the replica is published: until then it's empty, and a client (or a restart)
-    // finding it would take it for the volume's data. If it can't go up here (its save failed), the receiver raises it
-    // before installing anything; the replica is empty meanwhile, as a member's is before its first entry.
-    auto st = create_craft_volume_local(std::move(info), [&id](volume& vol) {
-        auto* const dev = vol.craft_dev();
-        if (!dev) return;
-        if (auto p = dev->begin_snapshot_install(std::chrono::seconds{30}); !p) {
-            LOGW("vol={}: the install barrier didn't go up before publishing ({}): raised before the install",
-                 boost::uuids::to_string(id), p.error().message());
-        }
+    // The install barrier goes up before the replica is published: until then it's empty, and a client finding it
+    // would take it for the volume's data. In memory only, as nothing in the replica needs saving: the receiver saved
+    // its receive record, marked k_volume_pending, before the volume's first record, and a restart that finds both
+    // raises the barrier again before publishing the replica (hold_pending_snapshot_install()). The receiver's
+    // begin_snapshot_install() saves it.
+    auto st = create_craft_volume_local(std::move(info), [](volume& vol) {
+        if (auto* const dev = vol.craft_dev()) dev->hold_new_replica_for_install();
     });
     {
         auto lg = std::scoped_lock(vol_lock_);

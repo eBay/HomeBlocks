@@ -14,6 +14,7 @@
  *
  *********************************************************************************/
 #pragma once
+#include <functional>
 
 #include "hb_internal.hpp"
 #include <sisl/utility/obj_life_counter.hpp>
@@ -264,7 +265,10 @@ public:
     // CRAFT recovery: makes the CraftReplDev on the replayed journal, the state record and the index table installed at
     // load, recovers it, hands it the entries held meanwhile in log order, then publishes it. Returns recover()'s
     // outcome; on a failure the device is published faulted. `my_id`: as in make_craft_volume().
-    async_status reattach_craft_dev(shared< homestore::home_log_store > journal, peer_id_t my_id);
+    // before_publish runs on the recovered device under the lock that publishes it, so a check against a record loaded
+    // meanwhile (HomeBlocksImpl::hold_pending_snapshot_install()) sees either the device or the record.
+    async_status reattach_craft_dev(shared< homestore::home_log_store > journal, peer_id_t my_id,
+                                    std::function< void(CraftReplDev&) > const& before_publish = {});
     // CRAFT recovery: the device expected since the load won't come, as the journal never replayed (its log store is
     // missing): the partition is faulted for good, its state record marked so, and what is held for it dropped.
     void fault_unreplayed_craft();

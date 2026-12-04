@@ -164,10 +164,13 @@ struct snapshot_receive_sb_t {
     uint64_t magic{k_magic};
     uint32_t version{k_version};
     boost::uuids::uuid group_id{};
-    int64_t raft_idx{-1};    // L
-    int64_t p{-1};           // the receiver's last_append_lsn when the barrier went up
-    int64_t w_hi{-1};        // from the trailer, once received
-    uint64_t next_region{1}; // regions before it are installed and durable
+    int64_t raft_idx{-1}; // L
+    int64_t p{-1};        // the receiver's last_append_lsn when the barrier went up
+    int64_t w_hi{-1};     // from the trailer, once received
+    // Regions before it are installed and durable. k_volume_pending: the volume is being created for this install and
+    // its barrier isn't saved yet (HomeBlocksImpl::hold_pending_snapshot_install()).
+    static constexpr uint64_t k_volume_pending = 0;
+    uint64_t next_region{1};
     uint8_t control_only{0};
     uint8_t completed{0}; // completion is durable; apply_snapshot is still to come
     // The member that served the installed regions. Regions are fuzzy (newer than W, up to the donor's tail as each

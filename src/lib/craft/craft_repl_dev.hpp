@@ -988,6 +988,11 @@ public:
     // the drain doesn't finish in time. Raising it again while it is up (a transfer restarted) only returns the current
     // last_append_lsn.
     result< int64_t > begin_snapshot_install(std::chrono::milliseconds timeout);
+    // The barrier on a replica created for an install and not yet published, up in memory only, because it holds
+    // nothing to checkpoint or void. The receive record saved before the volume's first record is what makes it
+    // durable: a restart that finds that record raises it again here. begin_snapshot_install() then saves it. A no-op
+    // while one is up.
+    void hold_new_replica_for_install();
     // Installs one region batch: the volume over [start, end) becomes exactly the batch (requirement 2). Verifies the
     // data against its checksums, deletes the range's index entries (their blocks are freed by
     // release_snapshot_frees(), after the region's checkpoint), writes the data to new blocks, commits them and

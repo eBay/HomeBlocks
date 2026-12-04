@@ -554,6 +554,22 @@ void HomeBlocksImpl::on_init_complete() {
             return true;
         });
     }
+    // A replica created for an install whose barrier wasn't saved: one already reattached is held now, the others as
+    // they are published, which checks these records under the lock that publishes them.
+    {
+        std::vector< volume_id_t > pending;
+        {
+            std::lock_guard lk{craft_snapshot_mu_};
+            for (auto& [group, sb] : craft_snapshot_recv_sbs_)
+                if (sb->next_region == craft_snapshot::snapshot_receive_sb_t::k_volume_pending)
+                    pending.push_back(group);
+        }
+        for (auto const& group : pending) {
+            if (auto const vol = get_volume(group)) {
+                if (auto const dev = (*vol)->craft_dev_ref()) hold_pending_snapshot_install(group, *dev);
+            }
+        }
+    }
 
     // CRAFT groups' exposures, before the groups replay their logs onto them; a gone group's goes, as its snapshot's.
     homestore::hs()->meta_service().register_handler(
@@ -706,7 +722,9 @@ sisl::async::task< void > HomeBlocksImpl::reattach_craft_volume(volume_handle vo
     // than release the count, which would let a checkpoint cover them. Its restart recovers the partition again.
     status r;
     try {
-        r = co_await vol->reattach_craft_dev(std::move(journal), our_uuid());
+        r = co_await vol->reattach_craft_dev(std::move(journal), our_uuid(), [this, id = vol->id()](CraftReplDev& dev) {
+            hold_pending_snapshot_install(id, dev);
+        });
     } catch (std::exception const& e) {
         RELEASE_ASSERT(false, "CRAFT volume {}: its reattach threw: {}", vol->id_str(), e.what());
     } catch (...) { RELEASE_ASSERT(false, "CRAFT volume {}: its reattach threw", vol->id_str()); }

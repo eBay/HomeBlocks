@@ -309,6 +309,15 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
             ask_newer_snapshot(lsn, meta.digest); // this one can't be served again: one past the reclaim is
             return refuse_snapshot(lsn, "this member's journal is reclaimed past its W; a newer snapshot is coming");
         }
+        // The source reads the index, which holds only what this member applied: after a restart it can be below W
+        // until the entries the image held as pending apply again (their writes sit in the overlay meanwhile). Served
+        // before, a region would miss writes at or below W that the receiver then certifies and never fetches. Asked
+        // again until it gets there, before anything is pinned.
+        if (auto const commit = dev->commit_lsn(); commit < meta.tuple.data_watermark) {
+            LOGD("group={}: snapshot at raft lsn {} waits for the index to reach W={} (commit_lsn {})",
+                 boost::uuids::to_string(group_id_), lsn, meta.tuple.data_watermark, commit);
+            return -1;
+        }
         auto const round = start_pin_round(dev, lsn, meta.digest, meta.tuple.data_watermark);
         if (round->st.load() != pin_round::state::pinned) {
             if (round->st.load() == pin_round::state::failed) {
@@ -354,17 +363,25 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_objects_sent, 1);
         COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_bytes_sent, reply.blob.size());
         return 0;
-    case st::last:
+    case st::last: {
         snp_obj->is_last_obj = true;
         // The bound the trailer sent, not the tail now: the receiver's gate is that one.
+        // Transfers of one snapshot to several receivers share its round, so the release waits for the highest bound
+        // any of them was sent: a later trailer with a lower one doesn't lower it.
+        auto& round_w_hi = std::static_pointer_cast< pin_round >(t->pin)->w_hi;
+        auto raise = [&round_w_hi](int64_t v) {
+            auto cur = round_w_hi.load();
+            while (cur < v && !round_w_hi.compare_exchange_weak(cur, v)) {}
+        };
         if (auto const w_hi = t->reader.trailer_w_hi()) {
-            std::static_pointer_cast< pin_round >(t->pin)->w_hi.store(*w_hi);
+            raise(*w_hi);
         } else if (auto const dev = craft_device()) {
-            std::static_pointer_cast< pin_round >(t->pin)->w_hi.store(dev->snapshot_last_append_lsn());
+            raise(dev->snapshot_last_append_lsn());
         }
         LOGI("group={}: snapshot at raft lsn {} sent (resends {}, checksum retries {})",
              boost::uuids::to_string(group_id_), lsn, t->reader.resends(), t->reader.checksum_retries());
         return 0;
+    }
     case st::bad_cursor: // an empty object: the receiver asks for what it wants next again
         LOGW("group={}: snapshot object {:#x} out of order: reset", boost::uuids::to_string(group_id_),
              snp_obj->offset);
@@ -631,6 +648,11 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             // The volume is here, its device not yet published (a restart still recovering it): asked again.
             return;
         }
+        // The member serving it: the leader.
+        boost::uuids::uuid donor{};
+        if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); rd) {
+            donor = (*rd)->get_leader_id();
+        }
         if (!dev) {
             // No replica here: a learner, or a member that lost it. The snapshot compacted the CreateVolume entry away.
             auto info = parse_create_volume(sisl::blob{const_cast< uint8_t* >(meta.volume_def.data()),
@@ -639,6 +661,16 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 LOGE("group={}: the snapshot's volume definition doesn't parse", group);
                 return;
             }
+            // The install's intent, saved before the volume's first record: a restart that finds the volume finds this
+            // too, and holds the empty replica behind the barrier before publishing it
+            // (HomeBlocksImpl::hold_pending_snapshot_install()). begin_snapshot_install() below replaces it.
+            craft_snapshot::snapshot_receive_sb_t intent{};
+            intent.group_id = group_id_;
+            intent.raft_idx = lsn;
+            intent.donor = donor;
+            intent.next_region = craft_snapshot::snapshot_receive_sb_t::k_volume_pending;
+            recv_ = receive_state{.hdr = intent, .meta = meta};
+            save_receive_state();
             if (auto r = hb_->create_craft_volume_from_snapshot(std::move(*info)); !r) {
                 LOGE("group={}: creating the volume for the snapshot failed: {}", group, r.error().message());
                 return;
@@ -648,15 +680,12 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             LOGI("group={}: volume created from the snapshot at raft lsn {}", group, lsn);
         }
         auto const regions = meta.region_count;
-        // The member serving it: the leader.
-        boost::uuids::uuid donor{};
-        if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); rd) {
-            donor = (*rd)->get_leader_id();
-        }
         // Resume (requirement 6): the same transfer continues after the cursor. The whole object 0 | 0 must match, not
         // only {L, digest}: the cursor is a region number, and a donor with another region geometry would make it
         // skip a range never installed. And the same donor: another one's trailer doesn't bound the regions installed.
+        // An intent (k_volume_pending) has installed nothing: the install begins below.
         if (recv_ && !recv_->hdr.completed && recv_->hdr.raft_idx == lsn && recv_->meta == meta &&
+            recv_->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending &&
             recv_->hdr.donor == donor && !donor.is_nil() && dev->snapshot_installing()) {
             snp_obj->offset = recv_->hdr.control_only ? craft_snapshot::LAST_OBJ_ID
                 : recv_->hdr.next_region <= regions   ? id_of(recv_->hdr.next_region, 1)

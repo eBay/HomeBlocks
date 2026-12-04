@@ -6204,6 +6204,21 @@ bool CraftReplDev::snapshot_drained() {
     return !reclaim_running_ && checkpoints_running_ == 0;
 }
 
+void CraftReplDev::hold_new_replica_for_install() {
+    if (installing_.exchange(true)) return;
+    {
+        std::lock_guard lk{apply_mu_};
+        apply_paused_ = true;
+    }
+    std::lock_guard lk{state_mu_};
+    catch_up_held_ = true;
+    // What begin_snapshot_install() saves, once it does: the barrier isn't durable until then.
+    durable_.read_gate = k_install_in_progress;
+    durable_.install_p = state_.last_append_lsn;
+    install_barrier_durable_ = false;
+    LOGI("snapshot install: barrier up on a new replica, saved when the install begins");
+}
+
 result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds timeout) {
     if (installing_.exchange(true)) {
         bool durable;

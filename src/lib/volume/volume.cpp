@@ -258,7 +258,8 @@ void volume::reopen_craft_journal(std::function< void(shared< homestore::home_lo
         });
 }
 
-async_status volume::reattach_craft_dev(shared< homestore::home_log_store > journal, peer_id_t my_id) {
+async_status volume::reattach_craft_dev(shared< homestore::home_log_store > journal, peer_id_t my_id,
+                                        std::function< void(CraftReplDev&) > const& before_publish) {
     // Counted in flight until the device is published: the volume's destroy, which removes the journal and the state
     // record the recovery reads, waits for it, or is seen here (as by a CRAFT op, see craft_api.cpp).
     vol_io_guard const guard{shared_from_this()};
@@ -278,6 +279,7 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
         {
             std::lock_guard lk{craft_hold_mu_};
             if (craft_held_.empty()) {
+                if (recovered && before_publish) before_publish(*dev);
                 craft_dev_expected_ = false;
                 craft_dev_ = dev;
                 break;

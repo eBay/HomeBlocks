@@ -342,6 +342,9 @@ public:
     };
     void save_craft_snapshot_receive(craft_snapshot_receive const& rec);
     std::optional< craft_snapshot_receive > craft_snapshot_receive_record(volume_id_t const& group);
+    // A replica created for a snapshot install whose barrier wasn't saved yet (a receive record with next_region
+    // k_volume_pending) is held behind the barrier: it is empty, and a client finding it would take it for the volume.
+    void hold_pending_snapshot_install(volume_id_t const& group, CraftReplDev& dev);
     void remove_craft_snapshot_receive(volume_id_t const& group);
     // CRAFT: creates a group's volume on this member from a snapshot's definition (a learner, or a member that lost
     // it): what applying the CreateVolume entry would have done, which the snapshot compacted away.
