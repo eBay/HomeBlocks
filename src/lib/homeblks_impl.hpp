@@ -344,7 +344,12 @@ public:
     void remove_craft_snapshot_receive(volume_id_t const& group);
     // CRAFT: creates a group's volume on this member from a snapshot's definition (a learner, or a member that lost
     // it): what applying the CreateVolume entry would have done, which the snapshot compacted away.
-    status create_craft_volume_from_snapshot(volume_info&& info) { return create_craft_volume_local(std::move(info)); }
+    // Counted and bookkept as on_create_volume_commit() does, because a snapshot can arrive while HomeBlocks shuts
+    // down: refused once shutdown started, and shutdown waits for one already running.
+    status create_craft_volume_from_snapshot(volume_info&& info);
+    // Holds off shutdown while the returned handle lives (counted with the outstanding requests); null once shutdown
+    // started. For work that outlives the call that starts it, such as a leader's RetainFrom round.
+    shared< void > hold_off_shutdown();
     // CRAFT: the checkpoint step. Persists every CRAFT partition's durable state, with the RAFT entries it has not
     // applied yet; stops the process if one can't be.
     sisl::async::task< void > save_craft_states();

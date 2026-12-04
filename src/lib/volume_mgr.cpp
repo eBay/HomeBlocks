@@ -969,6 +969,38 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
     create_volume_ctx::complete(ctx, st);
 }
 
+status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
+    auto const id = info.id;
+    auto const guard = hold_off_shutdown();
+    if (!guard) {
+        LOGW("vol={}: HomeBlocks is shutting down, no replica created from the snapshot", boost::uuids::to_string(id));
+        return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+    }
+    // In flight like a create (see on_create_volume_commit()): until the replica is published, its group isn't one
+    // without a replica, and a create of the volume sent here waits.
+    {
+        auto lg = std::scoped_lock(vol_lock_);
+        creating_vols_.insert(id);
+    }
+    auto st = create_craft_volume_local(std::move(info));
+    {
+        auto lg = std::scoped_lock(vol_lock_);
+        creating_vols_.erase(creating_vols_.find(id));
+    }
+    on_craft_group_leader(id); // an election meanwhile was dropped
+    return st;
+}
+
+shared< void > HomeBlocksImpl::hold_off_shutdown() {
+    inc_ref();
+    // After the count, so a shutdown either waits for this hold or is seen here (as on_create_volume_commit()).
+    if (is_shutting_down()) {
+        dec_ref();
+        return nullptr;
+    }
+    return shared< void >(this, [](HomeBlocksImpl* hb) { hb->dec_ref(); });
+}
+
 status HomeBlocksImpl::create_craft_volume_local(volume_info&& info) {
     auto const id_str = boost::uuids::to_string(info.id);
 #ifdef _PRERELEASE

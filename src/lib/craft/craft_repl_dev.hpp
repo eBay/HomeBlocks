@@ -500,6 +500,10 @@ struct CraftDurableState {
     // dropped it), whatever the log store reports. read_gate: reads are refused until commit_lsn reaches it.
     int64_t journal_floor{-1};
     int64_t read_gate{-1};
+    // The journal records an install dropped stay on disk: recovery treats one at or below install_void_upto, from
+    // session install_void_term or older, as missing (CraftReplDev::voided_by_install_locked()). -1 and 0: none.
+    int64_t install_void_upto{-1};
+    uint64_t install_void_term{0};
     // The RetainFrom pins held (version 5). A restart replays the log above the checkpoint, which pins again what it
     // still holds.
     std::vector< CraftRetainPin > retain_pins{};
@@ -955,10 +959,12 @@ public:
     // The leader's side of the round (resync.md 4.8): propose RetainFrom / ReleaseRetain through the group.
     async_status propose_retain(int64_t raft_idx, uint32_t digest, int64_t w);
     async_status propose_release_retain(int64_t raft_idx, uint32_t digest);
-    // Validation, after the pin is on every source: false if a member that answers a poll no longer holds slot w + 1
-    // (it reclaimed past w before it had the pin), or if this member's journal did. Without a peer fetcher (the peer
-    // plane, S9, not wired) only this member's journal is checked.
-    async_result< bool > sources_hold_above(int64_t w, uint32_t timeout_ms);
+    // Validation, after the pin is on every source: true only if this member's journal and every one of `sources`
+    // show they still hold slot w + 1, with no reclaim past w running either. A source that doesn't answer gives no
+    // evidence: false, as for one that reclaimed past w before it had the pin. Without a peer fetcher (the peer plane,
+    // S9, not wired) only this member's journal is checked.
+    async_result< bool > sources_hold_above(int64_t w, std::vector< craft::peer_id_t > const& sources,
+                                            uint32_t timeout_ms);
     // The members' watermarks, as a non-fencing poll reports them; empty without a peer fetcher.
     async_result< std::vector< QuorumLsnResponse > > poll_members(uint32_t timeout_ms);
     // ── snapshot install, the receiver's side (resync.md 4.9) ──
@@ -989,6 +995,8 @@ public:
     // Whether the install barrier is up (also after a restart that found one in progress).
     // Lifts catch_up_held_; after a completed install (`installed`), with a fresh budget and the new tail as target.
     void release_catch_up_hold(bool installed);
+    // A forced checkpoint for complete_snapshot_install(): checkpoint_trigger_ if wired, else HomeStore's.
+    status checkpoint_for_install();
     bool snapshot_installing() const { return installing_.load(std::memory_order_acquire); }
     // The read gate: reads are NOT_ELIGIBLE while commit_lsn is below it.
     int64_t read_gate() const {
@@ -1634,6 +1642,10 @@ private:
     // True if a committed login dropped slot lsn as written at term: the first one after term has a watermark below
     // lsn. That one is enough, as committed logins' watermarks never decrease (a login below a committed Sync's or an
     // earlier login's is rejected at commit). Caller holds state_mu_.
+    // At recovery: a journal record a snapshot install dropped (CraftDurableState::install_void_upto).
+    bool voided_by_install_locked(int64_t lsn, uint64_t term) const {
+        return lsn <= install_void_upto_ && term <= install_void_term_;
+    }
     bool dropped_by_login_locked(int64_t lsn, uint64_t term) const {
         auto const first_after = login_rs_.upper_bound(term);
         return first_after != login_rs_.end() && lsn > first_after->second;
@@ -1996,8 +2008,11 @@ private:
     int64_t reclaimed_upto_{-1};           // journal entries at or below this are gone
     int64_t persisted_durable_commit_{-1}; // durable_commit_lsn as last persisted: the floor's input
     bool reclaim_running_{false};          // a run_reclaim() is active
-    bool reclaim_unsupported_{false};      // the backend said not_supported: stop asking
-    bool reclaim_stopped_{false};          // stop(): no reclaim runs anymore
+    // The floor the running reclaim works to, reclaimed_upto_ when none runs. A slot at or below it is treated as
+    // reclaimed already, because a pin can't stop a reclaim that captured its floor before the pin came.
+    int64_t reclaim_target_{-1};
+    bool reclaim_unsupported_{false}; // the backend said not_supported: stop asking
+    bool reclaim_stopped_{false};     // stop(): no reclaim runs anymore
     // The slots committed Syncs void and free when they apply (from the commit, or the re-queue at a restart, until the
     // frees are done): the reclaim stays below them.
     std::multiset< int64_t > awaiting_free_;
@@ -2017,6 +2032,8 @@ private:
     // begin_snapshot_install() to the install's end: no runner starts, and a running one installs nothing more and
     // ends.
     bool catch_up_held_{false};
+    int64_t install_void_upto_{-1}; // guarded by state_mu_: restored from the image, see voided_by_install_locked()
+    uint64_t install_void_term_{0};
     // When the next pass is due, after one that made no progress; nullopt while none is pending. Kept outside the
     // runner, which ends while it waits, so a stop() has nothing to cancel.
     std::optional< std::chrono::steady_clock::time_point > catch_up_retry_at_;

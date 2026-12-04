@@ -345,7 +345,16 @@ shared< CraftGroupListener::pin_round > CraftGroupListener::start_pin_round(shar
     auto& slot = pins_->rounds[{lsn, digest}];
     if (slot) { return slot; } // in progress, pinned, or failed (refused until nuraft serves a newer snapshot)
     slot = std::make_shared< pin_round >();
-    std::thread{[hb = hb_, group = group_id_, pins = pins_, round = slot, dev, lsn, digest, w] {
+    // The thread holds off shutdown until it ends, because it uses HomeBlocks and the group's replica. It checks for
+    // shutdown at every wait and ends then, so shutdown's wait for it is short.
+    auto hold = hb_->hold_off_shutdown();
+    if (!hold) {
+        auto refused = std::exchange(slot, nullptr);
+        pins_->rounds.erase({lsn, digest}); // nothing pinned
+        refused->st.store(pin_round::state::failed);
+        return refused;
+    }
+    std::thread{[hb = hb_, hold = std::move(hold), group = group_id_, pins = pins_, round = slot, dev, lsn, digest, w] {
         run_pin_round(hb, group, pins, round, dev, lsn, digest, w);
     }}.detach();
     return slot;
@@ -397,25 +406,31 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
     // 2. Wait until every journal source has the entry. A member behind L is a snapshot recipient, not a source: it
     // couldn't take the pin before its install, and every durable slot is on another member as well.
     std::vector< homestore::replica_id_t > receivers;
+    std::vector< homestore::replica_id_t > sources;
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     for (;;) {
         receivers.clear();
+        sources.clear();
         bool all = true;
         for (auto const& p : rd->get_replication_status()) {
             if (p.id_ == me) continue;
             if (static_cast< int64_t >(p.replication_idx_) < lsn) {
                 receivers.push_back(p.id_);
-            } else if (static_cast< int64_t >(p.replication_idx_) < pin_idx) {
-                all = false;
+                continue;
             }
+            sources.push_back(p.id_);
+            if (static_cast< int64_t >(p.replication_idx_) < pin_idx) all = false;
         }
         if (all) break;
+        if (hb_->is_shutting_down()) return forget();
         if (std::chrono::steady_clock::now() >= deadline) return fail("a journal source didn't take the pin in time");
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
-    // 3. Validate, now that no source can reclaim past W any more.
-    auto const held = detail::sync_get(dev->sources_hold_above(w, 5000));
+    // 3. Validate, now that no source can reclaim past W any more: each source must show it still holds W + 1. One
+    // that doesn't answer gives no evidence, and fails the round as one that reclaimed past W does.
+    if (hb_->is_shutting_down()) return forget();
+    auto const held = detail::sync_get(dev->sources_hold_above(w, sources, 5000));
     if (!held || !*held) return fail("a journal source reclaimed past W before it had the pin");
     round->st.store(pin_round::state::pinned);
     LOGI("group={}: W={} pinned on every journal source for the snapshot at raft lsn {} ({} receiver(s))", group, w,
@@ -441,12 +456,13 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         auto const polled = detail::sync_get(dev->poll_members(5000));
         // Without a peer plane nothing reports the receivers' progress: the pin is held to its timeout.
         if (!polled || polled->empty()) continue;
-        bool caught_up = true;
-        for (auto const& resp : *polled) {
-            if (std::find(receivers.begin(), receivers.end(), resp.member) != receivers.end() &&
-                resp.reply.lsns.commit_lsn < w_hi)
-                caught_up = false;
-        }
+        // Every receiver must answer, committed past W_hi: the poll returns after a majority, and a receiver missing
+        // from it gives no evidence, so the pin stays.
+        auto const caught_up = std::all_of(receivers.begin(), receivers.end(), [&](auto const& id) {
+            return std::any_of(polled->begin(), polled->end(), [&](auto const& resp) {
+                return resp.member == id && resp.reply.lsns.commit_lsn >= w_hi;
+            });
+        });
         if (caught_up) return release();
     }
 }

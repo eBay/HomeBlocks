@@ -2987,6 +2987,8 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     s.logged_out_term = 3;
     s.journal_floor = 1;
     s.read_gate = 9;
+    s.install_void_upto = 12;
+    s.install_void_term = 3;
     auto const v6 = encode_durable_state(s);
     auto const d6 = decode_durable_state(v6.data(), v6.size());
     ASSERT_TRUE(d6);
@@ -2995,7 +2997,8 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
     constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
-    constexpr size_t k_v6_header = k_v5_header + 2 * sizeof(int64_t) + sizeof(uint32_t); // and the pins' count
+    // the install fields, the void marker and the pins' count
+    constexpr size_t k_v6_header = k_v5_header + 3 * sizeof(int64_t) + sizeof(uint64_t) + sizeof(uint32_t);
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
     auto const older = [&v6](size_t header, uint32_t version) {
         std::vector< uint8_t > img(v6.begin(), v6.begin() + header);
@@ -3010,6 +3013,8 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     auto expected = s;
     expected.journal_floor = -1;
     expected.read_gate = -1;
+    expected.install_void_upto = -1;
+    expected.install_void_term = 0;
     EXPECT_EQ(*d5, expected);
 
     auto const v4 = older(k_v4_header, 4); // no logout either
@@ -3431,6 +3436,47 @@ TEST_F(CraftRaftEntriesTest, RestartKeepsTheVerdictsAtOrBelowTheFrontier) {
                     /*addr=*/0, /*len=*/k_page_size, sisl::sg_list{}));
     ASSERT_FALSE(w.has_value());
     EXPECT_EQ(w.error(), make_error_condition(volume_error::EMPTY_SLOT));
+}
+
+// A snapshot install drops the journal logically: its records stay, their blocks freed. Recovery treats a record up to
+// the install's old tail, from its session or older, as missing rather than live, so the freed blocks aren't taken
+// back; one above that tail was written since and is live.
+TEST_F(CraftRaftEntriesTest, ARestartVoidsTheJournalRecordsAnInstallDropped) {
+    auto image = sample_state(); // frontier 1, session 3
+    image.install_void_upto = 2;
+    image.install_void_term = 3;
+    restart(image, page_slots({2, 3}));
+    ASSERT_FALSE(dev_->is_faulted());
+    EXPECT_TRUE(dev_->is_missing(2)) << "dropped by the install: fetched again, not trusted";
+    EXPECT_FALSE(dev_->is_missing(3)) << "above the install's old tail: written since";
+}
+
+// A restart in the middle of an install comes back behind the whole barrier: the entries the image holds stay queued,
+// because applying one would change the partly replaced index or journal.
+TEST_F(CraftRaftEntriesTest, ARestartDuringAnInstallAppliesNoQueuedEntry) {
+    auto image = sample_state(); // frontier 1, last applied raft index 9
+    image.read_gate = CraftReplDev::k_install_in_progress;
+    image.pending = {CraftPendingEntry{
+        .raft_idx = 10, .type = CraftEntryType::SyncRSCommitLSN, .rs_commit_lsn = 3, .client_token = 77, .term = 3}};
+    restart(image, page_slots({2, 3}));
+    ASSERT_FALSE(dev_->is_faulted());
+    EXPECT_TRUE(dev_->snapshot_installing());
+    EXPECT_EQ(dev_->commit_lsn(), 1) << "the queued Sync didn't apply";
+
+    (void)homeblocks::detail::sync_get(dev_->stop_apply()); // empties the queue for the teardown's invariant check
+}
+
+// A control-only install still checkpoints before it drops the journal prefix: this member's own commits up to its
+// commit_lsn may be newer than the last checkpoint, and nothing would replay them once the prefix is gone.
+TEST_F(CraftRaftEntriesTest, AControlOnlyInstallCheckpointsFirst) {
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(trigger_.call_count, 1);
+    EXPECT_TRUE(trigger_.last_force);
 }
 
 // The Sync watermark can be above the journal tail: the slots up to it were never received here.
@@ -4329,6 +4375,30 @@ TEST_F(CraftRaftEntriesTest, StopEndsTheJournalReclaim) {
 
     ASSERT_TRUE(keep_alive_with(*dev_, 10).has_value());
     EXPECT_EQ(journal_->reclaim_calls, 1) << "a reclaim ran after the stop";
+}
+
+// A pin can't stop a reclaim that captured its floor before the pin came: until that reclaim ends, its target counts as
+// reclaimed, both to this member's RetainFrom validation and to a fetch of a slot it will drop.
+TEST_F(CraftRaftEntriesTest, AReclaimRunningPastAPinFailsItsValidation) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    journal_->hold_reclaim = true;
+    ASSERT_TRUE(keep_alive_with(*dev_, 6).has_value()); // its reclaim to 6 waits at the gate
+    ASSERT_EQ(journal_->reclaim_calls, 1);
+
+    dev_->pin_retain(100 /* L */, 7 /* digest */, 2 /* W */);
+    auto const held = homeblocks::detail::sync_get(dev_->sources_hold_above(2, {}, 1000));
+    ASSERT_TRUE(held.has_value());
+    EXPECT_FALSE(*held) << "the running reclaim drops slot 3";
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({3})).has_value());
+
+    journal_->reclaim_gate.complete(true);
+    EXPECT_EQ(dev_->reclaimed_upto(), 6);
+    dev_->unpin_retain(100, 7);
 }
 
 // A partition faults with its reclaim floor raised and a checkpoint to retry: HomeBlocks' sweep neither reclaims its
