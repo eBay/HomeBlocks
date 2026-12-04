@@ -1015,7 +1015,8 @@ public:
     // The durable read_gate while an install is in progress.
     static constexpr int64_t k_install_in_progress = std::numeric_limits< int64_t >::max();
 
-    // What CraftReplDevSnapshotSource reads (see make_snapshot_source()).
+    // What CraftReplDevSnapshotSource reads (see make_snapshot_source()). The bound a snapshot's W_hi takes: the tail,
+    // or an unreached read gate above it.
     int64_t snapshot_last_append_lsn() const;
     // snapshot_source::free_epoch(): moves before free_blocks() frees anything.
     uint64_t blocks_freed_epoch() const { return blocks_freed_epoch_.load(std::memory_order_acquire); }

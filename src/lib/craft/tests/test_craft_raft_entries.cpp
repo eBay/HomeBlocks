@@ -3504,6 +3504,30 @@ TEST_F(CraftRaftEntriesTest, ALaterInstallKeepsAnUnreachedReadGate) {
     craft_snapshot::snapshot_meta meta{.raft_idx = 200, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
     ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
     EXPECT_EQ(dev_->read_gate(), 10);
+    EXPECT_EQ(dev_->snapshot_last_append_lsn(), 10) << "a snapshot served from here bounds its receiver by the gate";
+}
+
+// A completion whose save failed, retried, doesn't lower the gate an earlier install left: the retry finds it in
+// force, though the failed attempt took the floor out of memory.
+TEST_F(CraftRaftEntriesTest, ARetriedCompletionKeepsAnUnreachedReadGate) {
+    auto* store = with_store();
+    {
+        auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+        ASSERT_TRUE(p) << p.error().message();
+        craft_snapshot::snapshot_meta meta{
+            .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+        ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/10, *p, /*control_only=*/false));
+        ASSERT_EQ(dev_->read_gate(), 10);
+    }
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{.raft_idx = 200, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    store->fail_persist = false;
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_EQ(dev_->read_gate(), 10);
+    EXPECT_EQ(store->saved->read_gate, 10);
 }
 
 // The install barrier checkpoints as it goes up, a control-only install's too: this member's own commits up to its
@@ -3541,7 +3565,9 @@ TEST_F(CraftRaftEntriesTest, AnInstallVoidsTheTailBeforeItFreesAndAWriteUnvoidsI
     auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
     ASSERT_TRUE(st) << st.error().message();
     EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{4, 5})) << "above the commit: still voided";
-    EXPECT_TRUE(dev_->is_missing(4));
+    EXPECT_FALSE(dev_->is_missing(4)) << "above S: not certified, so not fetched";
+    EXPECT_EQ(dev_->last_append_lsn(), 3);
+    EXPECT_EQ(dev_->read_gate(), 5) << "P stays the gate";
 
     auto w = homeblocks::detail::sync_get(
         dev_->write(craft::client_hdr{.term = 0, .commit_lsn = -1, .all_committed_lsn = -1}, /*dlsn=*/4,

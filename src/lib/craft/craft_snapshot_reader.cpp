@@ -64,7 +64,8 @@ snapshot_reader::reply snapshot_reader::serve(uint64_t raw) {
     }
     if (id->region == regions + 1 && id->batch == 0) {
         cur_ = id;
-        return reply{.st = status::ok, .blob = encode(snapshot_trailer{.w_hi = source_.last_append_lsn()})};
+        trailer_w_hi_ = source_.last_append_lsn();
+        return reply{.st = status::ok, .blob = encode(snapshot_trailer{.w_hi = *trailer_w_hi_})};
     }
     if (id->region < 1 || id->region > regions || id->batch < 1) {
         cur_.reset();

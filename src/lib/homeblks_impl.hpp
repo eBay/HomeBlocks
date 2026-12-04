@@ -17,6 +17,7 @@
 #pragma once
 #include <atomic>
 #include <future>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -433,7 +434,8 @@ private:
     void update_vol_sb_cb(uint64_t volume_ordinal, const std::vector< chunk_num_t >& chunk_ids);
 
     // CRAFT: creates this member's replica of a volume a committed CreateVolume entry defines.
-    status create_craft_volume_local(volume_info&& info);
+    // before_publish runs on the new replica before callers can find it (see create_craft_volume_from_snapshot()).
+    status create_craft_volume_local(volume_info&& info, std::function< void(volume&) > const& before_publish = {});
 
     // CRAFT create_volume on the member that receives it. form_craft_volume blocks (group formation, then the wait
     // for CreateVolume), so it runs on a thread of its own, never on a reactor.

@@ -985,10 +985,24 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.insert(id);
     }
-    auto st = create_craft_volume_local(std::move(info));
+    // The install barrier goes up before the replica is published: until then it's empty, and a client (or a restart)
+    // finding it would take it for the volume's data. If it can't go up here (its save failed), the receiver raises it
+    // before installing anything; the replica is empty meanwhile, as a member's is before its first entry.
+    auto st = create_craft_volume_local(std::move(info), [&id](volume& vol) {
+        auto* const dev = vol.craft_dev();
+        if (!dev) return;
+        if (auto p = dev->begin_snapshot_install(std::chrono::seconds{30}); !p) {
+            LOGW("vol={}: the install barrier didn't go up before publishing ({}): raised before the install",
+                 boost::uuids::to_string(id), p.error().message());
+        }
+    });
     {
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.erase(creating_vols_.find(id));
+    }
+    // Announced as a create is, now that the install barrier guards it.
+    if (st) {
+        if (auto const vol = get_volume(id)) { notify_craft_volume_created(*vol); }
     }
     on_craft_group_leader(id); // an election meanwhile was dropped
     return st;
@@ -1004,7 +1018,8 @@ shared< void > HomeBlocksImpl::hold_off_shutdown() {
     return shared< void >(this, [](HomeBlocksImpl* hb) { hb->dec_ref(); });
 }
 
-status HomeBlocksImpl::create_craft_volume_local(volume_info&& info) {
+status HomeBlocksImpl::create_craft_volume_local(volume_info&& info,
+                                                 std::function< void(volume&) > const& before_publish) {
     auto const id_str = boost::uuids::to_string(info.id);
 #ifdef _PRERELEASE
     if (iomgr_flip::instance()->test_flip("craft_create_volume_apply_error")) {
@@ -1054,6 +1069,7 @@ status HomeBlocksImpl::create_craft_volume_local(volume_info&& info) {
         }
         return std::unexpected(volume_error::INTERNAL_ERROR);
     }
+    if (before_publish) before_publish(*vol);
     auto lg = std::scoped_lock(vol_lock_);
     vol_map_.emplace(vol->id(), vol);
     return ok();

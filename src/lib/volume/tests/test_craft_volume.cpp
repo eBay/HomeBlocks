@@ -952,7 +952,7 @@ TEST_F(CraftVolumeTest, AnOlderSnapshotInstallsControlOnly) {
     auto const st = dev->complete_snapshot_install(meta, -1, *p, true /* control_only */);
     ASSERT_TRUE(st) << st.error().message();
     EXPECT_EQ(dev->commit_lsn(), 3) << "certified data is never rolled back";
-    EXPECT_EQ(dev->last_append_lsn(), 5);
+    EXPECT_EQ(dev->last_append_lsn(), 3) << "slots 4 and 5 aren't certified: not fetched";
     EXPECT_EQ(dev->term(), 9u) << "the newer session, merged";
     EXPECT_EQ(dev->aborted_upto(), 8u) << "the abort the snapshot covers is final here too";
     EXPECT_EQ(dev->fence_term(), 10u) << "the unfinished login's fence: its outcome follows L in the log";

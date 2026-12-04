@@ -6150,7 +6150,10 @@ unique< craft_snapshot::snapshot_source > CraftReplDev::make_snapshot_source(sha
 
 int64_t CraftReplDev::snapshot_last_append_lsn() const {
     std::lock_guard lk{state_mu_};
-    return state_.last_append_lsn;
+    // A gate an install left unreached bounds data this replica holds above its tail (fuzzy regions), so a snapshot
+    // served from here bounds its receiver's reads by it too.
+    auto const gate = read_gate_ != k_install_in_progress ? read_gate_ : int64_t{-1};
+    return std::max(state_.last_append_lsn, gate);
 }
 
 std::optional< std::vector< craft_snapshot::index_entry > > CraftReplDev::snapshot_read_index(lba_t start, lba_t end) {
@@ -6398,12 +6401,16 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         std::lock_guard al{apply_mu_};
         std::lock_guard sl{state_mu_};
         commit = control_only ? own_commit : t.data_watermark;
-        gate = std::max(control_only ? p : std::max(w_hi, p), durable_.install_gate_floor);
+        // Never below a gate already in force: one an earlier install left unreached (the floor, saved with the
+        // barrier), or this one's own from a completion whose save failed and is being retried.
+        gate = std::max({control_only ? p : std::max(w_hi, p), durable_.install_gate_floor,
+                         read_gate_ != k_install_in_progress ? read_gate_ : int64_t{-1}});
         // A full install's tail stops at S, not at the read gate: catch-up fetches a slot only below a committed Sync's
         // watermark, because a login can't drop one there (the runner relies on it). (S, W_hi] isn't certified anywhere
         // yet; the Sync or login that certifies it marks it missing then, and reads here stay refused until commit_lsn
-        // reaches the gate. A control-only install keeps this member's own tail, P.
-        last_append = control_only ? std::max({p, t.sync_watermark, own_commit}) : std::max(commit, t.sync_watermark);
+        // reaches the gate. A control-only install's too: its own slots above S (up to P) were acked here but aren't
+        // certified, so they stay out of catch-up, and P stays the read gate.
+        last_append = std::max(commit, t.sync_watermark);
         // The Empty verdicts: this member's at or below the new commit_lsn (indexed history), and the shipped ones,
         // which include the donor's at or below its W.
         std::erase_if(empty_lsns_, [commit](int64_t e) { return e > commit; });

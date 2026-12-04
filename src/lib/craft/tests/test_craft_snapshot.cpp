@@ -327,6 +327,8 @@ TEST(CraftSnapshotReader, AFreshReaderServesTheTrailerAsAResumeCursor) {
     auto const trailer = rd.serve(id(meta.region_count + 1, 0));
     ASSERT_EQ(trailer.st, snapshot_reader::status::ok);
     EXPECT_EQ(std::get< snapshot_trailer >(*decode(trailer.blob.data(), trailer.blob.size())).w_hi, 9);
+    v.append_lsn = 100; // a write after the trailer went out
+    EXPECT_EQ(rd.trailer_w_hi(), 9) << "the bound sent, not the tail now";
 }
 
 // A block freed between the index read and the block reads may hold another LBA's bytes with a matching checksum:

@@ -356,7 +356,10 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         return 0;
     case st::last:
         snp_obj->is_last_obj = true;
-        if (auto const dev = craft_device()) {
+        // The bound the trailer sent, not the tail now: the receiver's gate is that one.
+        if (auto const w_hi = t->reader.trailer_w_hi()) {
+            std::static_pointer_cast< pin_round >(t->pin)->w_hi.store(*w_hi);
+        } else if (auto const dev = craft_device()) {
             std::static_pointer_cast< pin_round >(t->pin)->w_hi.store(dev->snapshot_last_append_lsn());
         }
         LOGI("group={}: snapshot at raft lsn {} sent (resends {}, checksum retries {})",
@@ -609,7 +612,9 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                std::chrono::steady_clock::now() < until) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        (void)complete_receive(lsn);
+        // Saved now, not in apply_snapshot(): nuraft compacts its log through L before it calls that, and a restart in
+        // between must find the snapshot context.
+        if (complete_receive(lsn)) { record_installed_snapshot(context); }
         return;
     }
 
@@ -716,7 +721,9 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             return;
         }
         // Region boundary: the new index durable first, then the blocks it replaced freed, then the cursor.
-        if (!detail::sync_get(homestore::cp_mgr().trigger_cp_flush(true))) {
+        // Through the device's trigger, which waits out HomeStore's initialization (a resumed install may get here
+        // before it ends).
+        if (!dev->checkpoint_for_install()) {
             LOGW("group={}: checkpoint at the end of region {} failed: the region is asked again", group, b.region);
             snp_obj->offset = id_of(b.region, 1);
             return;
@@ -732,6 +739,16 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
     recv_->hdr.w_hi = t.w_hi;
     save_receive_state();
     snp_obj->offset = craft_snapshot::LAST_OBJ_ID;
+}
+
+void CraftGroupListener::record_installed_snapshot(std::shared_ptr< homestore::snapshot_context > const& context) {
+    // The group's last snapshot now, kept in its record as create_snapshot keeps one: nuraft needs it after a restart.
+    // Without its tuple: this member installed it, but didn't capture it at L, so it serves only the next one it takes.
+    std::lock_guard lk{snapshot_mu_};
+    if (auto const last = last_snapshot_locked(); !last || context->get_lsn() > last->get_lsn()) {
+        hb_->save_craft_snapshot(group_id_, *context, {});
+        last_snapshot_ = context;
+    }
 }
 
 bool CraftGroupListener::complete_receive(int64_t lsn) {
@@ -768,16 +785,7 @@ bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_con
         LOGE("group={}: the RAFT snapshot up to lsn {} isn't installed here", boost::uuids::to_string(group_id_), lsn);
         return false;
     }
-    {
-        // The group's last snapshot now, kept in its record as create_snapshot keeps one: nuraft needs it after a
-        // restart. Without its tuple: this member installed it, but didn't capture it at L, so it serves only the next
-        // one it takes.
-        std::lock_guard lk{snapshot_mu_};
-        if (auto const last = last_snapshot_locked(); !last || lsn > last->get_lsn()) {
-            hb_->save_craft_snapshot(group_id_, *context, {});
-            last_snapshot_ = context;
-        }
-    }
+    record_installed_snapshot(context);
     hb_->remove_craft_snapshot_receive(group_id_);
     recv_.reset();
     LOGI("group={}: RAFT snapshot up to lsn {} applied", boost::uuids::to_string(group_id_), lsn);

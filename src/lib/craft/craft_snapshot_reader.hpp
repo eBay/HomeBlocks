@@ -66,6 +66,8 @@ public:
     // Counters, for metrics and tests.
     uint64_t resends() const { return resends_; }
     uint64_t checksum_retries() const { return checksum_retries_; }
+    // The W_hi the trailer carried, once it was served (the last time, if resent).
+    std::optional< int64_t > trailer_w_hi() const { return trailer_w_hi_; }
 
 private:
     std::optional< obj_id > expected_next() const;
@@ -89,6 +91,7 @@ private:
     std::vector< lba_t > starts_{};
     uint64_t resends_{0};
     uint64_t checksum_retries_{0};
+    std::optional< int64_t > trailer_w_hi_{};
 };
 
 } // namespace homeblocks::craft_snapshot
