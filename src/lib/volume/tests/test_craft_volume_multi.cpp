@@ -452,7 +452,7 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
         ASSERT_TRUE(st) << st.error().message();
         rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
         auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
-        std::optional< craft_snapshot_record > rec;
+        std::optional< HomeBlocksImpl::craft_snapshot_record > rec;
         ASSERT_TRUE(wait_until([&] {
             rec = impl->craft_snapshot(id);
             return rec && rec->lsn >= rd->get_last_commit_lsn();
