@@ -549,8 +549,10 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             LOGI("group={}: volume created from the snapshot at raft lsn {}", group, lsn);
         }
         auto const regions = meta.region_count;
-        // Resume (requirement 6): the same transfer identity continues after the cursor.
-        if (recv_ && !recv_->hdr.completed && recv_->hdr.raft_idx == lsn && recv_->meta.digest == meta.digest &&
+        // Resume (requirement 6): the same transfer continues after the cursor. The whole object 0 | 0 must match, not
+        // only {L, digest}: the cursor is a region number, and a donor with another region geometry would make it
+        // skip a range never installed.
+        if (recv_ && !recv_->hdr.completed && recv_->hdr.raft_idx == lsn && recv_->meta == meta &&
             dev->snapshot_installing()) {
             snp_obj->offset = recv_->hdr.control_only ? craft_snapshot::LAST_OBJ_ID
                 : recv_->hdr.next_region <= regions   ? id_of(recv_->hdr.next_region, 1)
@@ -559,6 +561,17 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             return;
         }
         auto const was_installing = dev->snapshot_installing();
+        // A full install interrupted here may have replaced regions already, so this member's commit_lsn no longer
+        // vouches for its index: a replacement only completes as a full install. One that would be control-only is
+        // refused, the barrier and the receive record kept, until a snapshot that can replace every region comes.
+        if (was_installing && recv_ && !recv_->hdr.completed && !recv_->hdr.control_only &&
+            meta.tuple.data_watermark < dev->commit_lsn()) {
+            LOGW(
+                "group={}: refusing the snapshot at raft lsn {}: its W={} is below commit_lsn {}, and the full install "
+                "of the snapshot at raft lsn {} may have replaced regions already",
+                group, lsn, meta.tuple.data_watermark, dev->commit_lsn(), recv_->hdr.raft_idx);
+            return; // asked again
+        }
         auto const p = dev->begin_snapshot_install(k_install_drain_timeout);
         if (!p) { return; } // asked again
         craft_snapshot::snapshot_receive_sb_t hdr{};

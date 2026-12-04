@@ -93,13 +93,12 @@ bool get_tuple(reader& r, control_tuple& t) {
     return true;
 }
 
-// The Empty verdicts are ascending and inside (W, S]; the logins have ascending terms and watermarks that never
-// decrease, as CraftReplDev's (its dropped_by_login_locked() relies on both).
+// The Empty verdicts are ascending, not negative, and at or below max(W, S); the logins have ascending terms and
+// watermarks that never decrease, as CraftReplDev's (its dropped_by_login_locked() relies on both).
 bool valid_tuple(control_tuple const& t) {
-    if (t.sync_watermark < t.data_watermark && !t.empty_lsns.empty()) return false;
-    int64_t prev = t.data_watermark;
+    int64_t prev = -1;
     for (auto const lsn : t.empty_lsns) {
-        if (lsn <= prev || lsn > t.sync_watermark) return false;
+        if (lsn <= prev || lsn > std::max(t.data_watermark, t.sync_watermark)) return false;
         prev = lsn;
     }
     for (size_t i = 1; i < t.logins.size(); ++i) {

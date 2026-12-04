@@ -500,10 +500,10 @@ struct CraftDurableState {
     // dropped it), whatever the log store reports. read_gate: reads are refused until commit_lsn reaches it.
     int64_t journal_floor{-1};
     int64_t read_gate{-1};
-    // The journal records an install dropped stay on disk: recovery treats one at or below install_void_upto, from
-    // session install_void_term or older, as missing (CraftReplDev::voided_by_install_locked()). -1 and 0: none.
-    int64_t install_void_upto{-1};
-    uint64_t install_void_term{0};
+    // The dLSNs whose journal records a snapshot install drops: the records stay on disk, their blocks freed, so
+    // recovery treats each as missing (CraftReplDev::voided_by_install_locked()). Persisted when the install barrier
+    // goes up, before anything is freed. A write or fill that lands on one takes it out, since its record is live.
+    std::set< int64_t > install_voided{};
     // The RetainFrom pins held (version 5). A restart replays the log above the checkpoint, which pins again what it
     // still holds.
     std::vector< CraftRetainPin > retain_pins{};
@@ -1642,10 +1642,8 @@ private:
     // True if a committed login dropped slot lsn as written at term: the first one after term has a watermark below
     // lsn. That one is enough, as committed logins' watermarks never decrease (a login below a committed Sync's or an
     // earlier login's is rejected at commit). Caller holds state_mu_.
-    // At recovery: a journal record a snapshot install dropped (CraftDurableState::install_void_upto).
-    bool voided_by_install_locked(int64_t lsn, uint64_t term) const {
-        return lsn <= install_void_upto_ && term <= install_void_term_;
-    }
+    // A journal record a snapshot install dropped and nothing wrote over since (CraftDurableState::install_voided).
+    bool voided_by_install_locked(int64_t lsn) const { return durable_.install_voided.contains(lsn); }
     bool dropped_by_login_locked(int64_t lsn, uint64_t term) const {
         auto const first_after = login_rs_.upper_bound(term);
         return first_after != login_rs_.end() && lsn > first_after->second;
@@ -2032,8 +2030,6 @@ private:
     // begin_snapshot_install() to the install's end: no runner starts, and a running one installs nothing more and
     // ends.
     bool catch_up_held_{false};
-    int64_t install_void_upto_{-1}; // guarded by state_mu_: restored from the image, see voided_by_install_locked()
-    uint64_t install_void_term_{0};
     // When the next pass is due, after one that made no progress; nullopt while none is pending. Kept outside the
     // runner, which ends while it waits, so a stop() has nothing to cancel.
     std::optional< std::chrono::steady_clock::time_point > catch_up_retry_at_;

@@ -55,7 +55,8 @@ struct obj_id {
 
 // The control state a snapshot carries, captured at its RAFT index L (section 4.9, "The control tuple is captured at
 // L, not when served"): what the receiver merges, plus the data watermark W, the Sync watermark S and the Empty
-// verdicts in (W, S].
+// verdicts up to S. Those at or below W too, not only those in (W, S] as resync.md 4.9 has it: a receiver that missed
+// the Syncs that made them would otherwise answer a late write to one as already written, not EMPTY_SLOT.
 struct control_tuple {
     uint64_t session_term{0};
     uint64_t client_token{0};
@@ -64,7 +65,7 @@ struct control_tuple {
     uint64_t logged_out_term{0};         // the highest session term a committed InternalLogout ended
     int64_t data_watermark{-1};          // W: every slot at or below is in the index
     int64_t sync_watermark{-1};          // S: the highest rs_commit_lsn applied
-    std::vector< int64_t > empty_lsns{}; // the Empty verdicts in (W, S], ascending
+    std::vector< int64_t > empty_lsns{}; // the Empty verdicts at or below max(W, S), ascending
     // Every committed login's {term, watermark}, ascending by term. A receiver missed the logins the snapshot covers,
     // and fetches the slots above W from members that may still hold slots one of them dropped: it tells them apart
     // by these, as a member that applied the logins does.

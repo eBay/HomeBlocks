@@ -123,7 +123,7 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
     EXPECT_FALSE(decode(encode(m).data(), encode(m).size())) << "digest doesn't match the tuple";
 
     m = sample_meta();
-    m.tuple.empty_lsns = {100}; // at W: not inside (W, S]
+    m.tuple.empty_lsns = {std::max(m.tuple.data_watermark, m.tuple.sync_watermark) + 1}; // above S
     m.digest = tuple_digest(m.tuple);
     auto buf = encode(m);
     EXPECT_FALSE(decode(buf.data(), buf.size()));
