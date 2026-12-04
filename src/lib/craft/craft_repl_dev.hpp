@@ -81,8 +81,7 @@ struct CraftPartitionState {
 // One journal slot returned by fetch_data() (server-to-server resync; never crosses the CLIENT wire). Four-way:
 // data (is_empty=false, all_zeros=false), zero write (all_zeros=true, no data), Empty (is_empty=true), or
 // omitted from the response (not-present-here). A fetched slot must carry its real journal term: one left at 0 looks
-// written before every login, so after the first login a live copy counts as dropped. Don't wire a transport whose
-// wire has no term (craft_client's slot_desc today; craft-client-changes.md 3.6).
+// written before every login, so after the first login a live copy counts as dropped.
 struct JournalSlot {
     int64_t lsn{-1};
     uint64_t term{0}; // session term the slot was written at; a requester rejects one a later login dropped

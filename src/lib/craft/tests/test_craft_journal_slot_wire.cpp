@@ -24,10 +24,6 @@
 //      (craft::peer::encode_fetch_data_rsp / decode_fetch_data_rsp) -- catch a codec-side
 //      change that per-field struct compatibility alone wouldn't (e.g. a change to
 //      slot_desc's wire layout in peer_codec.cpp).
-//
-// This is the only craft test binary that links craft_client::craft_client (not just
-// craft_client::craft_types), since encode_fetch_data_rsp/decode_fetch_data_rsp live in
-// peer_codec.cpp, part of that component.
 
 #include <cstddef>
 #include <cstring>
@@ -57,39 +53,30 @@ static_assert(std::is_same_v< decltype(JournalSlot::is_empty), decltype(craft::J
 static_assert(std::is_same_v< decltype(JournalSlot::all_zeros), decltype(craft::JournalSlot::all_zeros) >);
 static_assert(std::is_same_v< decltype(JournalSlot::lba_off_bytes), decltype(craft::JournalSlot::lba) >);
 static_assert(std::is_same_v< decltype(JournalSlot::len_bytes), decltype(craft::JournalSlot::len) >);
-// homeblocks::JournalSlot is intentionally a superset of craft::JournalSlot: it carries two
-// additional HomeBlocks-internal fields (blkid, csums) that are parsed from the on-disk blob but
-// are never part of the wire format. sizeof equality no longer holds; the per-field is_same_v
-// checks above are the effective wire-compat pin for the shared fields.
-
-// JournalSlot::term (the term a slot was written at) has no wire field yet: craft_client's JournalSlot and slot_desc
-// lack it (craft-client-changes.md 3.6), so no transport may carry fetched slots until they do. Fails once
-// craft_client adds it: then pin it above, carry it in to_craft_slot(), and round-trip a nonzero term below.
-template < typename Slot >
-constexpr bool has_term = requires(Slot s) { s.term; };
-static_assert(has_term< JournalSlot >); // the trait itself works
-static_assert(!has_term< craft::JournalSlot >, "craft::JournalSlot now carries term: add it to this wire pin");
+static_assert(std::is_same_v< decltype(JournalSlot::term), decltype(craft::JournalSlot::term) >);
+static_assert(std::is_same_v< decltype(JournalSlot::csums), decltype(craft::JournalSlot::csums) >);
+// homeblocks::JournalSlot also carries blkid, a local block reference that never goes on the wire, so the per-field
+// checks above are the pin, not sizeof.
 
 // ── round-trip helpers ────────────────────────────────────────────────────────
 
-// Drops s.term: the wire has no field for it yet (see has_term above).
 craft::JournalSlot to_craft_slot(JournalSlot const& s) {
     craft::JournalSlot out;
     out.lsn = s.lsn;
+    out.term = s.term;
     out.is_empty = s.is_empty;
     out.all_zeros = s.all_zeros;
     out.lba = s.lba_off_bytes;
     out.len = s.len_bytes;
     out.data = s.data;
+    out.csums = s.csums;
     return out;
 }
 
-// decode_fetch_data_rsp expects one contiguous blob; encode_fetch_data_rsp splits header from
-// per-slot data blobs for zero-copy sends. Concatenate them here (owned by the returned vector)
-// to simulate what a real transport delivers into a single receive buffer.
+// What a real transport delivers: the encoder's zero-copy blobs, in one receive buffer.
 std::vector< uint8_t > flatten(craft::peer::fetch_data_rsp_encoded const& enc) {
-    std::vector< uint8_t > out(enc.header);
-    for (auto const& b : enc.data_blobs) {
+    std::vector< uint8_t > out;
+    for (auto const& b : enc.blobs()) {
         out.insert(out.end(), b.cbytes(), b.cbytes() + b.size());
     }
     return out;
@@ -104,18 +91,18 @@ struct RoundTripResult {
 };
 
 RoundTripResult round_trip(std::vector< JournalSlot > const& slots) {
-    std::vector< craft::JournalSlot > craft_slots;
-    craft_slots.reserve(slots.size());
+    craft::fetch_result reply;
+    reply.slots.reserve(slots.size());
     for (auto const& s : slots) {
-        craft_slots.push_back(to_craft_slot(s));
+        reply.slots.push_back(to_craft_slot(s));
     }
-    auto encoded = craft::peer::encode_fetch_data_rsp(craft_slots);
+    auto encoded = craft::peer::encode_fetch_data_rsp(reply);
     auto flat = flatten(encoded);
     // Non-owning view over `flat`, matching how peer.hpp's own blobs() wraps its buffers.
     sisl::io_blob blob{flat.data(), static_cast< uint32_t >(flat.size()), false};
     auto decoded = craft::peer::decode_fetch_data_rsp(blob);
     EXPECT_TRUE(decoded.has_value());
-    return RoundTripResult{std::move(flat), decoded.value_or(std::vector< craft::JournalSlot >{})};
+    return RoundTripResult{std::move(flat), decoded ? std::move(decoded->slots) : std::vector< craft::JournalSlot >{}};
 }
 
 // ── behavioral tests ──────────────────────────────────────────────────────────
@@ -128,16 +115,20 @@ TEST(JournalSlotWireCompliance, RoundTripsDataSlot) {
 
     JournalSlot slot;
     slot.lsn = 42;
+    slot.term = 3;
     slot.lba_off_bytes = 100;
     slot.len_bytes = 4;
     slot.data.iovs.push_back(iovec{payload, sizeof(payload)});
     slot.data.size = sizeof(payload);
+    slot.csums = {0x1111, 0x2222, 0x3333, 0x4444};
 
     auto rt = round_trip({slot});
     auto const& result = rt.slots;
     ASSERT_EQ(result.size(), 1u);
     auto const& d = result[0];
     EXPECT_EQ(d.lsn, slot.lsn);
+    EXPECT_EQ(d.term, slot.term);
+    EXPECT_EQ(d.csums, slot.csums);
     EXPECT_EQ(d.lba, slot.lba_off_bytes);
     EXPECT_EQ(d.len, slot.len_bytes);
     EXPECT_FALSE(d.is_empty);
