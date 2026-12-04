@@ -15,6 +15,7 @@
  *********************************************************************************/
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <limits>
@@ -485,10 +486,22 @@ void HomeBlocksImpl::hold_pending_snapshot_install(volume_id_t const& group, Cra
     dev.hold_new_replica_for_install();
 }
 
+bool HomeBlocksImpl::has_craft_snapshot_receive(volume_id_t const& group) {
+    std::lock_guard lk{craft_snapshot_mu_};
+    return craft_snapshot_recv_sbs_.contains(group);
+}
+
+shared< std::mutex > HomeBlocksImpl::craft_receive_mutex(volume_id_t const& group) {
+    std::lock_guard lk{craft_snapshot_mu_};
+    auto& mu = craft_receive_mus_[group];
+    if (!mu) mu = std::make_shared< std::mutex >();
+    return mu;
+}
+
 void HomeBlocksImpl::finish_received_snapshot_installs() {
     struct todo {
         volume_id_t group;
-        craft_snapshot::snapshot_receive_sb_t hdr;
+        craft_snapshot_receive rec;
         craft_snapshot::snapshot_meta meta;
     };
     std::vector< todo > todos;
@@ -499,56 +512,76 @@ void HomeBlocksImpl::finish_received_snapshot_installs() {
             groups.push_back(group);
     }
     for (auto const& group : groups) {
-        auto const rec = craft_snapshot_receive_record(group);
+        auto rec = craft_snapshot_receive_record(group);
         auto const snap = craft_snapshot(group);
         // Only a snapshot nuraft has as installed: any other it sends again, and the receiver resumes it.
         if (!rec || !snap || snap->lsn < rec->hdr.raft_idx) continue;
-        if (rec->hdr.completed) {
-            LOGI("group={}: the snapshot at raft lsn {} completed before the restart: its receive record removed",
-                 boost::uuids::to_string(group), rec->hdr.raft_idx);
-            remove_craft_snapshot_receive(group);
-            continue;
-        }
         auto obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
         if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) continue;
         auto meta = std::get< craft_snapshot::snapshot_meta >(std::move(*obj));
-        bool const all = rec->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending &&
-            (rec->hdr.control_only || rec->hdr.next_region > meta.region_count);
+        bool const all = rec->hdr.completed ||
+            (rec->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending &&
+             (rec->hdr.control_only || rec->hdr.next_region > meta.region_count));
         if (!all) continue;
-        todos.push_back(todo{.group = group, .hdr = rec->hdr, .meta = std::move(meta)});
+        todos.push_back(todo{.group = group, .rec = std::move(*rec), .meta = std::move(meta)});
     }
     if (todos.empty()) return;
     auto hold = hold_off_shutdown();
     if (!hold) return;
-    // Off this thread: it checkpoints, which waits for HomeStore's start to end, and the device may not be published
-    // yet (its reattach still running).
+    // Off this thread, and only once HomeBlocks' start has ended: the completion checkpoints, which fails while
+    // HomeStore initializes, and the volume may not be loaded nor its device published yet. Tried again until it
+    // completes, or until shutdown: the replica stays behind its barrier meanwhile.
     std::thread([this, hold = std::move(hold), todos = std::move(todos)] {
         for (auto const& t : todos) {
-            auto const id = boost::uuids::to_string(t.group);
-            shared< CraftReplDev > dev;
-            auto const until = std::chrono::steady_clock::now() + std::chrono::seconds{60};
-            while (!is_shutting_down() && std::chrono::steady_clock::now() < until) {
-                auto const vol = get_volume(t.group);
-                if (!vol) break;
-                if ((dev = (*vol)->craft_dev_ref())) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            for (auto delay = std::chrono::milliseconds{100};;
+                 delay = std::min(delay * 2, std::chrono::milliseconds{5000})) {
+                if (is_shutting_down()) return;
+                if (finish_received_snapshot_install(t.group, t.rec, t.meta)) break;
+                std::this_thread::sleep_for(delay);
             }
-            if (!dev || !dev->snapshot_installing()) {
-                LOGW("group={}: the snapshot at raft lsn {} was received but its replica isn't installing it: not "
-                     "completed here",
-                     id, t.hdr.raft_idx);
-                continue;
-            }
-            if (auto r = dev->complete_snapshot_install(t.meta, t.hdr.w_hi, t.hdr.p, t.hdr.control_only != 0); !r) {
-                LOGE("group={}: completing the snapshot at raft lsn {} after the restart failed ({}): it stays behind "
-                     "its barrier until the next restart",
-                     id, t.hdr.raft_idx, r.error().message());
-                continue;
-            }
-            remove_craft_snapshot_receive(t.group);
-            LOGI("group={}: the snapshot at raft lsn {} completed after the restart", id, t.hdr.raft_idx);
         }
     }).detach();
+}
+
+bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, craft_snapshot_receive const& rec,
+                                                      craft_snapshot::snapshot_meta const& meta) {
+    auto const id = boost::uuids::to_string(group);
+    if (!recovery_done_.load()) return false;
+    auto const vol = get_volume(group);
+    if (!vol) return true; // gone (deleted): nothing to complete
+    // Counted on the volume, as an op is: its destroy waits for this, or is seen here.
+    vol_io_guard const guard{*vol};
+    if ((*vol)->is_destroying()) return true;
+    auto const dev = (*vol)->craft_dev_ref();
+    if (!dev) return false; // not published yet
+    // Under the group's receive lock, against the record as it is now: a newer snapshot's receive may have begun
+    // since (it saves its own record), and that install is the listener's.
+    std::lock_guard lk{*craft_receive_mutex(group)};
+    auto const now = craft_snapshot_receive_record(group);
+    if (!now || std::memcmp(&now->hdr, &rec.hdr, sizeof(rec.hdr)) != 0 || now->meta != rec.meta) {
+        LOGI("group={}: the receive of the snapshot at raft lsn {} changed since the restart: left to the listener", id,
+             rec.hdr.raft_idx);
+        return true;
+    }
+    if (!rec.hdr.completed) {
+        if (!dev->snapshot_installing()) {
+            LOGW("group={}: the snapshot at raft lsn {} was received but its replica isn't installing it: not "
+                 "completed here",
+                 id, rec.hdr.raft_idx);
+            return true;
+        }
+        if (auto r = dev->complete_snapshot_install(meta, rec.hdr.w_hi, rec.hdr.p, rec.hdr.control_only != 0); !r) {
+            LOGW("group={}: completing the snapshot at raft lsn {} after the restart failed ({}): tried again", id,
+                 rec.hdr.raft_idx, r.error().message());
+            return false;
+        }
+        LOGI("group={}: the snapshot at raft lsn {} completed after the restart", id, rec.hdr.raft_idx);
+    } else {
+        LOGI("group={}: the snapshot at raft lsn {} completed before the restart: its receive record removed", id,
+             rec.hdr.raft_idx);
+    }
+    remove_craft_snapshot_receive(group);
+    return true;
 }
 
 void HomeBlocksImpl::remove_craft_snapshot_receive(volume_id_t const& group) {

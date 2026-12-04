@@ -281,11 +281,13 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
         std::vector< held_craft_entry > held;
         {
             std::lock_guard lk{craft_hold_mu_};
+            // Pins first: each was taken at its entry's pre-commit, so ahead of any commit held after it (a
+            // ReleaseRetain's among them). Applied after those, a released pin would come back.
+            for (auto const& [k, w] : craft_held_pins_)
+                dev->pin_retain(k.first, k.second, w);
+            craft_held_pins_.clear();
             if (craft_held_.empty()) {
                 if (recovered && before_publish) before_publish(*dev);
-                for (auto const& [k, w] : craft_held_pins_)
-                    dev->pin_retain(k.first, k.second, w);
-                craft_held_pins_.clear();
                 craft_dev_expected_ = false;
                 craft_dev_ = dev;
                 break;

@@ -169,6 +169,7 @@ private:
     // CRAFT snapshot transfers this member is installing, by group (craft_snapshot::snapshot_receive_sb_t): read at
     // boot, kept by the groups' listeners. Guarded by craft_snapshot_mu_.
     std::unordered_map< volume_id_t, superblk< craft_snapshot::snapshot_receive_sb_t > > craft_snapshot_recv_sbs_;
+    std::unordered_map< volume_id_t, shared< std::mutex > > craft_receive_mus_; // guarded by craft_snapshot_mu_
 
     // CRAFT groups' exposures, by group: read at boot, updated as their entries apply. The handler is called under
     // craft_exposure_mu_, so it sees each group's changes in log order.
@@ -189,7 +190,7 @@ private:
     shared< sisl::async::shared_awaitable< bool > > craft_reattached_{nullptr}; // guarded by craft_reattach_mu_
     std::unordered_set< volume_id_t > craft_unreplayed_; // counted, journal not replayed yet; guarded by the same
 
-    bool recovery_done_{false};
+    std::atomic< bool > recovery_done_{false};
     bool gracefully_shutdown_{false};
     std::mutex sb_lock_; // this lock is only used when FC is triggered;
     superblk< homeblks_sb_t > sb_;
@@ -341,7 +342,11 @@ public:
         std::vector< uint8_t > meta{};
     };
     void save_craft_snapshot_receive(craft_snapshot_receive const& rec);
+    // One attempt of the above for a group: false to try again later.
+    bool finish_received_snapshot_install(volume_id_t const& group, craft_snapshot_receive const& rec,
+                                          craft_snapshot::snapshot_meta const& meta);
     std::optional< craft_snapshot_receive > craft_snapshot_receive_record(volume_id_t const& group);
+    bool has_craft_snapshot_receive(volume_id_t const& group);
     // A replica created for a snapshot install whose barrier wasn't saved yet (a receive record with next_region
     // k_volume_pending) is held behind the barrier: it is empty, and a client finding it would take it for the volume.
     void hold_pending_snapshot_install(volume_id_t const& group, CraftReplDev& dev);
@@ -349,6 +354,9 @@ public:
     // context was saved, but that didn't complete (nuraft compacts through L before apply_snapshot(), so it won't send
     // the snapshot again). Removes the receive record of each one completed whose apply_snapshot() never came.
     void finish_received_snapshot_installs();
+    // Serializes a group's snapshot receive (the listener's write_snapshot_obj() and apply_snapshot()) with the
+    // restart's completion of an install received before it (finish_received_snapshot_installs()).
+    shared< std::mutex > craft_receive_mutex(volume_id_t const& group);
     void remove_craft_snapshot_receive(volume_id_t const& group);
     // CRAFT: creates a group's volume on this member from a snapshot's definition (a learner, or a member that lost
     // it): what applying the CreateVolume entry would have done, which the snapshot compacted away.

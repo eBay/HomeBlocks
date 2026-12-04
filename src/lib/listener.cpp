@@ -604,6 +604,9 @@ uint64_t after_region(uint64_t r, uint64_t regions) { return r < regions ? id_of
 } // namespace
 
 bool CraftGroupListener::load_receive_state() {
+    // The restart's completion of an install received before it removes the record
+    // (finish_received_snapshot_installs()).
+    if (recv_ && !hb_->has_craft_snapshot_receive(group_id_)) { recv_.reset(); }
     if (recv_) { return true; }
     auto const rec = hb_->craft_snapshot_receive_record(group_id_);
     if (!rec) { return false; }
@@ -627,6 +630,8 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
     // the apply pause; a shutdown waits for it before it stops the device.
     auto const guard = hb_->hold_off_shutdown();
     if (!guard) { return; }
+    // Against the restart's completion of an install received before it (finish_received_snapshot_installs()).
+    std::lock_guard receiving{*hb_->craft_receive_mutex(group_id_)};
     load_receive_state();
 
     if (snp_obj->is_last_obj) {
@@ -830,6 +835,7 @@ bool CraftGroupListener::complete_receive(int64_t lsn) {
 
 bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_context > context) {
     auto const lsn = context->get_lsn();
+    std::lock_guard receiving{*hb_->craft_receive_mutex(group_id_)};
     load_receive_state();
     // The last object may have come while completing wasn't possible (a device still being recovered): tried again.
     // Shutting down, it can't be, and refusing stops this process; the barrier and the receive record are durable, so
