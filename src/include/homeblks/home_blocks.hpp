@@ -175,11 +175,16 @@ struct exposure_state {
     bool operator==(exposure_state const&) const = default;
 };
 
-// The CRAFT frontend's side of exposures. on_exposure_changed() is called under HomeBlocks' exposure lock, in log
-// order: it changes memory only and never calls into HomeBlocks.
-class exposure_handler {
+// The CRAFT frontend's side of partitions and their exposures. on_volume_created(), on_volume_removed() and
+// on_exposure_changed() are called under HomeBlocks' exposure lock, in log order: they change memory only and never
+// call into HomeBlocks.
+class craft_handler {
 public:
-    virtual ~exposure_handler() = default;
+    virtual ~craft_handler() = default;
+    // This member now has a replica of the partition `name` (also once per replica when the handler is set).
+    virtual void on_volume_created(volume_id_t const& id, std::string const& name, volume_handle const& vol) = 0;
+    // The partition's group is destroyed on this member, after its exposure is cleared.
+    virtual void on_volume_removed(volume_id_t const& id) = 0;
     // The partition's exposure is now `s` (also once per partition with an exposure record when the handler is set, a
     // concealed one as an empty `s`): the partition's auth
     // follows it, and its sessions close when the client changed or the exposure is gone.
@@ -402,9 +407,9 @@ public:
     // The partition's exposure on this member; std::nullopt if it has no CRAFT group here, or its log is still
     // replaying.
     virtual std::optional< exposure_state > get_exposure(volume_id_t const& id) const = 0;
-    // Sets the frontend's handler: on_exposure_changed() for every partition with an exposure, then this member's
-    // endpoint is published wherever it is due.
-    virtual void set_exposure_handler(std::shared_ptr< exposure_handler > handler) = 0;
+    // Sets the frontend's handler: on_volume_created() for every replica, on_exposure_changed() for every partition
+    // with an exposure, then this member's endpoint is published wherever it is due.
+    virtual void set_craft_handler(std::shared_ptr< craft_handler > handler) = 0;
     // This member's replica of the partition can serve now, or its address changed: publishes its endpoint if due.
     virtual void reconcile_exposure(volume_id_t const& id) = 0;
 };

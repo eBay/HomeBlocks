@@ -207,7 +207,7 @@ void HomeBlocksImpl::on_craft_exposure_commit(volume_id_t const& group_id, int64
             write_craft_exposure(group_id, rec);
             LOGI("group={} lsn={}: {} applied, epoch={} client={} endpoints={}", boost::uuids::to_string(group_id), lsn,
                  enum_name(type), rec.state.epoch, rec.state.client.name, rec.state.endpoints.size());
-            if (!replaying && exposure_handler_) { exposure_handler_->on_exposure_changed(group_id, rec.state); }
+            if (!replaying && craft_handler_) { craft_handler_->on_exposure_changed(group_id, rec.state); }
         }
         // Even an ignored one of this member's: it may have kept an older address than the one last proposed.
         auto const* own = std::get_if< AddEndpointEntry >(&*entry);
@@ -291,20 +291,38 @@ std::optional< exposure_state > HomeBlocksImpl::get_exposure(volume_id_t const& 
     return exposure_state{};
 }
 
-void HomeBlocksImpl::set_exposure_handler(std::shared_ptr< exposure_handler > handler) {
+void HomeBlocksImpl::set_craft_handler(std::shared_ptr< craft_handler > handler) {
     std::vector< volume_id_t > exposed;
     {
         std::lock_guard lk{craft_exposure_mu_};
-        exposure_handler_ = std::move(handler);
-        if (!exposure_handler_) { return; }
+        craft_handler_ = std::move(handler);
+        if (!craft_handler_) { return; }
+        {
+            auto lg = std::shared_lock(vol_lock_);
+            std::lock_guard dlk{craft_destroyed_mu_};
+            for (auto const& [id, vol] : vol_map_) {
+                if (!vol->is_craft() || vol->is_destroying() || craft_exposure_replaying_.contains(id) ||
+                    craft_destroyed_.contains(id)) {
+                    continue;
+                }
+                craft_handler_->on_volume_created(id, vol->info()->name, vol);
+            }
+        }
         for (auto const& [id, rec] : craft_exposures_) {
             if (craft_exposure_replaying_.contains(id)) { continue; }
-            exposure_handler_->on_exposure_changed(id, rec.state);
+            craft_handler_->on_exposure_changed(id, rec.state);
             if (rec.state.exposed()) { exposed.push_back(id); }
         }
     }
     for (auto const& id : exposed) {
         trigger_craft_reconcile(id);
+    }
+}
+
+void HomeBlocksImpl::notify_craft_volume_created(volume_handle const& vol) {
+    std::lock_guard lk{craft_exposure_mu_};
+    if (craft_handler_ && !craft_exposure_replaying_.contains(vol->id())) {
+        craft_handler_->on_volume_created(vol->id(), vol->info()->name, vol);
     }
 }
 
@@ -322,9 +340,13 @@ void HomeBlocksImpl::on_craft_group_replayed(volume_id_t const& group_id) {
     {
         std::lock_guard lk{craft_exposure_mu_};
         craft_exposure_replaying_.erase(group_id);
+        if (!craft_handler_) { return; }
+        if (auto const vol = get_volume(group_id); vol && !(*vol)->is_destroying() && !is_craft_destroyed(group_id)) {
+            craft_handler_->on_volume_created(group_id, (*vol)->info()->name, *vol);
+        }
         auto const it = craft_exposures_.find(group_id);
-        if (it == craft_exposures_.end() || !exposure_handler_) { return; }
-        exposure_handler_->on_exposure_changed(group_id, it->second.state);
+        if (it == craft_exposures_.end()) { return; }
+        craft_handler_->on_exposure_changed(group_id, it->second.state);
         reconcile = it->second.state.exposed();
     }
     if (reconcile) { trigger_craft_reconcile(group_id); }
@@ -349,25 +371,29 @@ sisl::async::task< void > HomeBlocksImpl::run_craft_reconcile(volume_id_t group_
 
 sisl::async::task< void > HomeBlocksImpl::reconcile_craft_exposure(volume_id_t group_id) {
     if (is_shutting_down()) { co_return; }
-    shared< exposure_handler > handler;
+    shared< craft_handler > handler;
     exposure_state s;
     {
         std::lock_guard lk{craft_exposure_mu_};
         auto const it = craft_exposures_.find(group_id);
-        if (!exposure_handler_ || craft_exposure_replaying_.contains(group_id) || it == craft_exposures_.end() ||
+        if (!craft_handler_ || craft_exposure_replaying_.contains(group_id) || it == craft_exposures_.end() ||
             !it->second.state.exposed()) {
             co_return;
         }
-        handler = exposure_handler_;
+        handler = craft_handler_;
         s = it->second.state;
     }
     auto const vol = get_volume(group_id);
     auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr;
-    if (!dev || dev->is_faulted()) { co_return; }
-    auto const ep = endpoint_to_publish(s, our_uuid(), handler->local_endpoint(group_id),
-                                        [&handler] { return handler->mint_credential(); });
-    if (!ep) { co_return; }
     auto const group_str = boost::uuids::to_string(group_id);
+    if (!dev || dev->is_faulted()) {
+        LOGD("group={}: no CRAFT device here, or it is faulted: endpoint not published", group_str);
+        co_return;
+    }
+    auto const local = handler->local_endpoint(group_id);
+    if (!local) { LOGD("group={}: the frontend has no local endpoint for it: endpoint not published", group_str); }
+    auto const ep = endpoint_to_publish(s, our_uuid(), local, [&handler] { return handler->mint_credential(); });
+    if (!ep) { co_return; }
     if (!exposure_strings_fit({ep->host, ep->username, ep->password})) {
         LOGE("group={}: this member's endpoint {}:{} doesn't fit an AddEndpoint", group_str, ep->host, ep->port);
         co_return;
@@ -385,12 +411,13 @@ void HomeBlocksImpl::remove_craft_exposure(volume_id_t const& group_id) {
     std::lock_guard lk{craft_exposure_mu_};
     bool const replaying = craft_exposure_replaying_.erase(group_id) > 0;
     if (auto const it = craft_exposures_.find(group_id); it != craft_exposures_.end()) {
-        if (it->second.state.exposed() && !replaying && exposure_handler_) {
-            exposure_handler_->on_exposure_changed(group_id, exposure_state{});
+        if (it->second.state.exposed() && !replaying && craft_handler_) {
+            craft_handler_->on_exposure_changed(group_id, exposure_state{});
         }
         it->second.sb.destroy();
         craft_exposures_.erase(it);
     }
+    if (!replaying && craft_handler_) { craft_handler_->on_volume_removed(group_id); }
 }
 
 shared< hs_index_table_t > HomeBlocksImpl::recover_index_table(homestore::superblk< homestore::index_table_sb >&& sb) {
@@ -773,6 +800,9 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
             creating_vols_.insert(id);
         }
         st = create_craft_volume_local(std::move(*entry));
+        if (st) {
+            if (auto const vol = get_volume(id)) { notify_craft_volume_created(*vol); }
+        }
         {
             auto lg = std::scoped_lock(vol_lock_);
             creating_vols_.erase(creating_vols_.find(id));
@@ -973,6 +1003,11 @@ void HomeBlocksImpl::note_craft_group_destroyed(volume_id_t const& id) {
     }
     std::lock_guard lk{craft_destroyed_mu_};
     craft_destroyed_.insert(id);
+}
+
+bool HomeBlocksImpl::is_craft_destroyed(volume_id_t const& id) {
+    std::lock_guard lk{craft_destroyed_mu_};
+    return craft_destroyed_.contains(id);
 }
 
 void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {

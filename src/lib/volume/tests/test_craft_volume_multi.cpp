@@ -1005,6 +1005,32 @@ TEST_F(CraftVolumeMultiTest, AnExposureSurvivesRestartOfEveryMember) {
     ASSERT_TRUE(sync());
 }
 
+// Every member hears of its replica as it applies the create, and publishes its endpoint for an expose.
+TEST_F(CraftVolumeMultiTest, EveryMemberPublishesItsEndpoint) {
+    auto const handler = std::make_shared< test_common::FakeExposureHandler >();
+    hb()->set_craft_handler(handler);
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(18);
+    exposure_client const client{.name = "10.9.8.7", .addr = "10.9.8.7"};
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(18)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+    if (me() == 0) { ASSERT_TRUE(homeblocks::detail::sync_get(hb()->expose_volume(id, client))); }
+    EXPECT_TRUE(wait_until([&] {
+        auto const s = hb()->get_exposure(id);
+        return s && s->endpoints.size() == num_members();
+    }));
+    ASSERT_TRUE(sync());
+    hb()->set_craft_handler(nullptr);
+}
+
 int main(int argc, char* argv[]) {
     int parsed_argc = argc;
     char** orig_argv = argv;
