@@ -768,6 +768,11 @@ public:
         std::lock_guard lk{state_mu_};
         return fence_term_;
     }
+    // The journal is reclaimed up to here (entries at or below it are gone).
+    int64_t reclaimed_upto() const {
+        std::lock_guard lk{state_mu_};
+        return reclaimed_upto_;
+    }
     uint64_t aborted_upto() const {
         std::lock_guard lk{state_mu_};
         return aborted_upto_;
@@ -1030,12 +1035,6 @@ public:
     CraftDurableState durable_state() const {
         std::lock_guard lk{state_mu_};
         return durable_;
-    }
-
-    // The journal is reclaimed up to here (entries at or below it are gone).
-    int64_t reclaimed_upto() const {
-        std::lock_guard lk{state_mu_};
-        return reclaimed_upto_;
     }
 
     // Returns the recorded lsn for lba's overlay entry, or -1 if no overlay entry exists for lba.
