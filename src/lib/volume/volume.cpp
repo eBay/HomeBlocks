@@ -233,6 +233,7 @@ bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, pee
     state_change(volume_state::ONLINE);
 
     craft_dev_ = make_craft_dev(std::move(journal), my_id); // a new partition: nothing to recover
+    serve_craft_peers();
     LOGI("Created CRAFT volume: {} uuid: {} ordinal: {} size: {} pdev: {} num_chunks: {} journal: {}/{}",
          vol_info_->name, id_str(), ordinal(), vol_info_->size_bytes, pdev_id, chunk_ids.size(), logdev_id,
          sb_->journal_store_id);
@@ -289,6 +290,7 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
         }
         delivered += held.size();
     }
+    serve_craft_peers();
     LOGI("CRAFT volume: {} uuid: {} reattached to its journal, {} entr(ies) held meanwhile", vol_info_->name, id_str(),
          delivered);
     co_return recovered;
@@ -372,6 +374,10 @@ shared< CraftReplDev > volume::make_craft_dev(shared< homestore::home_log_store 
     dev->set_peer_fetch_timeout_ms(HB_DYNAMIC_CONFIG(peer_fetch_timeout_ms));
     dev->set_checkpoint_lsn_interval(HB_DYNAMIC_CONFIG(sync_rs_commit_lsn_interval));
     dev->adopt_peer_fetcher(make_craft_peer_fetcher(make_homestore_group_rpc(rd_, my_id), id()));
+    return dev;
+}
+
+void volume::serve_craft_peers() {
     // A peer's poll arrives on a gRPC thread, and its answer may persist a login fence.
     auto const answer = [weak = weak_from_this()](boost::intrusive_ptr< sisl::GenericRpcData >& rpc) {
         if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
@@ -380,7 +386,6 @@ shared< CraftReplDev > volume::make_craft_dev(shared< homestore::home_log_store 
     };
     if (!rd_->add_data_rpc_service(std::string{craft::peer::k_get_rs_commit_lsn}, answer))
         LOGW("CRAFT volume: {} uuid: {}: its group already serves peer polls", vol_info_->name, id_str());
-    return dev;
 }
 
 // Runs once, by the removal that claimed it (try_start_destroy).

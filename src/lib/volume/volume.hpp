@@ -335,6 +335,8 @@ private:
     bool init(bool is_recovery);
     bool init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id);
     shared< CraftReplDev > make_craft_dev(shared< homestore::home_log_store > journal, peer_id_t const& my_id);
+    // Called once craft_dev_ is published: a poll reads it unlocked, as every CRAFT op does.
+    void serve_craft_peers();
 
     status verify_checksum(vol_read_ctx const& read_ctx);
 
