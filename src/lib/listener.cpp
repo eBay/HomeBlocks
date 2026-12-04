@@ -560,6 +560,8 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
 namespace {
 // How long the install barrier waits for ops already running to finish.
 constexpr std::chrono::seconds k_install_drain_timeout{30};
+// How long the last object waits for a device still being recovered.
+constexpr std::chrono::seconds k_publish_wait{30};
 
 uint64_t id_of(uint64_t region, uint32_t batch) {
     return *craft_snapshot::obj_id{.region = region, .batch = batch}.pack();
@@ -600,18 +602,14 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             LOGE("group={}: snapshot at raft lsn {} ended with no install of it in progress", group, lsn);
             return;
         }
-        if (recv_->hdr.completed) { return; }
-        auto const dev = craft_device();
-        if (!dev) { return; }
-        if (auto r = dev->complete_snapshot_install(recv_->meta, recv_->hdr.w_hi, recv_->hdr.p,
-                                                    recv_->hdr.control_only != 0);
-            !r) {
-            LOGE("group={}: completing the snapshot install at raft lsn {} failed: {}", group, lsn,
-                 r.error().message());
-            return; // apply_snapshot refuses it, which stops this process: never serve a half-installed volume
+        // nuraft goes on to apply_snapshot() whatever happens here, so a device still being recovered is waited for,
+        // briefly; apply_snapshot() tries the completion again.
+        auto const until = std::chrono::steady_clock::now() + k_publish_wait;
+        while (!craft_device() && hb_->get_volume(group_id_) && !hb_->is_shutting_down() &&
+               std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        recv_->hdr.completed = 1;
-        save_receive_state();
+        (void)complete_receive(lsn);
         return;
     }
 
@@ -736,9 +734,34 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
     snp_obj->offset = craft_snapshot::LAST_OBJ_ID;
 }
 
+bool CraftGroupListener::complete_receive(int64_t lsn) {
+    if (!recv_ || recv_->hdr.raft_idx != lsn) return false;
+    if (recv_->hdr.completed) return true;
+    // Every object received: the trailer (a full install's W_hi) came after the last region.
+    if (!recv_->hdr.control_only && recv_->hdr.next_region <= recv_->meta.region_count) return false;
+    auto const dev = craft_device();
+    if (!dev) return false;
+    if (auto r =
+            dev->complete_snapshot_install(recv_->meta, recv_->hdr.w_hi, recv_->hdr.p, recv_->hdr.control_only != 0);
+        !r) {
+        LOGE("group={}: completing the snapshot install at raft lsn {} failed: {}", boost::uuids::to_string(group_id_),
+             lsn, r.error().message());
+        return false;
+    }
+    recv_->hdr.completed = 1;
+    save_receive_state();
+    return true;
+}
+
 bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_context > context) {
     auto const lsn = context->get_lsn();
     load_receive_state();
+    // The last object may have come while completing wasn't possible (a device still being recovered): tried again.
+    // Shutting down, it can't be, and refusing stops this process; the barrier and the receive record are durable, so
+    // the restart resumes the install.
+    if (recv_ && recv_->hdr.raft_idx == lsn && !recv_->hdr.completed) {
+        if (auto const guard = hb_->hold_off_shutdown()) { (void)complete_receive(lsn); }
+    }
     if (!recv_ || recv_->hdr.raft_idx != lsn || !recv_->hdr.completed) {
         // Applying one not installed would leave this replica without the entries it covers; failing makes nuraft
         // stop this process instead.

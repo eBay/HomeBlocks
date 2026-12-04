@@ -503,6 +503,9 @@ struct CraftDurableState {
     // While an install is in progress: this member's last_append_lsn when its barrier went up (P), saved with the
     // barrier, because a restart before the receive record is saved would otherwise take P from the trimmed tail.
     int64_t install_p{-1};
+    // While an install is in progress: the read gate an earlier install left unreached when this one's barrier went
+    // up. Its fuzzy regions may hold data up to it, so this install's gate takes it in rather than lowering it.
+    int64_t install_gate_floor{-1};
     // The dLSNs whose journal records a snapshot install drops: the records stay on disk, their blocks freed, so
     // recovery treats each as missing (CraftReplDev::voided_by_install_locked()). Persisted when the install barrier
     // goes up, before anything is freed. A write or fill that lands on one takes it out, since its record is live.

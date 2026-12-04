@@ -4584,12 +4584,13 @@ struct DurableHeader : DurableHeaderV5 {
     int64_t journal_floor;
     int64_t read_gate;
     int64_t install_p;
+    int64_t install_gate_floor;
     uint32_t n_voided;
     uint32_t n_pins;
 };
 static_assert(sizeof(DurableHeaderV4) == sizeof(DurableHeaderV3) + 2 * sizeof(uint64_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV5) == sizeof(DurableHeaderV4) + sizeof(uint64_t), "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV5) + 3 * sizeof(int64_t) + 2 * sizeof(uint32_t),
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV5) + 4 * sizeof(int64_t) + 2 * sizeof(uint32_t),
               "the image header is packed");
 struct PinRecord {
     int64_t raft_idx;
@@ -4638,6 +4639,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.journal_floor = s.journal_floor;
     h.read_gate = s.read_gate;
     h.install_p = s.install_p;
+    h.install_gate_floor = s.install_gate_floor;
     h.n_voided = static_cast< uint32_t >(s.install_voided.size());
     h.n_pins = static_cast< uint32_t >(s.retain_pins.size());
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
@@ -4689,6 +4691,7 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     h.journal_floor = -1; // no install ever: the log store's floor alone, no read gate, nothing voided
     h.read_gate = -1;
     h.install_p = -1;
+    h.install_gate_floor = -1;
     h.n_voided = 0;
     h.n_pins = 0;
     size_t hsize;
@@ -4717,7 +4720,8 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                         .logged_out_term = h.logged_out_term,
                         .journal_floor = h.journal_floor,
                         .read_gate = h.read_gate,
-                        .install_p = h.install_p};
+                        .install_p = h.install_p,
+                        .install_gate_floor = h.install_gate_floor};
     int64_t prev = -1;
     for (uint32_t i = 0; i < h.n_empty; ++i) {
         int64_t lsn;
@@ -6264,6 +6268,11 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
         own_commit = state_.commit_lsn;
         durable_.read_gate = k_install_in_progress;
         durable_.install_p = p;
+        // A gate an earlier install left unreached stays: its regions may hold data up to it (read_gate_ holds the
+        // gate in force until this install completes; a restart reads the floor saved here).
+        if (read_gate_ >= 0 && read_gate_ != k_install_in_progress) {
+            durable_.install_gate_floor = std::max(durable_.install_gate_floor, read_gate_);
+        }
         durable_.durable_commit_lsn = std::max(durable_.durable_commit_lsn, own_commit);
         // Every record above it is dropped by the install (its blocks freed by truncate()), and a restart must not
         // read one as live: voided before anything is freed. A missing slot has no record of its own here (one a
@@ -6389,7 +6398,7 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         std::lock_guard al{apply_mu_};
         std::lock_guard sl{state_mu_};
         commit = control_only ? own_commit : t.data_watermark;
-        gate = control_only ? p : std::max(w_hi, p);
+        gate = std::max(control_only ? p : std::max(w_hi, p), durable_.install_gate_floor);
         // A full install's tail stops at S, not at the read gate: catch-up fetches a slot only below a committed Sync's
         // watermark, because a login can't drop one there (the runner relies on it). (S, W_hi] isn't certified anywhere
         // yet; the Sync or login that certifies it marks it missing then, and reads here stay refused until commit_lsn
@@ -6443,6 +6452,7 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         durable_.journal_floor = commit;
         durable_.read_gate = gate;
         durable_.install_p = -1;
+        durable_.install_gate_floor = -1;
         // The voided records at or below the new commit_lsn are ones recovery no longer reads; those above stay voided
         // until a write or fill replaces them.
         durable_.install_voided.erase(durable_.install_voided.begin(), durable_.install_voided.upper_bound(commit));

@@ -2988,6 +2988,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     s.journal_floor = 1;
     s.read_gate = 9;
     s.install_p = 11;
+    s.install_gate_floor = 10;
     s.install_voided = {12, 13, 15};
     {
         auto const v6 = encode_durable_state(s);
@@ -3008,7 +3009,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
     constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
     // the install fields, and the voided dLSNs' and the pins' counts
-    constexpr size_t k_v6_header = k_v5_header + 3 * sizeof(int64_t) + 2 * sizeof(uint32_t);
+    constexpr size_t k_v6_header = k_v5_header + 4 * sizeof(int64_t) + 2 * sizeof(uint32_t);
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
     auto const older = [&v6](size_t header, uint32_t version) {
         std::vector< uint8_t > img(v6.begin(), v6.begin() + header);
@@ -3024,6 +3025,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     expected.journal_floor = -1;
     expected.read_gate = -1;
     expected.install_p = -1;
+    expected.install_gate_floor = -1;
     EXPECT_EQ(*d5, expected);
 
     auto const v4 = older(k_v4_header, 4); // no logout either
@@ -3485,6 +3487,23 @@ TEST_F(CraftRaftEntriesTest, ARestartedInstallKeepsThePItsBarrierWentUpWith) {
     ASSERT_TRUE(p) << p.error().message();
     EXPECT_EQ(*p, 5);
     (void)homeblocks::detail::sync_get(dev_->stop_apply());
+}
+
+// A later install doesn't lower a gate an earlier one left unreached: that one's fuzzy regions may hold data up to it.
+TEST_F(CraftRaftEntriesTest, ALaterInstallKeepsAnUnreachedReadGate) {
+    {
+        auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+        ASSERT_TRUE(p) << p.error().message();
+        craft_snapshot::snapshot_meta meta{
+            .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+        ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/10, *p, /*control_only=*/false));
+        ASSERT_EQ(dev_->read_gate(), 10);
+    }
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{.raft_idx = 200, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_EQ(dev_->read_gate(), 10);
 }
 
 // The install barrier checkpoints as it goes up, a control-only install's too: this member's own commits up to its

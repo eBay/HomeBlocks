@@ -159,6 +159,9 @@ private:
     // the last snapshot, so with nothing committed past lsn the snapshot's pin is released first, which commits an
     // entry past it. Once per lsn; a release that fails is asked again at the next request.
     void ask_newer_snapshot(int64_t lsn, uint32_t digest);
+    // Completes the install of the snapshot at lsn once every object was received; true once that is durable. Never
+    // serves a half-installed volume: false leaves apply_snapshot() refusing it.
+    bool complete_receive(int64_t lsn);
     std::atomic< int64_t > newer_snapshot_asked_{-1};
     shared< std::atomic< int64_t > > newer_snapshot_releasing_{std::make_shared< std::atomic< int64_t > >(-1)};
 
