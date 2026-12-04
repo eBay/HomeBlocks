@@ -25,6 +25,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
 #include <sisl/settings/settings.hpp>
@@ -467,16 +468,27 @@ private:
 #endif
 };
 
-// Stands in for the CRAFT frontend: records the exposures it hears of, and answers with a settable address.
-class FakeExposureHandler : public homeblocks::exposure_handler {
+// Stands in for the CRAFT frontend: records the replicas and exposures it hears of, and answers with a settable address
+// for the replicas it has been told of.
+class FakeExposureHandler : public homeblocks::craft_handler {
 public:
+    void on_volume_created(homeblocks::volume_id_t const& id, std::string const&,
+                           homeblocks::volume_handle const&) override {
+        std::lock_guard lk{mu_};
+        announced_.insert(id);
+    }
+    void on_volume_removed(homeblocks::volume_id_t const& id) override {
+        std::lock_guard lk{mu_};
+        announced_.erase(id);
+    }
     void on_exposure_changed(homeblocks::volume_id_t const& id, homeblocks::exposure_state const& s) override {
         std::this_thread::sleep_for(change_delay_.load());
         std::lock_guard lk{mu_};
         changes_[id].push_back(s);
     }
-    std::optional< std::pair< std::string, uint16_t > > local_endpoint(homeblocks::volume_id_t const&) override {
+    std::optional< std::pair< std::string, uint16_t > > local_endpoint(homeblocks::volume_id_t const& id) override {
         std::lock_guard lk{mu_};
+        if (!announced_.contains(id)) { return std::nullopt; }
         return address_;
     }
     std::optional< std::pair< std::string, std::string > > mint_credential() override {
@@ -504,6 +516,7 @@ private:
     mutable std::mutex mu_;
     std::optional< std::pair< std::string, uint16_t > > address_{std::pair{std::string{"10.0.0.1"}, uint16_t{4420}}};
     std::map< homeblocks::volume_id_t, std::vector< homeblocks::exposure_state > > changes_;
+    std::set< homeblocks::volume_id_t > announced_;
     int mints_{0};
     std::atomic< std::chrono::milliseconds > change_delay_{std::chrono::milliseconds{0}};
 };

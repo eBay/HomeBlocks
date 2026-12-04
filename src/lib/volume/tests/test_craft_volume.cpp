@@ -1329,7 +1329,7 @@ public:
     std::shared_ptr< test_common::FakeExposureHandler > handler =
         std::make_shared< test_common::FakeExposureHandler >();
 
-    void TearDown() override { hb()->set_exposure_handler(nullptr); }
+    void TearDown() override { hb()->set_craft_handler(nullptr); }
 
     volume_id_t create_exposable(std::string const& base) {
         auto info = craft_vol_info(base);
@@ -1361,7 +1361,7 @@ public:
 };
 
 TEST_F(CraftExposureTest, AnExposeReturnsOnceAppliedAndThisMemberPublishesItsEndpoint) {
-    hb()->set_exposure_handler(handler);
+    hb()->set_craft_handler(handler);
     auto const id = create_exposable("craft_expose");
     EXPECT_EQ(hb()->get_exposure(id), exposure_state{});
 
@@ -1387,7 +1387,7 @@ TEST_F(CraftExposureTest, AnExposeReturnsOnceAppliedAndThisMemberPublishesItsEnd
 }
 
 TEST_F(CraftExposureTest, AnotherClientTakesOverWithAFreshCredential) {
-    hb()->set_exposure_handler(handler);
+    hb()->set_craft_handler(handler);
     auto const id = create_exposable("craft_expose_handover");
     auto const first = expose(id, client_a);
     ASSERT_TRUE(first);
@@ -1408,7 +1408,7 @@ TEST_F(CraftExposureTest, AnotherClientTakesOverWithAFreshCredential) {
 }
 
 TEST_F(CraftExposureTest, AConcealClearsTheExposureOfItsClientOrOfAny) {
-    hb()->set_exposure_handler(handler);
+    hb()->set_craft_handler(handler);
     auto const id = create_exposable("craft_conceal");
     ASSERT_TRUE(expose(id, client_a));
     ASSERT_TRUE(wait_for_own_endpoint(id));
@@ -1429,7 +1429,7 @@ TEST_F(CraftExposureTest, AConcealClearsTheExposureOfItsClientOrOfAny) {
 }
 
 TEST_F(CraftExposureTest, RemovingAnExposedPartitionClearsItsExposure) {
-    hb()->set_exposure_handler(handler);
+    hb()->set_craft_handler(handler);
     auto const id = create_exposable("craft_expose_removed");
     ASSERT_TRUE(expose(id, client_a));
     ASSERT_TRUE(wait_for_own_endpoint(id));
@@ -1442,7 +1442,7 @@ TEST_F(CraftExposureTest, RemovingAnExposedPartitionClearsItsExposure) {
 
 TEST_F(CraftExposureTest, NothingIsPublishedUntilTheReplicaCanServe) {
     handler->set_address(std::nullopt);
-    hb()->set_exposure_handler(handler);
+    hb()->set_craft_handler(handler);
     auto const id = create_exposable("craft_expose_not_ready");
     ASSERT_TRUE(expose(id, client_a));
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1458,7 +1458,7 @@ TEST_F(CraftExposureTest, NothingIsPublishedUntilTheReplicaCanServe) {
 }
 
 TEST_F(CraftExposureTest, AMovedAddressIsPublishedWithTheSameCredential) {
-    hb()->set_exposure_handler(handler);
+    hb()->set_craft_handler(handler);
     auto const id = create_exposable("craft_expose_moved");
     ASSERT_TRUE(expose(id, client_a));
     auto const before = wait_for_own_endpoint(id);
@@ -1478,7 +1478,7 @@ TEST_F(CraftExposureTest, AMovedAddressIsPublishedWithTheSameCredential) {
 // The exposure comes back from its record and the log, without the handler: setting it reports the exposure once, and
 // nothing new is proposed, the endpoint being in it already.
 TEST_F(CraftExposureTest, AnExposureSurvivesARestartAndIsReportedOnceTheHandlerIsSet) {
-    hb()->set_exposure_handler(handler);
+    hb()->set_craft_handler(handler);
     auto const id = create_exposable("craft_expose_restart");
     ASSERT_TRUE(expose(id, client_a));
     ASSERT_TRUE(wait_for_own_endpoint(id));
@@ -1490,7 +1490,7 @@ TEST_F(CraftExposureTest, AnExposureSurvivesARestartAndIsReportedOnceTheHandlerI
         EXPECT_EQ(hb()->get_exposure(id), before) << "restart " << i;
 
         auto const restarted = std::make_shared< test_common::FakeExposureHandler >();
-        hb()->set_exposure_handler(restarted);
+        hb()->set_craft_handler(restarted);
         EXPECT_EQ(restarted->changes(id), std::vector< exposure_state >{*before}) << "restart " << i;
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         EXPECT_EQ(hb()->get_exposure(id), before) << "restart " << i;

@@ -142,7 +142,7 @@ private:
     };
     mutable std::mutex craft_exposure_mu_;
     std::unordered_map< volume_id_t, craft_exposure_rec > craft_exposures_; // guarded by craft_exposure_mu_
-    shared< exposure_handler > exposure_handler_;                           // guarded by craft_exposure_mu_
+    shared< craft_handler > craft_handler_;                                 // guarded by craft_exposure_mu_
     // Groups still replaying their logs at boot: their state may be behind or ahead of the log until done.
     std::unordered_set< volume_id_t > craft_exposure_replaying_; // guarded by craft_exposure_mu_
     ExposureReconciler craft_reconciler_{[this](volume_id_t id) { return reconcile_craft_exposure(id); }};
@@ -215,7 +215,7 @@ public:
     [[nodiscard]] async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) final;
     [[nodiscard]] async_status conceal_volume(volume_id_t id, std::string client_name) final;
     std::optional< exposure_state > get_exposure(volume_id_t const& id) const final;
-    void set_exposure_handler(std::shared_ptr< exposure_handler > handler) final;
+    void set_craft_handler(std::shared_ptr< craft_handler > handler) final;
     void reconcile_exposure(volume_id_t const& id) final { trigger_craft_reconcile(id); }
 
     // Index
@@ -262,6 +262,8 @@ public:
     void on_craft_exposure_commit(volume_id_t const& group_id, int64_t lsn, CraftEntryType type, sisl::blob const& key,
                                   cintrusive< homestore::repl_req_ctx > const& ctx, bool replaying);
     void remove_craft_exposure(volume_id_t const& group_id);
+    void notify_craft_volume_created(volume_handle const& vol);
+    bool is_craft_destroyed(volume_id_t const& id);
     // CRAFT: a group got its listener (`recovered`: its log is still to replay), or has replayed its log. Once
     // replayed, the handler hears of the group's exposure and this member's endpoint is reconciled.
     void on_craft_group_listened(volume_id_t const& group_id, bool recovered);
