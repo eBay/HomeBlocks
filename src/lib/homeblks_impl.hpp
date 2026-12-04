@@ -229,7 +229,7 @@ public:
     [[nodiscard]] result< volume_stats > get_stats(volume_id_t id) const final;
     std::vector< volume_id_t > volume_ids() const final;
     [[nodiscard]] result< std::vector< volume_id_t > > partition_ids() const final;
-    [[nodiscard]] async_status purge_volume(volume_id_t const& id) final;
+    [[nodiscard]] async_status purge_volume(volume_id_t id) final;
 
     [[nodiscard]] async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) final;
     [[nodiscard]] async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) final;

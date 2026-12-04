@@ -408,7 +408,7 @@ public:
     // partition whose other members are gone is lost. Act only on an answer you trust.
     // Idempotent: a partition already leaving answers OK. volume_error::UNKNOWN_VOLUME if this node holds neither the
     // group nor a replica.
-    [[nodiscard]] virtual async_status purge_volume(volume_id_t const& id) = 0;
+    [[nodiscard]] virtual async_status purge_volume(volume_id_t id) = 0;
 
     // CRAFT partition move: replaces member `out` of volume `id`'s RAFT group with `in`. Not supported yet: returns
     // std::errc::not_supported until reconfiguration lands behind this same call.

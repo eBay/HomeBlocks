@@ -1469,7 +1469,7 @@ result< std::vector< volume_id_t > > HomeBlocksImpl::partition_ids() const {
     return std::vector< volume_id_t >{ids.begin(), ids.end()};
 }
 
-async_status HomeBlocksImpl::purge_volume(volume_id_t const& id) {
+async_status HomeBlocksImpl::purge_volume(volume_id_t id) {
     // Counted like a create: a shutdown either waits for this purge or is seen by it, before it touches HomeStore.
     struct PurgeRef {
         HomeBlocksImpl& hb;
