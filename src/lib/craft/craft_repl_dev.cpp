@@ -376,27 +376,26 @@ public:
     //
     // random_worker sends to exactly one reactor (least_busy_io would send to every IO reactor, starting several
     // runners). iomgr runs a message inline when its target is the caller's own reactor, so such a delivery is
-    // declined and another worker is drawn, up to k_spawn_draws times. If every draw is the caller (it is the only
-    // worker, or unlucky), returns false and the runner starts from HomeBlocks' sweep instead
+    // declined (draw_off_caller()) and another worker is drawn, up to k_spawn_draws times. If every draw is the caller
+    // (it is the only worker, or unlucky), returns false and the runner starts from HomeBlocks' sweep instead
     // (start_catch_up_runner()): that timer runs on a user reactor, never a worker, so its first draw is never the
     // caller. Not a dedicated user reactor, because HomeBlocks' all_user timers would be registered on it too, and
     // iomgr can fire one there after its teardown. Throws if no reactor took a message.
     static constexpr int k_spawn_draws = 8;
     bool spawn(std::function< void() > fn) override {
-        auto task = std::make_shared< std::function< void() > >(std::move(fn));
-        auto* const caller = iomanager.this_reactor();
+        auto const task = std::make_shared< std::function< void() > >(std::move(fn));
+        auto const deliver = [](auto const& msg) {
+            return iomanager.run_on_forget(iomgr::reactor_regex::random_worker, msg);
+        };
         for (int draw = 0; draw < k_spawn_draws; ++draw) {
-            auto declined = std::make_shared< bool >(false);
-            int const sent = iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [task, declined, caller] {
-                // Inline on the caller's own reactor: run_on_forget() hasn't returned, so the flag is read below.
-                if (caller != nullptr && iomanager.this_reactor() == caller) {
-                    *declined = true;
-                    return;
-                }
-                (*task)();
-            });
-            if (sent == 0) throw std::runtime_error("catch-up spawn: no worker reactor took the runner");
-            if (!*declined) return true;
+            switch (draw_off_caller(deliver, task)) {
+            case SpawnDraw::delivered:
+                return true;
+            case SpawnDraw::not_taken:
+                throw std::runtime_error("catch-up spawn: no worker reactor took the runner");
+            case SpawnDraw::ran_inline:
+                break;
+            }
         }
         return false;
     }

@@ -4388,6 +4388,53 @@ TEST_F(CraftRaftEntriesTest, ASyncDuringABackoffWaitsForTheRetry) {
     EXPECT_EQ(fetcher_.range_requests[1], (std::vector< LsnRange >{{3, 5}}));
 }
 
+// draw_off_caller() declines only a message run inline, on the caller's thread before the delivery returns. One queued
+// on the caller's own reactor (iomgr does so for another fiber of it) runs the task later: declining it would drop the
+// runner while spawn() reported it started.
+TEST(DrawOffCaller, AnInlineDeliveryIsDeclinedWithoutRunningTheTask) {
+    int runs = 0;
+    auto const task = std::make_shared< std::function< void() > >([&runs] { ++runs; });
+    auto const inline_deliver = [](auto const& msg) {
+        msg();
+        return 1;
+    };
+    EXPECT_EQ(draw_off_caller(inline_deliver, task), SpawnDraw::ran_inline);
+    EXPECT_EQ(runs, 0);
+}
+
+TEST(DrawOffCaller, ADeliveryQueuedOnTheCallersThreadRunsTheTask) {
+    int runs = 0;
+    auto const task = std::make_shared< std::function< void() > >([&runs] { ++runs; });
+    std::vector< std::function< void() > > queue; // this thread's reactor queue, drained after the caller returns
+    auto const queued_deliver = [&queue](auto const& msg) {
+        queue.emplace_back(msg);
+        return 1;
+    };
+    EXPECT_EQ(draw_off_caller(queued_deliver, task), SpawnDraw::delivered);
+    EXPECT_EQ(runs, 0);
+    for (auto& m : queue)
+        m();
+    EXPECT_EQ(runs, 1);
+}
+
+TEST(DrawOffCaller, ADeliveryToAnotherThreadRunsTheTask) {
+    std::atomic< int > runs{0};
+    auto const task = std::make_shared< std::function< void() > >([&runs] { ++runs; });
+    std::thread other;
+    auto const other_deliver = [&other](auto const& msg) {
+        other = std::thread{msg};
+        return 1;
+    };
+    EXPECT_EQ(draw_off_caller(other_deliver, task), SpawnDraw::delivered);
+    other.join();
+    EXPECT_EQ(runs.load(), 1);
+}
+
+TEST(DrawOffCaller, ADeliveryNobodyTookIsReported) {
+    auto const task = std::make_shared< std::function< void() > >([] {});
+    EXPECT_EQ(draw_off_caller([](auto const&) { return 0; }, task), SpawnDraw::not_taken);
+}
+
 // A runner the backend can't start off the caller's reactor isn't run there: a retry is due at once, without costing a
 // failed pass, and the next sweep starts it.
 TEST_F(CraftRaftEntriesTest, ARunnerTheBackendCantStartIsStartedByTheSweep) {

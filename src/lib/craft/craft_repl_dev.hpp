@@ -36,6 +36,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -138,6 +139,32 @@ struct FetchRangeResult {
 // HomeStore. Production code passes HomeStoreCraftJournalBackend (defined in
 // craft_repl_dev.cpp).
 
+// One attempt at handing `task` to a single reactor through `deliver` (a run_on_forget to one reactor: it takes the
+// message and returns how many reactors took it). A message the transport runs inline, on this thread before deliver()
+// returns, is declined without running the task: inline, the task would hold the caller until its first suspension.
+// Detected by thread and timing, not by reactor, because the same reactor can also queue it (iomgr queues a delivery
+// from another fiber of that reactor), and a queued delivery must run the task.
+enum class SpawnDraw { delivered, ran_inline, not_taken };
+template < typename Deliver >
+SpawnDraw draw_off_caller(Deliver&& deliver, std::shared_ptr< std::function< void() > > const& task) {
+    struct State {
+        std::thread::id const caller{std::this_thread::get_id()};
+        std::atomic< bool > in_call{true}; // deliver() hasn't returned yet
+        bool declined{false};              // written and read only on the caller's thread
+    };
+    auto const st = std::make_shared< State >();
+    int const sent = deliver([task, st] {
+        if (std::this_thread::get_id() == st->caller && st->in_call.load(std::memory_order_acquire)) {
+            st->declined = true;
+            return;
+        }
+        (*task)();
+    });
+    st->in_call.store(false, std::memory_order_release);
+    if (sent == 0) return SpawnDraw::not_taken;
+    return st->declined ? SpawnDraw::ran_inline : SpawnDraw::delivered;
+}
+
 class CraftJournalBackend {
 public:
     // Allocate blocks and write the data payload. Called BEFORE write_slot for non-zero writes.
@@ -184,8 +211,9 @@ public:
     // Fails the writes in flight past their deadline (see JournalWriteDeadlines). HomeBlocks calls it every second.
     virtual void expire_overdue() {}
     // Runs `fn` off the caller, on a reactor of the backend's choosing: how the catch-up runner leaves the serial apply
-    // queue (request_catch_up()). Returns false, without running it, if no reactor other than the caller's can take it
-    // now; the runner is then started by the next retry_catch_up(). The default runs it inline, for a test backend
+    // queue (request_catch_up()). Returns true once `fn` is handed off to run elsewhere or later, never inline on the
+    // caller; false, without running it, if only an inline delivery was possible (draw_off_caller()). The runner is
+    // then started by the next retry_catch_up(). The default runs it inline, for a test backend
     // that has no reactors; the runner then holds its caller until its first suspension, which a mock peer that
     // answers at once never reaches.
     virtual bool spawn(std::function< void() > fn) {
