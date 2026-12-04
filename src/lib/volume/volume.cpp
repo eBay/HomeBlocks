@@ -270,6 +270,9 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
     auto dev = make_craft_dev(std::move(journal), my_id);
     // Nothing reaches the device before it recovered. A recovery that fails faults the partition (logged), which then
     // refuses client I/O and peer fetches.
+    // Held before recover() requeues the pending entries (a replica created for an install), and checked again where
+    // it's published, for a record loaded meanwhile.
+    if (before_publish) before_publish(*dev);
     auto const recovered = co_await dev->recover();
     // Then the entries committed meanwhile, in log order and outside the lock, ahead of any that commits from now on:
     // those wait in the hold until it is empty and the device published.

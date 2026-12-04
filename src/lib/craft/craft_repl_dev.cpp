@@ -6212,10 +6212,7 @@ void CraftReplDev::hold_new_replica_for_install() {
     }
     std::lock_guard lk{state_mu_};
     catch_up_held_ = true;
-    // What begin_snapshot_install() saves, once it does: the barrier isn't durable until then.
-    durable_.read_gate = k_install_in_progress;
-    durable_.install_p = state_.last_append_lsn;
-    install_barrier_durable_ = false;
+    install_barrier_durable_ = false; // begin_snapshot_install() drains, then saves it
     LOGI("snapshot install: barrier up on a new replica, saved when the install begins");
 }
 
@@ -6231,8 +6228,27 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
             // barrier, because a restart trimmed the tail to the durable commit since.
             p = durable_.install_p >= 0 ? durable_.install_p : state_.last_append_lsn;
         }
-        // The barrier's save failed when it went up: nothing may be replaced or freed before it is durable.
+        // The barrier's save failed when it went up, or it went up in memory on a new replica
+        // (hold_new_replica_for_install()): nothing may be replaced or freed before it is durable. And not before what
+        // was admitted before it ends: on a new replica held at a restart, recover() may have started applies.
         if (!durable) {
+            auto const deadline = std::chrono::steady_clock::now() + timeout;
+            while (!snapshot_drained()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    LOGW("snapshot install: the partition didn't drain within {}ms; barrier kept, not yet saved",
+                         timeout.count());
+                    return std::unexpected(make_error_condition(std::errc::timed_out));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            {
+                std::lock_guard lk{state_mu_};
+                if (durable_.read_gate != k_install_in_progress) {
+                    // A new replica's: nothing above its commit to void, and P is its tail now.
+                    durable_.read_gate = k_install_in_progress;
+                    durable_.install_p = p = state_.last_append_lsn;
+                }
+            }
             if (auto r = detail::sync_get(persist_state()); !r) {
                 LOGE("snapshot install: persisting the barrier failed again: {}", r.error().message());
                 return std::unexpected(r.error());

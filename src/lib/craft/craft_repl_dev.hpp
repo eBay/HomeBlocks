@@ -990,8 +990,8 @@ public:
     result< int64_t > begin_snapshot_install(std::chrono::milliseconds timeout);
     // The barrier on a replica created for an install and not yet published, up in memory only, because it holds
     // nothing to checkpoint or void. The receive record saved before the volume's first record is what makes it
-    // durable: a restart that finds that record raises it again here. begin_snapshot_install() then saves it. A no-op
-    // while one is up.
+    // durable: a restart that finds that record raises it again here, before recover() requeues anything.
+    // begin_snapshot_install() then waits out what was admitted before it and saves it. A no-op while one is up.
     void hold_new_replica_for_install();
     // Installs one region batch: the volume over [start, end) becomes exactly the batch (requirement 2). Verifies the
     // data against its checksums, deletes the range's index entries (their blocks are freed by
@@ -1180,6 +1180,8 @@ public:
 
     // Faults the partition, as a failure would.
     void fault_for_test() { fault(); }
+    // An op admitted before a barrier went up, still running: the barrier's drain waits for it.
+    void add_active_ops_for_test(int64_t n) { active_ops_.fetch_add(n); }
 #endif
 
 private:

@@ -3633,6 +3633,23 @@ TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedWhenItsInstallBegins) {
     EXPECT_TRUE(store->saved->install_voided.empty());
 }
 
+// Held at a restart, a new replica may have applies running that recover() started: the install's begin waits them out
+// before it saves the barrier, which stays up meanwhile.
+TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedOnlyOnceWhatRanBeforeItEnds) {
+    auto* store = with_store();
+    dev_->hold_new_replica_for_install();
+    dev_->add_active_ops_for_test(1);
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{50}));
+    EXPECT_TRUE(dev_->snapshot_installing());
+    EXPECT_FALSE(store->saved);
+    dev_->add_active_ops_for_test(-1);
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_EQ(store->saved->install_p, *p);
+}
+
 // A full install marks missing only up to S: catch-up fills a slot only below a committed Sync's watermark, where no
 // login can drop it. (S, W_hi] waits for the Sync or login that certifies it, and reads stay refused until then.
 TEST_F(CraftRaftEntriesTest, AFullInstallFetchesNothingAboveS) {
