@@ -341,6 +341,7 @@ reject one a login it has committed dropped (see [rpcs.md](rpcs.md) #8).
 `InternalLogin { version, client_token, term, rs_commit_lsn }` — see [rpcs.md](rpcs.md) and the wiki for apply semantics
 (unchanged by the client-surface reshaping above). `CreateVolume { version, id, size, page_size, members[], name }`
 is a partition's first entry, applied by the volume layer (below); an entry of another `version` is rejected.
+`DeleteVolume { version }` deletes the partition, also applied by the volume layer (Deleting a partition, below).
 
 ---
 
@@ -388,19 +389,24 @@ partition runs on the other two until a partition move replaces it (see [Members
 replica](#members-without-a-replica)).
 
 If a create that formed the group fails, or nothing commits within `craft_create_volume_timeout_ms` (default 30s), it
-destroys the group again: a member that already created its replica removes it when the group is destroyed. The page
+deletes the group again (a `DeleteVolume`, see [Deleting a partition](#deleting-a-partition)), waiting for it within
+`craft_raft_propose_timeout_ms` and never longer than `craft_create_volume_timeout_ms`: a member that already
+created its replica removes it when the group is destroyed. The page
 size must be 4096, the node's data block size, the volume size a positive multiple of it, the name at most 99 bytes
 without NUL, and the id `craft_volume_id(name)`; otherwise the create fails with `invalid_argument`. Retrying a create
-that succeeded (same id, size, page size and name) returns the volume; any other create with that id fails with
-`invalid_argument`. A concurrent create of the same volume fails with `operation_in_progress`, and so does one made
-while an earlier RAFT group of the volume is still being destroyed: HomeStore reaps a destroyed group, and the replicas
-follow it, `repl_dev_cleanup_interval_sec` (a minute by default) after its destroy commits. A create never proposes
+that succeeded (same id, size, page size and name, and the members its RAFT group has, in any order) returns the
+volume; any other create with that id fails with `invalid_argument`. A concurrent create of the same volume fails with
+`operation_in_progress`, and so does one made while an earlier RAFT group of the volume is still being destroyed:
+HomeStore reaps a destroyed group, and the replicas follow it, `repl_dev_cleanup_interval_sec` (a minute by default)
+after its destroy commits. So does a retry on a member where a failed create's rollback hasn't applied yet (its
+`DeleteVolume` was forwarded, or timed out, and may still delete the group), until the group is destroyed, even once
+the replica is there. A create never proposes
 into, or destroys, a group of the volume that it didn't form, and fails with `operation_in_progress` instead: one that a
 concurrent create on another member installs here, or one that outlived an earlier create without a replica on this
 member (the member crashed before the rollback, or its own create failed), which stays until it is destroyed.
 
-The legacy `async_read` / `async_write` / `async_unmap` and `remove_volume` return `operation_not_supported` on a CRAFT
-volume. What follows a create, a restart included, is next.
+The legacy `async_read` / `async_write` / `async_unmap` return `operation_not_supported` on a CRAFT volume;
+`remove_volume` deletes it (Deleting a partition, below). What follows a create, a restart included, is next.
 
 ---
 
@@ -456,10 +462,51 @@ can't serve (faulted, offline, or the node restricted), hands RAFT leadership to
 at most once per `craft_leadership_handoff_backoff_ms` (default 10 s): while it led, every login for the partition
 would fail. The gauge `craft_groups_without_replica` counts the groups without one on the node.
 
-### Destroying a group
+### Deleting a partition
 
-A group destroy (a failed create's rollback, for now) removes every member's replica when HomeStore's reaper runs, a
-minute after the destroy commits, with the replica's state record. Its CRAFT ops are refused from the destroy on.
+`remove_volume(id)` deletes a CRAFT partition from any member, best effort, as Access Manager's delete does. It
+proposes a `DeleteVolume` entry to the partition's RAFT group, forwarded to the leader when this member doesn't lead,
+and answers with HomeStore's `propose()`: once the entry committed when this member leads (it applies the entry within
+the commit, so it has left the group), or once the leader accepted it when forwarded (a leader that fails before
+committing loses it). Every member leaves the group as it applies the entry, so the partition's CRAFT ops are refused
+from then on; HomeStore's reaper destroys the group a minute later (`repl_dev_cleanup_interval_sec`), and each member's
+replica and state record go with it; a request still waiting on a proposal of the group then ends with `timed_out`. A
+partition this node doesn't know, or one already deleted here, answers `volume_error::UNKNOWN_VOLUME`; so does a delete
+that another delete of the partition beat to it. A group without a leader (just formed, or right after a restart)
+answers `NOT_LEADER`, and one not active yet `volume_error::OFFLINE`, nothing proposed: resend. A delete without an
+answer within `craft_raft_propose_timeout_ms` (10 s) answers `timed_out`: its entry may still commit, and resending it
+is safe. A shutdown ends the wait the same way, even with no deadline (0). In restricted mode, or once the node shuts
+down, a delete answers `operation_not_supported`, as a create does.
+
+What a delete leaves, failed or lost, the reconcile clears: OM's BM compares `partition_ids()` with the partitions OM
+assigns to the node and purges the others (`purge_volume()`), as Access Manager's `remove_stale_volumes` drops the
+volumes OM no longer lists.
+
+A failed create's rollback deletes its group the same way, from whichever member the create ran on. OM still lists a
+volume whose create it retries, so the reconcile can't stand in for a rollback: until the group goes, a retry on the
+member the rollback ran on answers `operation_in_progress` while the rollback's `DeleteVolume` may delete the group
+without having applied there (forwarded, or timed out).
+
+A member down while its partition was deleted, or moved away, that comes back only after its peers' reaper destroyed
+the group (a minute after the delete) finds nobody to answer it: it keeps the group and its replica. (One back sooner
+still gets the delete from the group's leader, whose RAFT server runs until the reaper.) `partition_ids()` lists every
+partition the node holds, its
+groups without a replica here included, but those whose delete or purge already applied here (one still in flight is
+listed): what OM compares with the partitions it assigns to the node. It answers `operation_not_supported` rather than
+a list in legacy mode, and while the node shuts down, when it couldn't list the groups: a partial list would show
+partitions as lost. `purge_volume(id)` drops one here only: the member leaves the group without a RAFT round, needing
+neither a quorum nor a leader, and its replica goes as the group is reaped. On a partition that is still alive it takes
+the member out of the group for good (the group goes on one member short; a partition whose other members are gone is
+lost), so it is for OM to decide. A purge is idempotent: one of a partition already leaving answers OK. It answers
+`volume_error::UNKNOWN_VOLUME` when the node holds neither the group nor a replica, and `operation_not_supported` in
+legacy mode, in restricted mode, or once the node shuts down. A purge and a `DeleteVolume` applying here at once leave
+the group once: the later finds it leaving. A `CreateVolume` that applies here after a purge (a peer's create) makes no
+replica; one applying while the purge runs makes one that goes with the group.
+
+The counters `craft_partitions_deleted` and `craft_partitions_purged` count the partitions this node left through a
+`DeleteVolume` (deletes, and failed creates' rollbacks) and through a purge; `craft_partition_teardowns_failed` those it
+failed to leave or to roll back, or whose replica it couldn't start removing as their group went. A purge retries each;
+a restart also removes a replica whose group is gone.
 
 ### Snapshots and member changes
 
@@ -473,7 +520,6 @@ compaction isn't sent one: it stays behind until a partition move replaces it. `
   gives up on one it can't reach, and the receiver then rolls the create back. The partition contract wants the create
   to succeed once two of three members have it, the third joining when it is back (tracked with S8 in
   [subtasks.md](subtasks.md)).
-- `remove_volume` doesn't delete a CRAFT volume yet (SDSTOR-26581).
 - No journal retention cap: a member that stops committing holds `all_committed_lsn`, and with it every member's
   journal (S10).
 - A crash leaks blocks, never frees one twice: those superseded since the last checkpoint, and those it catches
@@ -481,6 +527,23 @@ compaction isn't sent one: it stays behind until a partition move replaces it. `
 - The Empty verdicts and the login history are kept for the partition's lifetime.
 - A member behind the compaction keeps serving the session it knows: it can serve, and index, a slot a Sync past the
   compaction voided if it holds that slot.
+- A partition's ID is OM's for the whole life of its volume: a deleted partition never comes back. The one ID that does
+  is a failed create's, when OM retries it. The retry gets a RAFT group of the same ID as the failed attempt's, which
+  its rollback deleted, and RAFT never expects a group ID to come back:
+  - While a member's reaper hasn't destroyed the old group yet, the create there answers `operation_in_progress`.
+  - On the member that led the old group, the create fails `NOT_LEADER` until that member's process restarts:
+    nuraft_mesg keeps its old leader flag for the group.
+  - A member that joined the failed group and was away from before its rollback committed until its peers reaped the
+    old group never gets the rollback. It keeps the old group, and the replica if the CreateVolume applied there first:
+    a replica that never served, as the create failed. A retry that makes it a member again would meet its old RAFT
+    log and term under the new group's ID. `partition_ids()` lists the leftover, and `purge_volume()` drops it.
+- A delete's OK from a member that doesn't lead means the leader accepted its entry, not that it committed:
+  HomeStore's `propose()` answers a forwarded entry at the leader's accept. A leader that fails before committing loses
+  the delete, and the reconcile covers it, as it covers a delete that failed.
+- A failed create's rollback whose `DeleteVolume` was forwarded, or timed out, leaves its outcome open: it may still
+  delete the group, after a late `CreateVolume`. The member it ran on refuses a create retry until the group is
+  destroyed, but forgets that at a restart; another member can answer a retry with its replica before the
+  `DeleteVolume` applies there, and that replica then goes with the group.
 
 ---
 

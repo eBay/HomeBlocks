@@ -13,6 +13,8 @@
  *
  *********************************************************************************/
 
+#include <algorithm>
+#include <filesystem>
 #include <future>
 #include <string>
 
@@ -20,7 +22,10 @@
 #include <sisl/options/options.h>
 #include <sisl/flip/flip_client.hpp>
 #include <iomgr/iomgr_flip.hpp>
+#include <homestore/homestore.hpp>
+#include <homestore/replication_service.hpp>
 #include "hb_internal.hpp"
+#include "home_blks_config.hpp"
 #include "test_common.hpp"
 #include <volume/volume.hpp>
 
@@ -37,15 +42,16 @@ SISL_OPTION_GROUP(test_volume_setup,
                   (repl_port, "", "repl_port", "this node's RAFT port in CRAFT mode",
                    ::cxxopts::value< uint16_t >()->default_value("47452"), "port"));
 
-SISL_OPTIONS_ENABLE(logging, test_common_setup, test_volume_setup)
+// `config`: --config_path / --override_config, used to shorten HomeStore's repl dev reaper interval in CRAFT mode.
+SISL_OPTIONS_ENABLE(logging, test_common_setup, test_volume_setup, config)
 SISL_LOGGING_DECL(test_volume)
 
 std::unique_ptr< test_common::HBTestHelper > g_helper;
 
 using namespace homeblocks;
 
-// CRAFT volumes can't be removed yet: in CRAFT mode, the cases that remove one skip.
-static constexpr auto no_craft_removal = "CRAFT volumes can't be removed yet";
+// In CRAFT mode, the cases whose IO is the legacy byte API skip: CRAFT volumes reject it.
+static constexpr auto legacy_io = "its IO is the legacy byte API, which CRAFT volumes reject";
 
 class VolumeTest : public ::testing::Test {
 public:
@@ -61,7 +67,7 @@ public:
         vol_info.page_size = 4096;
         vol_info.id = boost::uuids::random_generator()();
         if (craft()) {
-            // A CRAFT volume's id is its name's: the name is unique, as these volumes stay until the end of the run.
+            // A CRAFT volume's id is its name's: the name is unique, so no case meets a group another case left behind.
             vol_info.name += "_" + boost::uuids::to_string(vol_info.id);
             vol_info.id = craft_volume_id(vol_info.name);
             vol_info.repl_mode = replication_mode::CRAFT;
@@ -69,11 +75,47 @@ public:
         }
         return vol_info;
     }
+
+    template < typename Pred >
+    static bool wait_until(Pred&& pred) {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (!pred() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return pred();
+    }
+
+    // Whether the volumes' destroys started (or ended). A CRAFT volume's starts as HomeStore's reaper destroys its RAFT
+    // group, a second after its delete; a legacy volume's at once.
+    static bool destroying(std::vector< volume_id_t > const& ids) {
+        return std::ranges::all_of(ids, [](auto const& id) {
+            auto const vol = g_helper->inst()->get_volume(id);
+            return !vol || (*vol)->is_destroying();
+        });
+    }
+
+    // Deletes a volume, resent as OM resends it while the volume's CRAFT group is still electing its leader (right
+    // after a restart): NOT_LEADER, or OFFLINE while the group isn't active yet.
+    template < typename HB >
+    static status remove_resending(HB const& hb, volume_id_t const& id) {
+        auto const electing = [](status const& st) {
+            return craft() && !st &&
+                (st.error() == craft::make_error_condition(craft::craft_error::NOT_LEADER) ||
+                 st.error() == make_error_condition(volume_error::OFFLINE));
+        };
+        auto st = homeblocks::detail::sync_get(hb->remove_volume(id));
+        for (auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+             electing(st) && std::chrono::steady_clock::now() < deadline;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            st = homeblocks::detail::sync_get(hb->remove_volume(id));
+        }
+        return st;
+    }
 };
 
 #ifdef _PRERELEASE
 TEST_F(VolumeTest, ShutdownWithOutstandingRemoveVol) {
-    if (craft()) { GTEST_SKIP() << no_craft_removal; }
+    if (craft()) { GTEST_SKIP() << legacy_io; }
     std::vector< volume_id_t > vol_ids;
     {
         auto hb = g_helper->inst();
@@ -121,7 +163,7 @@ TEST_F(VolumeTest, ShutdownWithOutstandingRemoveVol) {
 }
 
 TEST_F(VolumeTest, ShutdownWithOutstandingIO) {
-    if (craft()) { GTEST_SKIP() << "its IO is the legacy byte API, which CRAFT volumes reject"; }
+    if (craft()) { GTEST_SKIP() << legacy_io; }
     std::vector< volume_id_t > vol_ids;
     {
         auto hb = g_helper->inst();
@@ -156,7 +198,7 @@ TEST_F(VolumeTest, ShutdownWithOutstandingIO) {
 }
 
 TEST_F(VolumeTest, CreateDestroyVolumeWithOutstandingIO) {
-    if (craft()) { GTEST_SKIP() << no_craft_removal; }
+    if (craft()) { GTEST_SKIP() << legacy_io; }
     std::vector< volume_id_t > vol_ids;
     {
         auto hb = g_helper->inst();
@@ -211,7 +253,6 @@ TEST_F(VolumeTest, CreateDestroyVolumeWithOutstandingIO) {
 #endif
 
 TEST_F(VolumeTest, CreateDestroyVolume) {
-    if (craft()) { GTEST_SKIP() << no_craft_removal; }
     std::vector< volume_id_t > vol_ids;
     {
         auto hb = g_helper->inst();
@@ -239,12 +280,8 @@ TEST_F(VolumeTest, CreateDestroyVolume) {
             auto id = vol_ids[i];
             auto ret = homeblocks::detail::sync_get(vol_mgr->remove_volume(id));
             ASSERT_TRUE(ret);
-            // sleep for a while
-            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            auto vol_ptr = vol_mgr->get_volume(id).value_or(nullptr);
-
             // verify the volume is not there
-            ASSERT_TRUE(vol_ptr == nullptr);
+            ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}));
         }
     }
 
@@ -275,6 +312,25 @@ TEST_F(VolumeTest, ALegacyVolumeHasNoExposure) {
     EXPECT_EQ(r.error(), std::errc::operation_not_supported);
     ASSERT_TRUE(homeblocks::detail::sync_get(hb->remove_volume(id)));
     ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
+}
+
+// This instance runs legacy volumes, which aren't partitions: partition_ids() and purge_volume() are CRAFT's and
+// refuse, and the volume is untouched.
+TEST_F(VolumeTest, PartitionCallsInLegacyMode) {
+    if (craft()) { GTEST_SKIP() << "a legacy-mode case"; }
+    auto hb = g_helper->inst();
+    auto vinfo = gen_vol_info(0);
+    auto const id = vinfo.id;
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb->create_volume(std::move(vinfo))));
+    auto const listed = hb->partition_ids();
+    ASSERT_FALSE(listed);
+    EXPECT_EQ(listed.error(), std::errc::operation_not_supported);
+    auto const purged = homeblocks::detail::sync_get(hb->purge_volume(id));
+    ASSERT_FALSE(purged);
+    EXPECT_EQ(purged.error(), std::errc::operation_not_supported);
+    EXPECT_TRUE(hb->get_volume(id)) << "untouched";
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb->remove_volume(id)));
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}));
 }
 
 TEST_F(VolumeTest, CreateVolumeThenRecover) {
@@ -312,19 +368,15 @@ TEST_F(VolumeTest, CreateVolumeThenRecover) {
         }
     }
 
-    if (craft()) { return; } // CRAFT volumes can't be removed yet
-
     {
         auto hb = g_helper->inst();
         auto vol_mgr = hb;
         for (const auto& id : vol_ids) {
-            auto ret = homeblocks::detail::sync_get(vol_mgr->remove_volume(id));
+            // Right after the restart, a CRAFT volume's group may still be electing its leader.
+            auto ret = remove_resending(vol_mgr, id);
             ASSERT_TRUE(ret);
-            // sleep for a while
-            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            auto vol_ptr = vol_mgr->get_volume(id).value_or(nullptr);
             // verify the volume is not there
-            ASSERT_TRUE(vol_ptr == nullptr);
+            ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}));
         }
     }
 
@@ -332,7 +384,6 @@ TEST_F(VolumeTest, CreateVolumeThenRecover) {
 }
 
 TEST_F(VolumeTest, DestroyVolumeCrashRecovery) {
-    if (craft()) { GTEST_SKIP() << no_craft_removal; }
     auto num_vols = SISL_OPTIONS["num_vols"].as< uint32_t >();
 #ifdef _PRERELEASE
     // every volume crashes: each destroy checks the flip twice, in volume::destroy and in do_remove_volume
@@ -360,9 +411,18 @@ TEST_F(VolumeTest, DestroyVolumeCrashRecovery) {
             auto ret = homeblocks::detail::sync_get(vol_mgr->remove_volume(id));
             ASSERT_TRUE(ret);
         }
+        // the destroys crash before the restart
+        ASSERT_TRUE(wait_until([&vol_ids] { return destroying(vol_ids); }));
     }
-
-    g_helper->restart(2);
+    // The stop waits for the destroys running, each of which crashes at the flip. A remove that backed off (a request
+    // in flight on the volume, such as a checkpoint saving its CRAFT state) left its destroy to the reaper: it resumes
+    // after the restart, and mustn't crash there, so the flip goes in between.
+    g_helper->stop();
+#ifdef _PRERELEASE
+    g_helper->remove_flip("vol_destroy_crash_simulation");
+#endif
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    g_helper->start();
 
     // the resumed destroys complete and the volumes are gone
     ASSERT_TRUE(g_helper->wait_for_volumes_removed(vol_ids));
@@ -370,7 +430,7 @@ TEST_F(VolumeTest, DestroyVolumeCrashRecovery) {
 
 #ifdef _PRERELEASE
 TEST_F(VolumeTest, DestroyVolumeCrashBeforeChunkRelease) {
-    if (craft()) { GTEST_SKIP() << no_craft_removal; }
+    if (craft()) { GTEST_SKIP() << legacy_io; }
     // Crash after the volume superblock is destroyed but before the chunks are released: after the restart nothing owns
     // the chunks, but their allocators still hold the volume's blks. Recovery has to reclaim them.
     auto vinfo = gen_vol_info(0);
@@ -407,7 +467,6 @@ TEST_F(VolumeTest, DestroyVolumeCrashBeforeChunkRelease) {
 // Two removals of one volume at once (e.g. a GC pass and the removal that marked it DESTROYING): only the one that
 // claims the destroy runs it.
 TEST_F(VolumeTest, ConcurrentRemovesDestroyOnce) {
-    if (craft()) { GTEST_SKIP() << no_craft_removal; }
     auto hb = g_helper->inst();
     auto vinfo = gen_vol_info(0);
     auto const id = vinfo.id;
@@ -424,7 +483,14 @@ TEST_F(VolumeTest, ConcurrentRemovesDestroyOnce) {
     while (!vol_ptr->is_destroying()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    ASSERT_TRUE(homeblocks::detail::sync_get(hb->remove_volume(id)));
+    if (craft()) {
+        // The first removal is the one HomeStore's reaper started as it destroyed the volume's group. With the group
+        // gone, a purge starts another one of the replica.
+        ASSERT_TRUE(wait_until([&id] { return !homestore::hs()->repl_service().get_repl_dev(id); }));
+        ASSERT_TRUE(homeblocks::detail::sync_get(hb->purge_volume(id)));
+    } else {
+        ASSERT_TRUE(homeblocks::detail::sync_get(hb->remove_volume(id)));
+    }
     vol_ptr.reset();
     ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}));
 
@@ -447,7 +513,6 @@ TEST_F(VolumeTest, ConcurrentRemovesDestroyOnce) {
 #endif
 
 TEST_F(VolumeTest, DestroyVolumeAfterIndexCrashRecovery) {
-    if (craft()) { GTEST_SKIP() << no_craft_removal; }
     // Crash after the index table is destroyed but before the volume superblock is: recovery finds a volume being
     // destroyed without index table and has to resume its destroy.
     auto num_vols = SISL_OPTIONS["num_vols"].as< uint32_t >();
@@ -477,18 +542,27 @@ TEST_F(VolumeTest, DestroyVolumeAfterIndexCrashRecovery) {
             auto ret = homeblocks::detail::sync_get(vol_mgr->remove_volume(id));
             ASSERT_TRUE(ret);
         }
+        // the destroys crash before the restart
+        ASSERT_TRUE(wait_until([&vol_ids] { return destroying(vol_ids); }));
     }
-
-    g_helper->restart(2);
+    // The stop waits for the destroys running, each of which crashes at the flip. A remove that backed off (a request
+    // in flight on the volume, such as a checkpoint saving its CRAFT state) left its destroy to the reaper: it resumes
+    // after the restart, and mustn't crash there, so the flip goes in between.
+    g_helper->stop();
+#ifdef _PRERELEASE
+    g_helper->remove_flip("vol_destroy_crash_after_index_destroy");
+#endif
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    g_helper->start();
 
     // the resumed destroys complete and the volumes are gone
     ASSERT_TRUE(g_helper->wait_for_volumes_removed(vol_ids));
 }
 
 TEST_F(VolumeTest, ShutdownWithBackedOffRemoveVol) {
-    if (craft()) { GTEST_SKIP() << no_craft_removal; }
     // A remove that finds IO outstanding marks the volume DESTROYING and backs off, leaving the destroy to the reaper.
-    // Shutdown starting before the reaper gets to it must not wait for that destroy: it resumes on the next boot.
+    // Shutdown starting before the reaper gets to it must not wait for that destroy: it resumes on the next boot. In
+    // CRAFT mode the remove is the replica's, which starts as HomeStore's reaper destroys the deleted group.
     auto vinfo = gen_vol_info(0);
     auto const id = vinfo.id;
     volume_handle vol_ptr;
@@ -514,6 +588,17 @@ TEST_F(VolumeTest, ShutdownWithBackedOffRemoveVol) {
     while (!hb_impl->is_shutting_down()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+    // Meanwhile the control calls refuse: the node can't serve them, nor list what it holds.
+    auto const refused = std::make_error_condition(std::errc::operation_not_supported);
+    auto const removed = homeblocks::detail::sync_get(hb_impl->remove_volume(id));
+    EXPECT_FALSE(removed);
+    if (!removed) { EXPECT_EQ(removed.error(), refused); }
+    auto const purged = homeblocks::detail::sync_get(hb_impl->purge_volume(id));
+    EXPECT_FALSE(purged);
+    if (!purged) { EXPECT_EQ(purged.error(), refused); }
+    auto const listed = hb_impl->partition_ids();
+    EXPECT_FALSE(listed);
+    if (!listed) { EXPECT_EQ(listed.error(), refused); }
     vol_ptr->dec_ref();
     vol_ptr.reset();
 
@@ -536,8 +621,12 @@ int main(int argc, char* argv[]) {
     }
 
     ::testing::InitGoogleTest(&parsed_argc, argv);
-    SISL_OPTIONS_LOAD(parsed_argc, argv, logging, test_common_setup, test_volume_setup);
+    SISL_OPTIONS_LOAD(parsed_argc, argv, logging, test_common_setup, test_volume_setup, config);
     spdlog::set_pattern("[%D %T%z] [%^%l%$] [%n] [%t] %v");
+    // The settings files (with any --override_config) are written there when HomeStore registers its settings.
+    if (SISL_OPTIONS.count("config_path")) {
+        std::filesystem::create_directories(SISL_OPTIONS["config_path"].as< std::string >());
+    }
 
     auto const craft = SISL_OPTIONS["craft"].as< bool >();
     // Its own device files: the CRAFT run may run alongside the legacy one.

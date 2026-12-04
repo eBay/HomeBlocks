@@ -59,10 +59,14 @@
 //     is exposed to and each member's endpoint for it. Proposed by any member;
 //     applied by every replica.
 //
+//   DeleteVolume — deletes the partition: proposed by whichever member is asked (remove_volume), or by a failed
+//     create's rollback; every member leaves the RAFT group as it applies it, and HomeStore's reaper then destroys the
+//     group and its replica. Applied by the volume layer.
+//
 // Wire layout:
 //   header blob → CraftEntryHeader  (type, request id)
 //   key blob    → SyncRSCommitLSNPayload | InternalLoginPayload | CreateVolumeHeader | LoginAbortedPayload |
-//                 AddExposureHeader | AddEndpointHeader | RemExposureHeader
+//                 AddExposureHeader | AddEndpointHeader | RemExposureHeader | DeleteVolumePayload
 //
 // Proposed through repl_dev::propose() as one message, the header followed by the key, which every member receives
 // as the header with an empty key: split_craft_message() splits it again.
@@ -76,13 +80,13 @@
 // are fixed (append new types, never reorder them), and the request id. All of these are persisted in the
 // RAFT log: a layout change is a format change.
 //
-// Parsing: the parse_* functions below, which validate the persisted key before trusting it.
+// Parsing: the parse_* functions below and is_delete_volume_key, which validate the persisted key before trusting it.
 
 namespace homeblocks {
 
 // 4 is reserved for the snapshot retention entries.
 ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN = 0, InternalLogin = 1, CreateVolume = 2, LoginAborted = 3,
-     AddExposure = 5, AddEndpoint = 6, RemExposure = 7, InternalLogout = 8);
+     AddExposure = 5, AddEndpoint = 6, RemExposure = 7, InternalLogout = 8, DeleteVolume = 9);
 static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogin) == 1 &&
                   static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2 &&
@@ -90,7 +94,8 @@ static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::AddExposure) == 5 &&
                   static_cast< uint8_t >(CraftEntryType::AddEndpoint) == 6 &&
                   static_cast< uint8_t >(CraftEntryType::RemExposure) == 7 &&
-                  static_cast< uint8_t >(CraftEntryType::InternalLogout) == 8,
+                  static_cast< uint8_t >(CraftEntryType::InternalLogout) == 8 &&
+                  static_cast< uint8_t >(CraftEntryType::DeleteVolume) == 9,
               "CraftEntryType values are persisted in the RAFT log: append new types, never reorder them");
 
 // ─── header blob ─────────────────────────────────────────────────────────────
@@ -212,7 +217,16 @@ struct CreateVolumeHeader {
     uint16_t num_members;
     uint16_t name_len;
 };
+
+// ─── key blob: DeleteVolume ───────────────────────────────────────────────────
+
+// The version alone: the group the entry commits in is the partition it deletes.
+struct DeleteVolumePayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+};
 #pragma pack(pop)
+static_assert(sizeof(DeleteVolumePayload) == 1, "DeleteVolumePayload must stay packed");
 static_assert(sizeof(boost::uuids::uuid) == 16, "CreateVolumeHeader persists a volume id as 16 raw bytes");
 static_assert(sizeof(SyncRSCommitLSNPayload) == 1 + 3 * sizeof(uint64_t) + sizeof(uint32_t),
               "SyncRSCommitLSNPayload must stay packed");
@@ -577,6 +591,11 @@ inline std::optional< std::string > parse_rem_exposure(sisl::blob const& key) {
         key, [](RemExposureHeader const& h) { return std::array< uint16_t, 1 >{h.name_len}; });
     if (!p) { return std::nullopt; }
     return std::move(p->second[0]);
+}
+
+// `key` is persisted RAFT log data replayed on apply: whether it is a DeleteVolume key of this layout.
+inline bool is_delete_volume_key(sisl::blob const& key) {
+    return key.size() == sizeof(DeleteVolumePayload) && key.cbytes()[0] == DeleteVolumePayload::VERSION;
 }
 
 } // namespace homeblocks

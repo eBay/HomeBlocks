@@ -103,7 +103,7 @@ struct volume_info {
     // CRAFT: the partition's replica set, each member given by its svc id (see home_blocks_config::on_svc_id); this
     // node must be one of them. Read only by create_volume, which forms the RAFT group from it and replicates it in the
     // CreateVolume entry. It isn't kept in the superblock, so a volume loaded at a restart has none: from the create
-    // on, the membership is the RAFT group's, which a reconfiguration may change.
+    // on, the membership is the RAFT group's, which a reconfiguration may change, and a retried create must name it.
     std::vector< peer_id_t > members{};
 
     volume_info() = default;
@@ -379,6 +379,15 @@ public:
     // later, e.g. to bring a volume online on restart). The task is [[nodiscard]] regardless -- you must
     // co_await / sync_get it or no work happens.
     [[nodiscard]] virtual async_result< volume_handle > create_volume(volume_info info) = 0;
+    // A CRAFT volume (a partition) is deleted through its RAFT group, from any member, best effort: answers once the
+    // delete committed (this member leads, and has left the group), or once the leader accepted it (forwarded: a leader
+    // that fails before committing loses it), and every member's replica goes a minute later. What a delete leaves,
+    // failed or lost, is the reconcile's: partition_ids(), then purge_volume() of each partition OM no longer assigns
+    // to the node. volume_error::UNKNOWN_VOLUME if the partition is unknown here, or already deleted here (also by a
+    // delete that beat this one). craft_error::NOT_LEADER while its group has no leader (just formed, or just
+    // restarted), and volume_error::OFFLINE while it isn't active yet: resend. std::errc::timed_out when it got no
+    // answer within craft_raft_propose_timeout_ms, or a shutdown ended the wait: it may still commit, and resending is
+    // safe.
     [[nodiscard]] virtual async_status remove_volume(volume_id_t const& id) = 0;
 
     // get_volume returns a ready-to-use handle for an existing (created or recovered) volume, or
@@ -386,6 +395,20 @@ public:
     [[nodiscard]] virtual result< volume_handle > get_volume(volume_id_t const& id) const = 0;
     [[nodiscard]] virtual result< volume_stats > get_stats(volume_id_t id) const = 0;
     virtual std::vector< volume_id_t > volume_ids() const = 0;
+    // CRAFT: every partition this node holds, its RAFT groups without a replica here included (one whose local create
+    // failed, say), but those whose delete or purge already applied here (one still in flight is listed): what to
+    // compare with the partitions OM lists for this node. std::errc::operation_not_supported when not in CRAFT mode,
+    // and while shutting down, when the list couldn't be whole: never a partial list, which would show partitions as
+    // lost.
+    [[nodiscard]] virtual result< std::vector< volume_id_t > > partition_ids() const = 0;
+    // CRAFT: drops this node's copy of a partition, here only: it leaves the partition's RAFT group, and its replica
+    // goes as the group is reaped. For a partition this node should no longer hold (its other members deleted it, or a
+    // partition move took it away, while this node was down): it needs neither a quorum nor a leader. On a partition
+    // that is still alive, it takes this member out of the group for good: the group goes on one member short, and a
+    // partition whose other members are gone is lost. Act only on an answer you trust.
+    // Idempotent: a partition already leaving answers OK. volume_error::UNKNOWN_VOLUME if this node holds neither the
+    // group nor a replica.
+    [[nodiscard]] virtual async_status purge_volume(volume_id_t id) = 0;
 
     // CRAFT partition move: replaces member `out` of volume `id`'s RAFT group with `in`. Not supported yet: returns
     // std::errc::not_supported until reconfiguration lands behind this same call.

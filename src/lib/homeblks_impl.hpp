@@ -75,6 +75,15 @@ public:
                          "RAFT leaderships this node handed to another member, having no replica of the volume");
         REGISTER_COUNTER(craft_recoveries_failed,
                          "CRAFT partitions whose recovery at restart failed: faulted, they refuse I/O until replaced");
+        REGISTER_COUNTER(
+            craft_partitions_deleted,
+            "CRAFT partitions this node left as their DeleteVolume applied here (deletes, and failed creates' "
+            "rollbacks); each replica goes as its group is reaped");
+        REGISTER_COUNTER(craft_partitions_purged, "CRAFT partitions purge_volume dropped here, without a RAFT round");
+        REGISTER_COUNTER(
+            craft_partition_teardowns_failed,
+            "CRAFT partitions this node failed to leave or to roll back, or whose replica it couldn't start "
+            "removing as their group went: purge_volume retries each");
         register_me_to_farm();
     }
     ~HomeBlocksMetrics() { deregister_me_from_farm(); }
@@ -119,6 +128,11 @@ private:
     // CRAFT creates, and CreateVolume applies, in flight on this node: an entry each, so one that ends never clears
     // another's (guarded by vol_lock_)
     std::unordered_multiset< volume_id_t > creating_vols_;
+    // Failed CRAFT creates here whose rollback's DeleteVolume may delete the group without having applied here yet
+    // (forwarded, or timed out), one mark each from before it proposes: a create retry here doesn't hand back the
+    // replica it would remove, until the group goes. OM never creates a volume it deleted again, so its own deletes
+    // need no mark (guarded by vol_lock_)
+    std::unordered_multiset< volume_id_t > unfinished_deletes_;
 
     // Index tables recovered and not yet installed in a volume: volume id -> {table, its ordinal}. A volume takes its
     // table at load; one left by a create that crashed stays, holding its ordinal, until that volume's next create
@@ -162,7 +176,8 @@ private:
     shared< VolumeChunkSelector > index_chunk_selector_;
     std::unique_ptr< sisl::IDReserver > ordinal_reserver_;
 
-    sisl::atomic_counter< uint64_t > outstanding_reqs_{0};
+    // Calls in flight that may touch HomeStore (a const listing too); shutdown waits for them.
+    mutable sisl::atomic_counter< uint64_t > outstanding_reqs_{0};
     // Removals accepted by remove_volume whose do_remove_volume has not finished yet; shutdown waits for them.
     std::atomic< uint32_t > pending_vol_removals_{0};
     std::atomic_flag shutdown_started_{};
@@ -175,6 +190,9 @@ private:
     // CRAFT: when this member last handed off each group's leadership, while it leads it without a replica.
     std::mutex craft_handoff_mu_;
     std::unordered_map< volume_id_t, std::chrono::steady_clock::time_point > craft_handed_off_at_;
+    // CRAFT: held by a DeleteVolume's apply and a purge across their check that the group isn't leaving already and
+    // their leave: HomeStore's leave() assumes one caller at a time.
+    std::mutex craft_leave_mu_;
 
     HomeBlocksMetrics metrics_;
 
@@ -210,6 +228,8 @@ public:
 
     [[nodiscard]] result< volume_stats > get_stats(volume_id_t id) const final;
     std::vector< volume_id_t > volume_ids() const final;
+    [[nodiscard]] result< std::vector< volume_id_t > > partition_ids() const final;
+    [[nodiscard]] async_status purge_volume(volume_id_t id) final;
 
     [[nodiscard]] async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) final;
     [[nodiscard]] async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) final;
@@ -239,6 +259,9 @@ public:
     // CRAFT: a CreateVolume entry about to commit here. Warns if this node may lack the space for the replica's data
     // and index; it changes nothing (see the .cpp).
     void warn_if_create_wont_fit(int64_t lsn, sisl::blob const& key);
+    // CRAFT: applies a committed DeleteVolume entry of volume `id`'s group on this member: it leaves the group. Runs on
+    // the RAFT commit thread, also for a log replay at restart. Nothing waits on it: propose() answers its proposer.
+    void on_delete_volume_commit(volume_id_t const& id, int64_t lsn, sisl::blob const& key);
     // CRAFT: a volume's RAFT group was destroyed (rollback of its create, or the partition's removal): removes this
     // node's replica, if it has one. Called from HomeStore's reaper reactor: the teardown runs on a worker.
     // Removes `replica`, the destroyed group's replica of volume `id`, unless a newer replica has replaced it.
@@ -251,6 +274,9 @@ public:
     void on_craft_group_left(volume_id_t const& id);
     std::mutex craft_destroyed_mu_;
     std::set< volume_id_t > craft_destroyed_; // guarded by craft_destroyed_mu_
+    // CRAFT: rolls a failed create back, deleting the partition through its group (see the .cpp). Blocks: never on a
+    // reactor. Returns whether its DeleteVolume may delete the group without having applied here yet.
+    bool remove_craft_group(volume_id_t const& id);
     // CRAFT: a RAFT group's last snapshot, in its own record: nuraft takes one every snapshot_freq_distance entries and
     // compacts the log on it, and needs it back after a restart. Empty if the group has none.
     sisl::io_blob_safe craft_snapshot(volume_id_t const& group_id);
@@ -368,7 +394,19 @@ private:
     async_result< volume_handle > create_craft_volume(volume_info info);
     status validate_craft_volume(volume_info const& info) const;
     result< volume_handle > form_craft_volume(volume_info info);
-    void remove_craft_group(volume_id_t const& id);
+    // CRAFT remove_volume on any member. delete_craft_volume blocks (proposing waits for a log flush on the leader,
+    // then for propose()'s answer), so it runs on a thread of its own, never on a reactor.
+    async_status remove_craft_volume(volume_id_t id);
+    status delete_craft_volume(volume_id_t const& id);
+    status purge_craft_volume(volume_id_t const& id);
+    // A failed create's rollback marks volume `id` before proposing, so the group's destruction, which clears every
+    // mark, can't come first; it unmarks its own mark unless its DeleteVolume may still delete the group
+    // (unfinished_deletes_).
+    void mark_unfinished_delete(volume_id_t const& id);
+    void unmark_unfinished_delete(volume_id_t const& id);
+    // This member left volume `id`'s group (a DeleteVolume's apply, a purge): ends its replica's proposals in flight,
+    // which can't commit here any more, well before the replica's removal waits for its requests in flight.
+    void end_craft_proposals(volume_id_t const& id);
     // The group this thread's create_repl_dev forms, and whether that call made it rather than was handed one a peer's
     // join installed: nuraft_mesg instantiates a group once, on the thread whose create or join won.
     struct craft_group_forming {
@@ -413,8 +451,8 @@ private:
 
     uint64_t gc_timer_nsecs() const;
 
-    void inc_ref(uint64_t n = 1) { outstanding_reqs_.increment(n); }
-    void dec_ref(uint64_t n = 1) { outstanding_reqs_.decrement(n); }
+    void inc_ref(uint64_t n = 1) const { outstanding_reqs_.increment(n); }
+    void dec_ref(uint64_t n = 1) const { outstanding_reqs_.decrement(n); }
     bool can_shutdown() const;
 
     bool no_outstanding_vols() const;
