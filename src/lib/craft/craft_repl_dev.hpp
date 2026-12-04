@@ -2035,6 +2035,10 @@ private:
     // Whether the install barrier, with its voided records, is durable (begin_snapshot_install()). A restart that found
     // one in progress restored it from the image.
     bool install_barrier_durable_{false};
+    // The slots the queued entries a completing install covered free (complete_snapshot_install()): freed once the
+    // completed state is durable, and kept here until then, because a completion whose save failed is retried. Guarded
+    // by state_mu_.
+    std::vector< int64_t > install_covered_frees_;
     bool reclaim_unsupported_{false}; // the backend said not_supported: stop asking
     bool reclaim_stopped_{false};     // stop(): no reclaim runs anymore
     // The slots committed Syncs void and free when they apply (from the commit, or the re-queue at a restart, until the

@@ -283,6 +283,9 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
             std::lock_guard lk{craft_hold_mu_};
             if (craft_held_.empty()) {
                 if (recovered && before_publish) before_publish(*dev);
+                for (auto const& [k, w] : craft_held_pins_)
+                    dev->pin_retain(k.first, k.second, w);
+                craft_held_pins_.clear();
                 craft_dev_expected_ = false;
                 craft_dev_ = dev;
                 break;
@@ -299,6 +302,32 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
     LOGI("CRAFT volume: {} uuid: {} reattached to its journal, {} entr(ies) held meanwhile", vol_info_->name, id_str(),
          delivered);
     co_return recovered;
+}
+
+void volume::pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w) {
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            if (craft_dev_expected_) craft_held_pins_[{raft_idx, digest}] = w;
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->pin_retain(raft_idx, digest, w);
+}
+
+void volume::unpin_craft_retain(int64_t raft_idx, uint32_t digest) {
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            craft_held_pins_.erase({raft_idx, digest});
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->unpin_retain(raft_idx, digest);
 }
 
 void volume::fault_unreplayed_craft() {

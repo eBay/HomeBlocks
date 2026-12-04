@@ -486,12 +486,14 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
         using namespace sisl; // the metric's name literal
         EXPECT_GT(COUNTER_VALUE(impl->metrics(), craft_snapshot_objects_sent), 0);
     }
-    // The leader pinned the snapshot's W on every journal source before it sent anything (resync.md 4.8). This test
-    // has no peer plane, so nothing reports the receiver's progress: the pin is held until it times out.
-    if (me() != 2) {
+    // The leader pinned the snapshot's W on every journal source before it sent anything (resync.md 4.8), and releases
+    // it once every receiver reports, through the members' poll, that it committed past W_hi (-1 here: nothing was
+    // written). The release commits on every member.
+    {
         auto vol = hb()->get_volume(id);
         ASSERT_TRUE(vol);
-        EXPECT_EQ((*vol)->craft_dev()->retain_pins().size(), 1u);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->retain_pins().empty(); }))
+            << "the pin released once the receiver caught up";
     }
     ASSERT_TRUE(sync());
 }

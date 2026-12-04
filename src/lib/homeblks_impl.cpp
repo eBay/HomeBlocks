@@ -570,6 +570,7 @@ void HomeBlocksImpl::on_init_complete() {
             }
         }
     }
+    finish_received_snapshot_installs();
 
     // CRAFT groups' exposures, before the groups replay their logs onto them; a gone group's goes, as its snapshot's.
     homestore::hs()->meta_service().register_handler(

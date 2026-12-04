@@ -161,6 +161,8 @@ private:
     void ask_newer_snapshot(int64_t lsn, uint32_t digest);
     // Completes the install of the snapshot at lsn once every object was received; true once that is durable. Never
     // serves a half-installed volume: false leaves apply_snapshot() refusing it.
+    // Every object of the snapshot at lsn is durable here (the trailer after the last region), or it completed.
+    bool received_all(int64_t lsn) const;
     bool complete_receive(int64_t lsn);
     // Keeps an installed snapshot's context as the group's last snapshot, if newer.
     void record_installed_snapshot(std::shared_ptr< homestore::snapshot_context > const& context);

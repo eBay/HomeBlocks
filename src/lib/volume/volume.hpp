@@ -15,6 +15,7 @@
  *********************************************************************************/
 #pragma once
 #include <functional>
+#include <map>
 
 #include "hb_internal.hpp"
 #include <sisl/utility/obj_life_counter.hpp>
@@ -275,6 +276,10 @@ public:
     void fault_unreplayed_craft();
     // CRAFT: an entry the volume's RAFT group committed, for its CraftReplDev: handed to it, or held until it is
     // published while one is expected. False if this volume won't have one (being destroyed, or never reattached).
+    // A RetainFrom's pin at its pre-commit, and its rollback. A device being reattached takes them as it's published:
+    // the leader counts this member's replicated index past the entry as the pin held.
+    void pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w);
+    void unpin_craft_retain(int64_t raft_idx, uint32_t digest);
     bool deliver_craft_entry(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                              std::vector< homestore::multi_blk_id > const& blkids,
                              cintrusive< homestore::repl_req_ctx >& ctx);
@@ -378,6 +383,9 @@ private:
     };
     mutable std::mutex craft_hold_mu_;
     std::vector< held_craft_entry > craft_held_;
+    // RetainFrom pins taken at pre-commit while the device is being reattached, applied as it's published (rolled back
+    // ones removed). Guarded by craft_hold_mu_.
+    std::map< std::pair< int64_t, uint32_t >, int64_t > craft_held_pins_;
     bool craft_dev_expected_{false};
     bool craft_unreplayed_{false}; // fault_unreplayed_craft() ran
 };

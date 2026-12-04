@@ -345,6 +345,10 @@ public:
     // A replica created for a snapshot install whose barrier wasn't saved yet (a receive record with next_region
     // k_volume_pending) is held behind the barrier: it is empty, and a client finding it would take it for the volume.
     void hold_pending_snapshot_install(volume_id_t const& group, CraftReplDev& dev);
+    // At a restart: completes, behind its barrier, each install whose every object was received and whose snapshot
+    // context was saved, but that didn't complete (nuraft compacts through L before apply_snapshot(), so it won't send
+    // the snapshot again). Removes the receive record of each one completed whose apply_snapshot() never came.
+    void finish_received_snapshot_installs();
     void remove_craft_snapshot_receive(volume_id_t const& group);
     // CRAFT: creates a group's volume on this member from a snapshot's definition (a learner, or a member that lost
     // it): what applying the CreateVolume entry would have done, which the snapshot compacted away.

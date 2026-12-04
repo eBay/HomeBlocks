@@ -3685,6 +3685,29 @@ TEST_F(CraftRaftEntriesTest, AnInstallFreesTheSlotsOfTheEntriesItCovers) {
     EXPECT_EQ(journal_->free_data_calls, before + 2) << "slot 4 by the truncation, slot 5 as the covered Sync's";
 }
 
+// A completion whose save failed is retried with the queue already without the covered entries: the slots they free
+// are still freed, once the retry's save is durable.
+TEST_F(CraftRaftEntriesTest, ARetriedCompletionStillFreesTheSlotsOfTheEntriesItCovered) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    commit(10, make_header(CraftEntryType::SyncRSCommitLSN),
+           make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/5, /*client_token=*/0, /*empty_slots=*/{5}));
+    ASSERT_TRUE(dev_->is_empty_slot(5));
+
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    auto const after_failed = journal_->free_data_calls;
+    store->fail_persist = false;
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_GT(journal_->free_data_calls, after_failed) << "slot 5, the covered Sync's, freed by the retry";
+}
+
 // The Sync watermark can be above the journal tail: the slots up to it were never received here.
 TEST_F(CraftRaftEntriesTest, RestartRaisesLastAppendToTheSyncWatermark) {
     restart(sample_state(), page_slots({0, 1, 2}));

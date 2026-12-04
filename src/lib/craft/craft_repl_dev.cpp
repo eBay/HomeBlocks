@@ -6427,7 +6427,6 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     int64_t commit, last_append, gate;
     uint64_t term;
     std::vector< intrusive< homestore::repl_req_ctx > > covered; // proposals of the queued entries the snapshot covers
-    std::vector< int64_t > covered_frees;                        // the slots those entries free
     {
         std::lock_guard al{apply_mu_};
         std::lock_guard sl{state_mu_};
@@ -6498,10 +6497,11 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         restored_raft_idx_ = std::max(restored_raft_idx_, meta.raft_idx);
         // Their effects are the snapshot's, so their proposals are done. The slots they free (a Sync's voided ones, a
         // login's dropped ones, chosen at their commit) are freed below, once the image no longer holds the entries:
-        // truncate() skipped them, since they are Empty or above the truncated tail already.
-        std::erase_if(apply_queue_, [&meta, &covered, &covered_frees](PendingApply& e) {
+        // truncate() skipped them, since they are Empty or above the truncated tail already. Kept on the device until
+        // then, because a completion whose save fails is retried and finds the queue without them.
+        std::erase_if(apply_queue_, [this, &meta, &covered](PendingApply& e) {
             if (e.lsn > meta.raft_idx) return false;
-            covered_frees.insert(covered_frees.end(), e.to_free.begin(), e.to_free.end());
+            install_covered_frees_.insert(install_covered_frees_.end(), e.to_free.begin(), e.to_free.end());
             covered.push_back(std::move(e.ctx));
             return true;
         });
@@ -6519,6 +6519,11 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     if (auto r = detail::sync_get(persist_state()); !r) {
         LOGE("snapshot install: persisting the completed state failed: {}", r.error().message());
         return std::unexpected(r.error());
+    }
+    std::vector< int64_t > covered_frees;
+    {
+        std::lock_guard lk{state_mu_};
+        covered_frees.swap(install_covered_frees_);
     }
     // After the persist, as finish_sync_rs_commit_lsn() frees after its verdicts are durable: the image no longer
     // holds the covered entries, so a restart can't apply one again and free the same blocks twice. A crash before
@@ -6695,22 +6700,25 @@ async_result< bool > CraftReplDev::sources_hold_above(int64_t w, std::vector< cr
         // The running reclaim's floor counts: the pin taken since doesn't stop it.
         if (std::max(reclaimed_upto_, reclaim_target_) > w) co_return false;
     }
-    if (!peer_fetcher_) {
-        // Not failed closed, because without the peer plane (S9) the receiver fetches nothing above W from any source
-        // either: what a source reclaimed can't be missed, and the receiver's read gate stays shut until its commit
-        // reaches W_hi. Refusing would instead leave a member behind the RAFT compaction with no way to catch up its
-        // log. The sources are checked once the plane is wired, before the receiver can fetch from them.
-        LOGW("retain: no peer plane here: {} journal source(s) not checked against W={}; the receiver fetches nothing "
-             "above it until the plane is wired",
+    // Not failed closed without slot fetching (no fetcher, or one that only polls, as the production one does until
+    // S9), because the receiver then fetches nothing above W from any source either: what a source reclaimed can't be
+    // missed, and the receiver's read gate stays shut until its commit reaches W_hi. Refusing would instead leave a
+    // member behind the RAFT compaction with no way to catch up its log. The sources are checked once slots can be
+    // fetched, before the receiver can fetch from them.
+    auto const unchecked = [&] {
+        LOGW("retain: no slot fetching here: {} journal source(s) not checked against W={}; the receiver fetches "
+             "nothing above it until it is wired",
              sources.size(), w);
-        co_return true;
-    }
+        return true;
+    };
+    if (!peer_fetcher_) co_return unchecked();
     // Each source must answer a fetch of w + 1: fetch_data refuses a slot reclaimed, or being reclaimed, outright, an
     // Empty one too, so any answer shows the source's journal floor is at or below w and no reclaim past w runs there.
     // A fetch may return without a slow member: asked again, up to three times, before its silence fails the check.
     std::set< craft::peer_id_t > missing{sources.begin(), sources.end()};
     for (int attempt = 0; attempt < 3 && !missing.empty(); ++attempt) {
         auto fetched = co_await peer_fetcher_->fetch_from_quorum({w + 1}, timeout_ms);
+        if (!fetched && fetched.error() == std::errc::not_supported) co_return unchecked();
         if (!fetched) co_return std::unexpected(fetched.error());
         for (auto const& f : *fetched)
             missing.erase(f.member);

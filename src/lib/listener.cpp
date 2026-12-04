@@ -83,9 +83,11 @@ bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header
     if (is_create_volume(header) && !replaying_.load()) hb_->warn_if_create_wont_fit(lsn, key);
     // A RetainFrom pins its W as soon as the entry is in this member's log (resync.md 4.8), not at its commit: the
     // leader knows a member holds the pin once that member's replicated index passes the entry.
+    // A device being reattached takes it as it's published.
     if (craft_entry_type(header) == CraftEntryType::RetainFrom) {
         auto const r = parse_retain_from(key);
-        if (auto const dev = craft_device(); r && dev) dev->pin_retain(r->raft_idx, r->digest, r->w);
+        if (auto const vol = hb_->get_volume(group_id_); r && vol)
+            (*vol)->pin_craft_retain(r->raft_idx, r->digest, r->w);
     }
     return true;
 }
@@ -135,6 +137,11 @@ void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, 
         complete_proposal(take_request(header, hs_ctx), std::unexpected(std::errc::operation_canceled));
     } else if (auto const dev = craft_device()) {
         dev->raft_listener().on_rollback(lsn, header, key, take_request(header, hs_ctx));
+    } else if (craft_entry_type(header) == CraftEntryType::RetainFrom) {
+        // Taken at pre-commit for a device not yet published: dropped before it is.
+        if (auto const r = parse_retain_from(key)) {
+            if (auto const vol = hb_->get_volume(group_id_)) (*vol)->unpin_craft_retain(r->raft_idx, r->digest);
+        }
     }
 }
 
@@ -442,6 +449,11 @@ void CraftGroupListener::free_user_snp_ctx(void*& user_snp_ctx) {
 shared< CraftGroupListener::pin_round > CraftGroupListener::start_pin_round(shared< CraftReplDev > const& dev,
                                                                             int64_t lsn, uint32_t digest, int64_t w) {
     std::lock_guard lk{pins_->mu};
+    // Failed rounds of older snapshots go: nuraft serves this newer one now, and a transfer still on an old one keeps
+    // its round itself. Kept, each failure's newer snapshot would add one more.
+    std::erase_if(pins_->rounds, [lsn](auto const& e) {
+        return e.first.first < lsn && e.second->st.load() == pin_round::state::failed;
+    });
     auto& slot = pins_->rounds[{lsn, digest}];
     if (slot) { return slot; } // in progress, pinned, or failed (refused until nuraft serves a newer snapshot)
     slot = std::make_shared< pin_round >();
@@ -630,11 +642,21 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         // Saved now, not in apply_snapshot(): nuraft compacts its log through L before it calls that, and a restart in
-        // between must find the snapshot context.
-        if (complete_receive(lsn)) { record_installed_snapshot(context); }
+        // between must find the snapshot context. Saved even if the completion fails, once every object is durable:
+        // the install then completes behind its barrier, in apply_snapshot() or, if this process stops first, at the
+        // restart (HomeBlocksImpl::finish_received_snapshot_installs()), as nuraft won't send it again.
+        (void)complete_receive(lsn);
+        if (received_all(lsn)) { record_installed_snapshot(context); }
         return;
     }
 
+    // An empty object is the donor's reset: it no longer knows the batch asked for (its reader started over). The
+    // metadata again, whose resume handshake restarts at the first batch of the unfinished region.
+    if (snp_obj->blob.size() == 0) {
+        LOGI("group={}: the donor reset snapshot object {:#x}: starting from its metadata", group, snp_obj->offset);
+        snp_obj->offset = id_of(0, 0);
+        return;
+    }
     auto const obj = craft_snapshot::decode(snp_obj->blob.cbytes(), snp_obj->blob.size());
     if (!obj) {
         LOGW("group={}: snapshot object {:#x} corrupt: asked again", group, snp_obj->offset);
@@ -780,11 +802,18 @@ void CraftGroupListener::record_installed_snapshot(std::shared_ptr< homestore::s
     }
 }
 
+bool CraftGroupListener::received_all(int64_t lsn) const {
+    if (!recv_ || recv_->hdr.raft_idx != lsn) return false;
+    if (recv_->hdr.completed) return true;
+    return recv_->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending &&
+        (recv_->hdr.control_only || recv_->hdr.next_region > recv_->meta.region_count);
+}
+
 bool CraftGroupListener::complete_receive(int64_t lsn) {
     if (!recv_ || recv_->hdr.raft_idx != lsn) return false;
     if (recv_->hdr.completed) return true;
     // Every object received: the trailer (a full install's W_hi) came after the last region.
-    if (!recv_->hdr.control_only && recv_->hdr.next_region <= recv_->meta.region_count) return false;
+    if (!received_all(lsn)) return false;
     auto const dev = craft_device();
     if (!dev) return false;
     if (auto r =
