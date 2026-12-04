@@ -41,6 +41,7 @@
 #include "test_common.hpp"
 #include "craft/craft_raft_entries.hpp"
 #include "craft/craft_repl_dev.hpp"
+#include "craft/craft_snapshot.hpp"
 #include "home_blks_config.hpp"
 #include <volume/volume.hpp>
 
@@ -441,6 +442,28 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
         ASSERT_TRUE(wait_until([&rd] {
             return rd->is_leader() || (homeblocks::detail::sync_get(rd->become_leader()) && rd->is_leader());
         }));
+        // A snapshot taken after the restart: the recovered volume doesn't restore its members, so the definition it
+        // carries takes the group's. A receiver without a replica would refuse an empty list.
+        auto const proposer = make_homestore_raft_proposer(rd, member_id(0));
+        CraftEntryHeader hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(11 /* client_token */, 11 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            proposer->propose(sisl::blob{reinterpret_cast< uint8_t* >(&hdr), sizeof(hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+        rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
+        auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
+        std::optional< craft_snapshot_record > rec;
+        ASSERT_TRUE(wait_until([&] {
+            rec = impl->craft_snapshot(id);
+            return rec && rec->lsn >= rd->get_last_commit_lsn();
+        }));
+        auto const obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
+        ASSERT_TRUE(obj && std::holds_alternative< craft_snapshot::snapshot_meta >(*obj));
+        auto def = std::get< craft_snapshot::snapshot_meta >(*obj).volume_def;
+        auto const info = parse_create_volume(sisl::blob{def.data(), static_cast< uint32_t >(def.size())});
+        ASSERT_TRUE(info);
+        EXPECT_EQ(info->members.size(), 3u);
+        g_barrier->publish(rd->get_last_commit_lsn());
     }
     ASSERT_TRUE(sync());
 
@@ -452,8 +475,8 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
             << "caught up past the compaction";
         auto vol = hb()->get_volume(id);
         ASSERT_TRUE(vol);
-        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 10; }))
-            << "the session the snapshot carried (logins 1..10, compacted away)";
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 11; }))
+            << "the session the snapshot carried (logins 1..11, compacted away)";
         EXPECT_FALSE((*vol)->craft_dev()->snapshot_installing());
     }
     ASSERT_TRUE(sync());

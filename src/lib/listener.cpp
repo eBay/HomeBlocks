@@ -224,8 +224,18 @@ std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
     region_lbas = std::min< uint64_t >(region_lbas, (batch_bytes / lba_size) * (craft_snapshot::k_max_batch - 1));
     meta.region_lbas = region_lbas;
     meta.region_count = craft_snapshot::region_count(meta.total_lbas, region_lbas);
-    meta.volume_def.resize(create_volume_key_size(info.members.size(), info.name.size()));
-    serialize_create_volume(meta.volume_def.data(), info);
+    // The members come from the RAFT group's configuration, because a volume loaded at recovery doesn't restore them
+    // (volume.cpp builds its info from the superblock): a receiver without a replica would refuse an empty list.
+    volume_info def{info.id, info.size_bytes, info.page_size, info.name};
+    def.repl_mode = info.repl_mode;
+    if (auto const rd = device(); rd && !is_going_away(*rd)) { def.members = rd->get_replication_quorum(); }
+    if (def.members.empty()) {
+        LOGE("group={}: snapshot at raft lsn {}: no members known; it won't be served",
+             boost::uuids::to_string(group_id_), lsn);
+        return {};
+    }
+    meta.volume_def.resize(create_volume_key_size(def.members.size(), def.name.size()));
+    serialize_create_volume(meta.volume_def.data(), def);
     LOGI("group={}: snapshot at raft lsn {}: W={} S={} term={} empties={} logins={} regions={}",
          boost::uuids::to_string(group_id_), lsn, meta.tuple.data_watermark, meta.tuple.sync_watermark,
          meta.tuple.session_term, meta.tuple.empty_lsns.size(), meta.tuple.logins.size(), meta.region_count);
