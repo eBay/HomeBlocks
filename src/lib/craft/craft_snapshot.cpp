@@ -154,8 +154,10 @@ std::optional< snapshot_object > decode_batch(reader& r) {
     if (!(r.get(b.region) && r.get(b.batch) && r.get(b.start) && r.get(b.end) && r.get(last) && r.get(b.lba_size) &&
           r.get(n)))
         return std::nullopt;
-    if (b.region == 0 || b.region > k_max_region || b.batch == 0 || b.batch > k_max_batch || b.start > b.end ||
-        last > 1 || b.lba_size == 0)
+    // A batch covers some range (an empty one would let a sequence of them advance past k_max_batch), and the batch
+    // numbered k_max_batch ends its region, since no ID follows it.
+    if (b.region == 0 || b.region > k_max_region || b.batch == 0 || b.batch > k_max_batch || b.start >= b.end ||
+        last > 1 || b.lba_size == 0 || (b.batch == k_max_batch && last != 1))
         return std::nullopt;
     b.last_in_region = last == 1;
     if (r.left() / (sizeof(lba_t) + sizeof(homestore::csum_t)) < n) return std::nullopt;

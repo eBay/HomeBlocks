@@ -964,6 +964,39 @@ TEST_F(CraftVolumeTest, ASnapshotInstallsIntoAnotherPartition) {
     remove(donor_id);
 }
 
+// A region's batches replace blocks freed only at its checkpoint. One whose write runs out of space before then frees
+// what the region replaced so far (the index made durable first) and writes again, rather than failing until the
+// replica is stuck behind its barrier.
+TEST_F(CraftVolumeTest, ABatchOutOfSpaceFreesWhatItsRegionReplacedAndWritesAgain) {
+    using namespace homeblocks::craft_snapshot;
+    auto info = craft_vol_info("craft_vol_snap_space");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const dev = (*vol)->craft_dev_ref();
+    ASSERT_TRUE(dev->begin_snapshot_install(std::chrono::seconds(10), 1));
+    auto const batch = [](uint8_t fill) {
+        region_batch b{.region = 1, .batch = 1, .start = 0, .end = 4, .last_in_region = false, .lba_size = k_page};
+        b.data.assign(4 * k_page, fill);
+        for (lba_t l = 0; l < 4; ++l)
+            b.lbas.push_back({.lba = l, .csum = crc16_t10dif(0x8005, b.data.data() + l * k_page, k_page)});
+        return b;
+    };
+    ASSERT_TRUE(dev->install_snapshot_batch(batch('a')));
+    EXPECT_FALSE(dev->has_snapshot_frees()) << "nothing was mapped";
+    ASSERT_TRUE(dev->install_snapshot_batch(batch('b'))); // a resend: replaces what 'a' wrote
+    EXPECT_TRUE(dev->has_snapshot_frees()) << "freed at the region's checkpoint";
+
+    dev->fail_install_allocs_for_test(1);
+    auto const st = dev->install_snapshot_batch(batch('c'));
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_FALSE(dev->has_snapshot_frees()) << "freed after a checkpoint, then written again";
+
+    snapshot_meta meta{.raft_idx = 1, .tuple = control_tuple{.data_watermark = -1}, .lba_size = k_page};
+    ASSERT_TRUE(dev->complete_snapshot_install(meta, -1, -1, false /* control_only */));
+    remove(id);
+}
+
 // A snapshot whose W is below the receiver's own commit_lsn installs control only (resync.md 4.9, requirement 4): the
 // receiver keeps its certified data and commit_lsn, merges the newer session, drops its journal above the commit and
 // gates reads up to its own pre-install last_append_lsn P.

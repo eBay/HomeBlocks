@@ -6483,7 +6483,25 @@ status CraftReplDev::install_snapshot_batch(craft_snapshot::region_batch const& 
         sisl::io_blob_safe buf{n * lba_size_, 512}; // HomeStore writes from an aligned buffer only
         std::memcpy(buf.bytes(), b.data.data() + i * lba_size_, static_cast< size_t >(n) * lba_size_);
         sisl::sg_list sg{.size = static_cast< uint64_t >(n) * lba_size_, .iovs = {iovec{buf.bytes(), buf.size()}}};
-        auto bid = detail::sync_get(journal_->alloc_write_data(sg, static_cast< lba_count_t >(n)));
+        auto const alloc = [&]() -> result< homestore::multi_blk_id > {
+            if (install_alloc_failures_.load() > 0 && install_alloc_failures_.fetch_sub(1) > 0)
+                return std::unexpected(make_error_condition(std::errc::no_space_on_device));
+            return detail::sync_get(journal_->alloc_write_data(sg, static_cast< lba_count_t >(n)));
+        };
+        auto bid = alloc();
+        // The blocks this region's batches replaced are freed only after the region's checkpoint, so a region larger
+        // than the volume's free space can't get there. Freed now instead, then the write tried again: the index made
+        // durable first, as at the region's end, so a restart never finds the old index pointing at a reused block;
+        // and a second checkpoint, after which the allocator has them back. The resume cursor stays at the region's
+        // start, so a restart from here installs the whole region again.
+        if (!bid && has_snapshot_frees()) {
+            LOGI("snapshot install: writing lbas [{}, {}) failed ({}); freeing the blocks region {} replaced so far",
+                 b.lbas[i].lba, b.lbas[i].lba + n, bid.error().message(), b.region);
+            if (checkpoint_for_install()) {
+                release_snapshot_frees();
+                if (checkpoint_for_install()) bid = alloc();
+            }
+        }
         if (!bid) {
             LOGW("snapshot install: writing lbas [{}, {}) failed: {}", b.lbas[i].lba, b.lbas[i].lba + n,
                  bid.error().message());

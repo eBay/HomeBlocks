@@ -1036,6 +1036,15 @@ public:
     // Frees the blocks the batches installed since the last call replaced. Called after a checkpoint made the new index
     // durable, so a restart can never find the old index pointing at a reused block.
     void release_snapshot_frees();
+    // Whether blocks replaced by install_snapshot_batch() wait for release_snapshot_frees(). A batch whose write runs
+    // out of space checkpoints and releases them itself, and tries again.
+    bool has_snapshot_frees() const {
+        std::lock_guard lk{state_mu_};
+        return !snapshot_frees_.empty();
+    }
+    // The next `n` allocations of install_snapshot_batch() fail as out of space (a test hook, compiled always because
+    // the volume tests that drive an install link the library built without _PRERELEASE).
+    void fail_install_allocs_for_test(int n) { install_alloc_failures_.store(n); }
     // Completes the install (requirement 7). Drops the whole journal, rebases the watermarks on the snapshot's (or, for
     // a control-only install, keeps this member's certified prefix), merges the control state, flushes a checkpoint,
     // persists the state with the read gate G (max(W_hi, P), or P for a control-only install), and lifts the barrier.
@@ -2059,6 +2068,7 @@ private:
     std::atomic< int64_t > active_ops_{0};
     std::atomic< uint64_t > commit_calls_begun_{0}, commit_calls_ended_{0}; // see commit_calls()
     std::atomic< bool > installing_{false};
+    std::atomic< int > install_alloc_failures_{0};    // see fail_install_allocs_for_test()
     int64_t read_gate_{-1};                           // guarded by state_mu_
     std::vector< homestore::blk_id > snapshot_frees_; // guarded by state_mu_
     class OpAdmission {

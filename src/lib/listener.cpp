@@ -742,8 +742,12 @@ constexpr std::chrono::seconds k_install_drain_timeout{30};
 // How long the last object waits for a device still being recovered.
 constexpr std::chrono::seconds k_publish_wait{30};
 
+// Every id asked for is encodable: decode() refuses a batch that isn't its region's last at k_max_batch, and a meta
+// whose trailer region (region_count + 1) passes k_max_region.
 uint64_t id_of(uint64_t region, uint32_t batch) {
-    return *craft_snapshot::obj_id{.region = region, .batch = batch}.pack();
+    auto const id = craft_snapshot::obj_id{.region = region, .batch = batch}.pack();
+    RELEASE_ASSERT(id, "snapshot object {}|{} has no ID", region, batch);
+    return *id;
 }
 
 // The object after region `r` is fully installed: the next region's first batch, or the trailer.

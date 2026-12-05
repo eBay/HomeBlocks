@@ -200,6 +200,23 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
     EXPECT_FALSE(decode(buf.data(), buf.size())) << "an LBA outside its batch";
 
     b = sample_batch();
+    b.lbas.clear();
+    b.data.clear();
+    b.end = b.start;
+    b.last_in_region = false;
+    buf = encode(b);
+    EXPECT_FALSE(decode(buf.data(), buf.size())) << "an empty range: a run of them would pass k_max_batch";
+
+    b = sample_batch();
+    b.batch = k_max_batch;
+    b.last_in_region = false;
+    buf = encode(b);
+    EXPECT_FALSE(decode(buf.data(), buf.size())) << "batch k_max_batch not its region's last: no ID follows it";
+    b.last_in_region = true;
+    buf = encode(b);
+    EXPECT_TRUE(decode(buf.data(), buf.size())) << "batch k_max_batch ending its region";
+
+    b = sample_batch();
     b.region = 0;
     buf = encode(b);
     EXPECT_FALSE(decode(buf.data(), buf.size())) << "region 0 is the meta object";
