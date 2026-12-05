@@ -1475,10 +1475,15 @@ TEST_F(CraftCommitTest, ReadRejectsHorizonAdvancedDuringIndexQuery) {
 
 // ── read() negative read_lsn ──────────────────────────────────────────────────
 
-// A negative read_lsn must be rejected: lsn=-1 would make every overlay entry's lsn<=read_lsn
-// check silently false (no real lsn is negative), serving a committed-only view with no error.
-TEST_F(CraftCommitTest, ReadNegativeLsnRejected) {
+TEST_F(CraftCommitTest, ReadBeforeFirstCommitIsAHole) {
     auto r = do_read(/* read_lsn = */ -1, /* lba = */ 0, /* nlbas = */ 1);
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r->extents.size(), 1u);
+    EXPECT_TRUE(r->extents[0].hole);
+}
+
+TEST_F(CraftCommitTest, ReadLsnBelowMinusOneRejected) {
+    auto r = do_read(/* read_lsn = */ -2, /* lba = */ 0, /* nlbas = */ 1);
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), make_error_condition(std::errc::invalid_argument));
 }
