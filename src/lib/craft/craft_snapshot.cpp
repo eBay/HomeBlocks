@@ -173,6 +173,9 @@ std::optional< snapshot_object > decode_batch(reader& r) {
 std::optional< snapshot_object > decode_trailer(reader& r) {
     snapshot_trailer t;
     if (!(r.get(t.w_hi) && r.done())) return std::nullopt;
+    // W_hi >= -1, as every watermark: the receive record keeps k_no_trailer (below -1) for a trailer not received yet,
+    // so a trailer carrying it would read as missing once the transfer had ended.
+    if (t.w_hi < -1) return std::nullopt;
     return t;
 }
 

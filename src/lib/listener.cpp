@@ -160,7 +160,7 @@ void CraftGroupListener::on_destroy(homestore::group_id_t const& group_id) {
         LOGW("group={}: teardown waits for {} snapshot callback(s) to end", boost::uuids::to_string(group_id), left);
     });
     {
-        std::lock_guard receiving{*hb_->craft_receive_mutex(group_id)};
+        HomeBlocksImpl::craft_receive_lock const receiving{*hb_, group_id};
         hb_->remove_craft_snapshot(group_id);
         hb_->remove_craft_snapshot_receive(group_id);
     }
@@ -766,7 +766,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
     auto const guard = hb_->hold_off_shutdown();
     if (!guard) { return; }
     // Against the restart's completion of an install received before it (finish_received_snapshot_installs()).
-    std::lock_guard receiving{*hb_->craft_receive_mutex(group_id_)};
+    HomeBlocksImpl::craft_receive_lock const receiving{*hb_, group_id_};
     load_receive_state();
     // And counted on the volume, as an op is: its destroy (a purge or a delete) waits for this before it tears down the
     // index and journal the install writes, or is seen here, and the object is asked again.
@@ -1015,7 +1015,7 @@ bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_con
              boost::uuids::to_string(group_id_), lsn);
         return true;
     }
-    std::lock_guard receiving{*hb_->craft_receive_mutex(group_id_)};
+    HomeBlocksImpl::craft_receive_lock const receiving{*hb_, group_id_};
     load_receive_state();
     // The last object may have come while completing wasn't possible (a device still being recovered): tried again.
     // Shutting down, it can't be, and refusing stops this process; the barrier and the receive record are durable, so

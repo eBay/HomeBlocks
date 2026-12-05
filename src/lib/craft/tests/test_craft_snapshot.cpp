@@ -177,6 +177,14 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
     EXPECT_TRUE(decode(buf.data(), buf.size())) << "the trailer is region k_max_region";
     EXPECT_TRUE((obj_id{.region = m.region_count + 1, .batch = 0}.pack()));
 
+    // A trailer's W_hi is a watermark: -1 (no data) is one, below isn't, k_no_trailer included.
+    for (int64_t const w : {int64_t{-2}, snapshot_receive_sb_t::k_no_trailer}) {
+        buf = encode(snapshot_trailer{.w_hi = w});
+        EXPECT_FALSE(decode(buf.data(), buf.size())) << "trailer W_hi " << w;
+    }
+    buf = encode(snapshot_trailer{.w_hi = -1});
+    EXPECT_TRUE(decode(buf.data(), buf.size()));
+
     auto b = sample_batch();
     std::swap(b.lbas[0], b.lbas[1]);
     buf = encode(b);
@@ -414,9 +422,10 @@ TEST(CraftSnapshotReader, AResendRebuildsTheSameRange) {
     (void)first;
 }
 
-// A resend reads the range it was first served with, though LBAs mapped or unmapped since would end a batch built anew
-// elsewhere: the receiver expects the next batch where the first send ended.
-TEST(CraftSnapshotReader, AResendKeepsItsRangeAcrossMappingChanges) {
+// A resend reads within the range it was first served with and within the budget: LBAs unmapped since don't stretch it
+// past its first end, and LBAs mapped since cut it where a first send would. The next batch starts where it ended
+// (the receiver checks only that a batch starts where the one before it ended).
+TEST(CraftSnapshotReader, AResendStaysWithinItsRangeAndTheBudget) {
     fake_volume v;
     v.lbas = 16;
     for (lba_t l : {0, 4, 8})
@@ -431,20 +440,20 @@ TEST(CraftSnapshotReader, AResendKeepsItsRangeAcrossMappingChanges) {
     ASSERT_EQ(first.st, snapshot_reader::status::ok);
     EXPECT_EQ(range(first), std::tuple(lba_t{0}, lba_t{8}, size_t{2}, false));
 
-    v.write(2, 0x22); // a budget of two would now end the batch at 4
-    auto const inserted = rd.serve(id(1, 1));
-    ASSERT_EQ(inserted.st, snapshot_reader::status::ok);
-    EXPECT_EQ(range(inserted), std::tuple(lba_t{0}, lba_t{8}, size_t{3}, false));
-
-    v.index.erase(2);
-    v.index.erase(4); // and now past 8
+    v.index.erase(4); // built anew, the batch would now take 0 and 8, and the whole region
     auto const removed = rd.serve(id(1, 1));
     ASSERT_EQ(removed.st, snapshot_reader::status::ok);
-    EXPECT_EQ(range(removed), std::tuple(lba_t{0}, lba_t{8}, size_t{1}, false));
+    EXPECT_EQ(range(removed), std::tuple(lba_t{0}, lba_t{8}, size_t{1}, false)) << "not stretched past its first end";
+
+    v.write(2, 0x22);
+    v.write(4, 0x24); // three mapped in [0, 8): over the budget of two
+    auto const inserted = rd.serve(id(1, 1));
+    ASSERT_EQ(inserted.st, snapshot_reader::status::ok);
+    EXPECT_EQ(range(inserted), std::tuple(lba_t{0}, lba_t{4}, size_t{2}, false)) << "cut at the budget";
 
     auto const next = rd.serve(id(1, 2));
     ASSERT_EQ(next.st, snapshot_reader::status::ok);
-    EXPECT_EQ(std::get< 0 >(range(next)), lba_t{8}) << "the next batch starts where the first send ended";
+    EXPECT_EQ(std::get< 0 >(range(next)), lba_t{4}) << "the next batch starts where the resend ended";
     EXPECT_EQ(rd.resends(), 2u);
 }
 

@@ -3075,6 +3075,13 @@ TEST(CraftRetainEntries, KeysRoundTripAndRejectOtherFormats) {
     auto bad = pin;
     bad[0] = RetainFromPayload::VERSION + 1;
     EXPECT_FALSE(parse_retain_from(sisl::blob{bad.data(), static_cast< uint32_t >(bad.size())}));
+    auto const at = [](int64_t w) {
+        auto const k = serialize_retain_from(40, 0xabcd, w);
+        return parse_retain_from(sisl::blob{k.data(), static_cast< uint32_t >(k.size())});
+    };
+    EXPECT_TRUE(at(-1)) << "no data yet";
+    EXPECT_FALSE(at(-2)) << "a watermark below -1";
+    EXPECT_FALSE(at(std::numeric_limits< int64_t >::min()));
 }
 
 // v5 carries the RetainFrom pins, after the pending entries.

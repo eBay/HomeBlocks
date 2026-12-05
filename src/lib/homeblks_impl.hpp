@@ -169,7 +169,9 @@ private:
     // CRAFT snapshot transfers this member is installing, by group (craft_snapshot::snapshot_receive_sb_t): read at
     // boot, kept by the groups' listeners. Guarded by craft_snapshot_mu_.
     std::unordered_map< volume_id_t, superblk< craft_snapshot::snapshot_receive_sb_t > > craft_snapshot_recv_sbs_;
-    std::unordered_map< volume_id_t, shared< std::mutex > > craft_receive_mus_; // guarded by craft_snapshot_mu_
+    // The receive locks' mutexes, by group, while held or waited for (craft_receive_lock). Guarded by
+    // craft_snapshot_mu_.
+    std::unordered_map< volume_id_t, shared< std::mutex > > craft_receive_mus_;
 
     // CRAFT groups' exposures, by group: read at boot, updated as their entries apply. The handler is called under
     // craft_exposure_mu_, so it sees each group's changes in log order.
@@ -369,9 +371,23 @@ public:
     // context was saved, but that didn't complete (nuraft compacts through L before apply_snapshot(), so it won't send
     // the snapshot again). Removes the receive record of each one completed whose apply_snapshot() never came.
     void finish_received_snapshot_installs();
-    // Serializes a group's snapshot receive (the listener's write_snapshot_obj() and apply_snapshot()) with the
-    // restart's completion of an install received before it (finish_received_snapshot_installs()).
-    shared< std::mutex > craft_receive_mutex(volume_id_t const& group);
+    // A group's receive lock, held while it lives: serializes the group's snapshot receive (the listener's
+    // write_snapshot_obj() and apply_snapshot()), its teardown's removal of the receive record, and the restart's
+    // completion of an install received before it (finish_received_snapshot_installs()). The registry keeps a group's
+    // mutex only while a lock holds or waits for it: the last to let go removes the entry, so the groups torn down
+    // leave none behind, and a later lock makes a new mutex, which nobody holds the old one against.
+    class craft_receive_lock {
+    public:
+        craft_receive_lock(HomeBlocksImpl& hb, volume_id_t const& group);
+        ~craft_receive_lock();
+        craft_receive_lock(craft_receive_lock const&) = delete;
+        craft_receive_lock& operator=(craft_receive_lock const&) = delete;
+
+    private:
+        HomeBlocksImpl& hb_;
+        volume_id_t group_;
+        shared< std::mutex > mu_; // counted while held or waited for, so the registry keeps it
+    };
     void remove_craft_snapshot_receive(volume_id_t const& group);
     // CRAFT: creates a group's volume on this member from a snapshot's definition (a learner, or a member that lost
     // it): what applying the CreateVolume entry would have done, which the snapshot compacted away.

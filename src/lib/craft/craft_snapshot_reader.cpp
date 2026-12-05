@@ -104,11 +104,13 @@ std::optional< region_batch > snapshot_reader::build_batch(uint64_t region, uint
     auto const lba_size = source_.lba_size();
 
     // At most `max_lbas` mapped LBAs per batch; the last batch a region may have takes all that is left. A batch
-    // served before is read again over exactly its range, however many LBAs it maps now: the region's end is its end.
+    // served before is read again within its range, never past where it ended, and still within the budget: LBAs
+    // mapped in it since may cut it short, where a first send would have cut it. That is safe because a resend is a
+    // batch the receiver hasn't installed, and the receiver checks a batch's start against where the one before it
+    // ended, not its end; the next batch starts where this one ends (starts_ below).
     uint64_t max_lbas = std::max< uint64_t >(batch_bytes_ / lba_size, 1);
     if (batch >= k_max_batch) max_lbas = std::numeric_limits< uint64_t >::max();
     auto const served_end = ends_.size() >= batch ? std::optional< lba_t >{ends_[batch - 1]} : std::nullopt;
-    if (served_end) max_lbas = std::numeric_limits< uint64_t >::max();
     lba_t const read_end = served_end.value_or(region_end);
 
     // Read the index in windows, so a batch costs about what it carries, not the rest of its region; at least
@@ -139,12 +141,11 @@ std::optional< region_batch > snapshot_reader::build_batch(uint64_t region, uint
     out.lbas.reserve(entries.size());
     for (auto const& e : entries)
         out.lbas.push_back(snapshot_lba{.lba = e.lba, .csum = e.csum});
-    ends_.resize(std::max< size_t >(ends_.size(), batch));
+    // This batch is the region's last served: nothing after it was served from its old end.
+    ends_.resize(batch);
     ends_[batch - 1] = end;
-    if (!out.last_in_region) {
-        starts_.resize(std::max< size_t >(starts_.size(), batch + 1));
-        starts_[batch] = end;
-    }
+    starts_.resize(batch);
+    if (!out.last_in_region) starts_.push_back(end);
     return out;
 }
 

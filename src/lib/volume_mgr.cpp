@@ -509,11 +509,25 @@ bool HomeBlocksImpl::has_craft_snapshot_receive(volume_id_t const& group) {
     return craft_snapshot_recv_sbs_.contains(group);
 }
 
-shared< std::mutex > HomeBlocksImpl::craft_receive_mutex(volume_id_t const& group) {
-    std::lock_guard lk{craft_snapshot_mu_};
-    auto& mu = craft_receive_mus_[group];
-    if (!mu) mu = std::make_shared< std::mutex >();
-    return mu;
+HomeBlocksImpl::craft_receive_lock::craft_receive_lock(HomeBlocksImpl& hb, volume_id_t const& group) :
+        hb_{hb}, group_{group} {
+    {
+        std::lock_guard lk{hb_.craft_snapshot_mu_};
+        auto& mu = hb_.craft_receive_mus_[group_];
+        if (!mu) mu = std::make_shared< std::mutex >();
+        mu_ = mu; // counted before the wait, so a holder letting go meanwhile keeps the entry
+    }
+    mu_->lock();
+}
+
+HomeBlocksImpl::craft_receive_lock::~craft_receive_lock() {
+    mu_->unlock();
+    std::lock_guard lk{hb_.craft_snapshot_mu_};
+    mu_.reset();
+    // Only the registry's count left: nobody holds or waits for it.
+    if (auto it = hb_.craft_receive_mus_.find(group_);
+        it != hb_.craft_receive_mus_.end() && it->second.use_count() == 1)
+        hb_.craft_receive_mus_.erase(it);
 }
 
 void HomeBlocksImpl::finish_received_snapshot_installs() {
@@ -587,7 +601,7 @@ bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, 
     }
     // Under the group's receive lock, against the record as it is now: a newer snapshot's receive may have begun
     // since (it saves its own record), and that install is the listener's.
-    std::lock_guard lk{*craft_receive_mutex(group)};
+    craft_receive_lock const receiving{*this, group};
     auto const now = craft_snapshot_receive_record(group);
     if (!now || std::memcmp(&now->hdr, &rec.hdr, sizeof(rec.hdr)) != 0 || now->meta != rec.meta) {
         LOGI("group={}: the receive of the snapshot at raft lsn {} changed since the restart: left to the listener", id,

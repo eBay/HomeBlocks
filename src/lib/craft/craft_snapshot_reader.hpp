@@ -90,9 +90,9 @@ private:
     // Start LBA of each batch of the current region: starts_[b - 1] is batch b's. Kept so a resend rebuilds the same
     // range.
     std::vector< lba_t > starts_{};
-    // The end of each batch of the current region served so far: ends_[b - 1] is batch b's. A resend reads exactly
-    // [start, end) again, because the budget recomputed over a changed index (an LBA mapped or unmapped since) would
-    // end it elsewhere, and the receiver expects the next batch where the first send ended.
+    // The end of each batch of the current region served so far: ends_[b - 1] is batch b's. A resend reads no further
+    // than that (LBAs unmapped since would otherwise stretch it), and within the batch budget (LBAs mapped since may
+    // cut it shorter): its cost is bounded either way.
     std::vector< lba_t > ends_{};
     uint64_t resends_{0};
     uint64_t checksum_retries_{0};
