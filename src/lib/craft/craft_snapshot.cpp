@@ -259,13 +259,15 @@ std::optional< snapshot_object > decode(uint8_t const* buf, size_t len) {
 
 uint64_t region_count(uint64_t total_lbas, uint64_t region_lbas) {
     if (total_lbas == 0 || region_lbas == 0) return 0;
-    return (total_lbas + region_lbas - 1) / region_lbas;
+    // Not (total + region - 1) / region, which wraps for a region size near 2^64 (a decoded one is untrusted).
+    return total_lbas / region_lbas + (total_lbas % region_lbas != 0 ? 1 : 0);
 }
 
 std::pair< lba_t, lba_t > region_range(uint64_t r, uint64_t total_lbas, uint64_t region_lbas) {
     if (r == 0 || r > region_count(total_lbas, region_lbas)) return {0, 0};
+    // r is at most region_count(), so start is below total_lbas; the end from the remaining length, which can't wrap.
     auto const start = (r - 1) * region_lbas;
-    return {start, std::min(start + region_lbas, total_lbas)};
+    return {start, start + std::min(region_lbas, total_lbas - start)};
 }
 
 } // namespace homeblocks::craft_snapshot

@@ -1093,6 +1093,18 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
     // As on_create_volume_commit() does: parse_create_volume() checks only the encoding, and an unsupported geometry
     // (a zero page size, say) must not reach the allocation below.
     if (auto const valid = validate_craft_volume(info); !valid) return std::unexpected(valid.error());
+    // A member that left the group already (a purge here, or a DeleteVolume applied) is out of it: no replica to make,
+    // as on_create_volume_commit() decides. The group is looked up before vol_lock_: never call into HomeStore holding
+    // it.
+    auto const group = homestore::hs()->repl_service().get_repl_dev(id);
+    if (!group || is_going_away(**group) || is_craft_destroyed(id)) {
+        LOGW("vol={}: this member left the group, no replica created from the snapshot", boost::uuids::to_string(id));
+        return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+    }
+    {
+        std::lock_guard lk{craft_destroyed_mu_};
+        craft_left_without_replica_.erase(id); // an earlier group's: this one is still here
+    }
     auto const guard = hold_off_shutdown();
     if (!guard) {
         LOGW("vol={}: HomeBlocks is shutting down, no replica created from the snapshot", boost::uuids::to_string(id));
@@ -1104,21 +1116,35 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.insert(id);
     }
-    // The install barrier goes up before the replica is published: until then it's empty, and a client finding it
-    // would take it for the volume's data. In memory only, as nothing in the replica needs saving: the receiver saved
-    // its receive record, marked k_volume_pending, before the volume's first record, and a restart that finds both
-    // raises the barrier again before publishing the replica (hold_pending_snapshot_install()). The receiver's
-    // begin_snapshot_install() saves it.
-    auto st = create_craft_volume_local(std::move(info), [](volume& vol) {
-        if (auto* const dev = vol.craft_dev()) dev->hold_new_replica_for_install();
-    });
+    // The install barrier goes up before the replica is published, and before its peers are served: until then it's
+    // empty, and a client finding it would take it for the volume's data, as a login polling it would count it toward
+    // its quorum (the poll is refused behind the barrier). In memory only, as nothing in the replica needs saving: the
+    // receiver saved its receive record, marked k_volume_pending, before the volume's first record, and a restart that
+    // finds both raises the barrier again before publishing the replica (hold_pending_snapshot_install()). The
+    // receiver's begin_snapshot_install() saves it.
+    auto st = create_craft_volume_local(std::move(info), [](CraftReplDev& dev) { dev.hold_new_replica_for_install(); });
     {
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.erase(creating_vols_.find(id));
     }
-    // Announced as a create is, now that the install barrier guards it.
+    // The group may have left while the replica was made. Its teardown (on_craft_group_left()) removes the replica it
+    // finds; one that ran before the replica was published found none and said so, and the replica then removes
+    // itself, once the group is out of HomeStore's map, as that teardown would have. A teardown still to come finds it.
     if (st) {
-        if (auto const vol = get_volume(id)) { notify_craft_volume_created(*vol); }
+        bool missed;
+        {
+            std::lock_guard lk{craft_destroyed_mu_};
+            missed = craft_left_without_replica_.erase(id) > 0;
+        }
+        auto const vol = get_volume(id);
+        if (missed && vol) {
+            LOGW("vol={}: the group left while its replica was created from the snapshot: removed",
+                 boost::uuids::to_string(id));
+            remove_replica_once_group_gone(id, group->get(), *vol);
+            return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+        }
+        // Announced as a create is, now that the install barrier guards it.
+        if (vol) { notify_craft_volume_created(*vol); }
     }
     on_craft_group_leader(id); // an election meanwhile was dropped
     return st;
@@ -1135,7 +1161,7 @@ shared< void > HomeBlocksImpl::hold_off_shutdown() {
 }
 
 status HomeBlocksImpl::create_craft_volume_local(volume_info&& info,
-                                                 std::function< void(volume&) > const& before_publish) {
+                                                 std::function< void(CraftReplDev&) > const& before_serving) {
     auto const id_str = boost::uuids::to_string(info.id);
 #ifdef _PRERELEASE
     if (iomgr_flip::instance()->test_flip("craft_create_volume_apply_error")) {
@@ -1171,9 +1197,9 @@ status HomeBlocksImpl::create_craft_volume_local(volume_info&& info,
     }
 
     auto const ordinal = info.ordinal;
-    auto vol =
-        volume::make_craft_volume(std::move(info), volume_chunk_selector_, index_chunk_selector_,
-                                  dynamic_chunk_allocation(), orphan_idx ? orphan_idx->first : nullptr, our_uuid());
+    auto vol = volume::make_craft_volume(std::move(info), volume_chunk_selector_, index_chunk_selector_,
+                                         dynamic_chunk_allocation(), orphan_idx ? orphan_idx->first : nullptr,
+                                         our_uuid(), before_serving);
     if (!vol) {
         if (orphan_idx) {
             // The table stays behind, holding its ordinal, for the next create of this volume to take over.
@@ -1185,7 +1211,6 @@ status HomeBlocksImpl::create_craft_volume_local(volume_info&& info,
         }
         return std::unexpected(volume_error::INTERNAL_ERROR);
     }
-    if (before_publish) before_publish(*vol);
     auto lg = std::scoped_lock(vol_lock_);
     vol_map_.emplace(vol->id(), vol);
     return ok();
@@ -1461,8 +1486,17 @@ void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
     void const* const destroyed = group ? group->get() : nullptr;
     auto const vol = get_volume(id);
-    if (!vol) return; // no replica here: nothing to remove
-    volume_handle const replica = *vol;
+    if (!vol) {
+        // No replica here: nothing to remove. One a snapshot is creating meanwhile finds this and removes itself.
+        std::lock_guard lk{craft_destroyed_mu_};
+        craft_left_without_replica_.insert(id);
+        return;
+    }
+    remove_replica_once_group_gone(id, destroyed, *vol);
+}
+
+void HomeBlocksImpl::remove_replica_once_group_gone(volume_id_t const& id, void const* destroyed,
+                                                    volume_handle const& replica) {
     // Counted before the shutdown check, as start_volume_removal() does: shutdown sets its flag before it checks the
     // count, so either it waits for this, or this sees the flag. A replica left by a shutdown is removed at the next
     // boot (a CRAFT volume whose group is gone).

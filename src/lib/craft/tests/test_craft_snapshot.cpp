@@ -4,6 +4,7 @@
 #include <cstring>
 #include <vector>
 
+#include <limits>
 #include <gtest/gtest.h>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
@@ -142,6 +143,12 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
     buf = encode(m);
     EXPECT_FALSE(decode(buf.data(), buf.size())) << "region count doesn't match the geometry";
 
+    m = sample_meta();
+    m.region_lbas = 0;
+    m.region_count = 0;
+    buf = encode(m);
+    EXPECT_FALSE(decode(buf.data(), buf.size())) << "blocks but no region size";
+
     auto b = sample_batch();
     std::swap(b.lbas[0], b.lbas[1]);
     buf = encode(b);
@@ -166,6 +173,11 @@ TEST(CraftSnapshotFormat, RegionGeometry) {
     EXPECT_EQ(region_range(4, 1000, 256), (std::pair< lba_t, lba_t >{768, 1000})) << "the last region is shorter";
     EXPECT_EQ(region_range(5, 1000, 256), (std::pair< lba_t, lba_t >{0, 0}));
     EXPECT_EQ(region_range(0, 1000, 256), (std::pair< lba_t, lba_t >{0, 0}));
+    // A region size near 2^64 doesn't wrap: one region, the whole volume.
+    auto const huge = std::numeric_limits< uint64_t >::max();
+    EXPECT_EQ(region_count(256, huge), 1u);
+    EXPECT_EQ(region_range(1, 256, huge), (std::pair< lba_t, lba_t >{0, 256}));
+    EXPECT_EQ(region_count(huge, huge), 1u);
 }
 
 // ── the donor's reader ──────────────────────────────────────────────────────

@@ -3080,7 +3080,7 @@ TEST(CraftRetainEntries, KeysRoundTripAndRejectOtherFormats) {
 // v5 carries the RetainFrom pins, after the pending entries.
 TEST(CraftDurableStateCodec, RetainPinsRoundTrip) {
     auto s = sample_state();
-    s.retain_pins = {CraftRetainPin{.raft_idx = 40, .digest = 0xabcd, .w = 3},
+    s.retain_pins = {CraftRetainPin{.raft_idx = 40, .digest = 0xabcd, .w = 3, .entry = 41},
                      CraftRetainPin{.raft_idx = 90, .digest = 7, .w = 5}};
     auto const bytes = encode_durable_state(s);
     auto const d = decode_durable_state(bytes.data(), bytes.size());
@@ -4068,6 +4068,44 @@ TEST(CraftDurableStateCodec, RoundTripsAPendingSyncsVerdicts) {
     EXPECT_FALSE(decode_durable_state(cut.data(), cut.size()));
 }
 
+// A v5 image with entries still queued decodes after an upgrade: its pending records are shorter (no verdict count),
+// and keep their fields and frees, with no verdicts.
+TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
+    auto s = sample_state();
+    auto sync = pending_sync(10, 7, {5});
+    sync.empty_slots = {6}; // in the v6 record only
+    s.pending = {sync, pending_login(11, 55, 6)};
+    auto const v6 = encode_durable_state(s);
+
+    constexpr size_t k_v5_header = 8 + 4 * 4 + 5 * 8 + 3 * sizeof(uint64_t);
+    constexpr size_t k_v6_header = k_v5_header + 4 * sizeof(int64_t) + 2 * sizeof(uint32_t);
+    constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
+    std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);
+    uint32_t const five = 5;
+    std::memcpy(v5.data() + 8, &five, sizeof(five));
+    size_t off = k_v6_header;
+    size_t const lists = s.empty_lsns.size() * sizeof(int64_t) + s.logins.size() * 2 * sizeof(int64_t);
+    v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + lists);
+    off += lists;
+    for (auto const& p : s.pending) {
+        v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + k_v5_record);
+        off += k_v5_record + sizeof(uint32_t); // the verdict count
+        v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + p.to_free.size() * sizeof(int64_t));
+        off += (p.to_free.size() + p.empty_slots.size()) * sizeof(int64_t);
+    }
+    ASSERT_EQ(off, v6.size()) << "nothing past the pending records: no pins, nothing voided";
+
+    auto const d = decode_durable_state(v5.data(), v5.size());
+    ASSERT_TRUE(d.has_value());
+    auto expected = s;
+    expected.pending[0].empty_slots.clear();
+    expected.journal_floor = -1;
+    expected.read_gate = -1;
+    expected.install_p = -1;
+    expected.install_gate_floor = -1;
+    EXPECT_EQ(*d, expected);
+}
+
 // The login history goes with the image, between the verdicts and the pending entries.
 TEST(CraftDurableStateCodec, RoundTripsTheLoginHistory) {
     auto s = sample_state();
@@ -4462,19 +4500,41 @@ TEST_F(CraftRaftEntriesTest, APinPastItsSlotCapIsDropped) {
 TEST_F(CraftRaftEntriesTest, RetainEntriesPinAndUnpin) {
     commit(50, retain_header(CraftEntryType::RetainFrom), serialize_retain_from(40, 9, 3));
     ASSERT_EQ(dev_->retain_pins().size(), 1u);
-    EXPECT_EQ(dev_->retain_pins().front(), (CraftRetainPin{.raft_idx = 40, .digest = 9, .w = 3}));
+    EXPECT_EQ(dev_->retain_pins().front(), (CraftRetainPin{.raft_idx = 40, .digest = 9, .w = 3, .entry = 50}));
     commit(51, retain_header(CraftEntryType::RetainFrom), serialize_retain_from(40, 9, 3));
     EXPECT_EQ(dev_->retain_pins().size(), 1u) << "idempotent";
     commit(52, retain_header(CraftEntryType::ReleaseRetain), serialize_release_retain(40, 9));
     EXPECT_TRUE(dev_->retain_pins().empty());
 
-    dev_->pin_retain(41, 1, 5); // as pre-commit does
+    dev_->pin_retain(41, 1, 5, 53); // as pre-commit does
     auto const h = retain_header(CraftEntryType::RetainFrom);
     auto const k = serialize_retain_from(41, 1, 5);
     cintrusive< homestore::repl_req_ctx > ctx{};
     dev_->raft_listener().on_rollback(53, sisl::blob{h.data(), static_cast< uint32_t >(h.size())},
                                       sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
     EXPECT_TRUE(dev_->retain_pins().empty()) << "never committed: holds nothing";
+}
+
+// A snapshot pinned again by a newer round (a RetainFrom later in the log) keeps that pin through an older round's
+// ReleaseRetain, whichever reaches this member first: the release takes only the pins taken before it. A rollback takes
+// only its own entry's.
+TEST_F(CraftRaftEntriesTest, AReleaseTakesOnlyThePinsTakenBeforeIt) {
+    dev_->pin_retain(40, 9, 3, 70); // the newer round's pre-commit, ahead of the older release's commit
+    commit(60, retain_header(CraftEntryType::ReleaseRetain), serialize_release_retain(40, 9));
+    ASSERT_EQ(dev_->retain_pins().size(), 1u) << "an older round's release took a newer pin";
+    EXPECT_EQ(dev_->retain_pins().front().entry, 70);
+
+    auto const h = retain_header(CraftEntryType::RetainFrom);
+    auto const k = serialize_retain_from(40, 9, 3);
+    cintrusive< homestore::repl_req_ctx > ctx{};
+    dev_->raft_listener().on_rollback(65, sisl::blob{h.data(), static_cast< uint32_t >(h.size())},
+                                      sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
+    EXPECT_EQ(dev_->retain_pins().size(), 1u) << "another entry's rollback took the pin";
+
+    dev_->pin_retain(40, 9, 3, 50); // an older entry's pin comes late: the newer one stays
+    EXPECT_EQ(dev_->retain_pins().front().entry, 70);
+    commit(80, retain_header(CraftEntryType::ReleaseRetain), serialize_release_retain(40, 9));
+    EXPECT_TRUE(dev_->retain_pins().empty()) << "released after it in the log";
 }
 
 // The pins in the durable image are held again after a restart.

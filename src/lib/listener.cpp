@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <thread>
 
 #include <homestore/replication_service.hpp>
@@ -87,7 +88,7 @@ bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header
     if (craft_entry_type(header) == CraftEntryType::RetainFrom) {
         auto const r = parse_retain_from(key);
         if (auto const vol = hb_->get_volume(group_id_); r && vol)
-            (*vol)->pin_craft_retain(r->raft_idx, r->digest, r->w);
+            (*vol)->pin_craft_retain(r->raft_idx, r->digest, r->w, lsn);
         // The leader's round waits for the sources to replicate this index, not for the entry's commit.
         if (r && !replaying_.load()) {
             std::lock_guard lk{pins_->mu};
@@ -146,7 +147,7 @@ void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, 
     } else if (craft_entry_type(header) == CraftEntryType::RetainFrom) {
         // Taken at pre-commit for a device not yet published: dropped before it is.
         if (auto const r = parse_retain_from(key)) {
-            if (auto const vol = hb_->get_volume(group_id_)) (*vol)->unpin_craft_retain(r->raft_idx, r->digest);
+            if (auto const vol = hb_->get_volume(group_id_)) (*vol)->unpin_craft_retain(r->raft_idx, r->digest, lsn);
         }
     }
 }
@@ -669,6 +670,16 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
     // Against the restart's completion of an install received before it (finish_received_snapshot_installs()).
     std::lock_guard receiving{*hb_->craft_receive_mutex(group_id_)};
     load_receive_state();
+    // And counted on the volume, as an op is: its destroy (a purge or a delete) waits for this before it tears down the
+    // index and journal the install writes, or is seen here, and the object is asked again.
+    std::optional< vol_io_guard > vol_guard;
+    auto const guard_volume = [&] {
+        auto const v = hb_->get_volume(group_id_);
+        if (!v) return true; // none yet: created below, and guarded then
+        vol_guard.emplace(*v);
+        return !(*v)->is_destroying();
+    };
+    if (!guard_volume()) { return; }
 
     if (snp_obj->is_last_obj) {
         if (!recv_ || recv_->hdr.raft_idx != lsn) {
@@ -724,6 +735,11 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 LOGE("group={}: the snapshot's volume definition doesn't parse", group);
                 return;
             }
+            // The members are the receiving group's, not the definition's: a member that joined after the snapshot
+            // was taken isn't in the definition, which validate_craft_volume() would then refuse here every time.
+            if (auto const rd = device(); rd && !is_going_away(*rd)) {
+                if (auto members = rd->get_replication_quorum(); !members.empty()) info->members = std::move(members);
+            }
             // The install's intent, saved before the volume's first record: a restart that finds the volume finds this
             // too, and holds the empty replica behind the barrier before publishing it
             // (HomeBlocksImpl::hold_pending_snapshot_install()). begin_snapshot_install() below replaces it.
@@ -738,6 +754,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 LOGE("group={}: creating the volume for the snapshot failed: {}", group, r.error().message());
                 return;
             }
+            if (!guard_volume()) { return; }
             dev = craft_device();
             if (!dev) { return; }
             LOGI("group={}: volume created from the snapshot at raft lsn {}", group, lsn);
@@ -877,6 +894,16 @@ bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_con
     // Shutting down, it can't be, and refusing stops this process; the barrier and the receive record are durable, so
     // the restart resumes the install.
     if (recv_ && recv_->hdr.raft_idx == lsn && !recv_->hdr.completed) {
+        // Counted by shutdown, and on the volume as an op is (see write_snapshot_obj()). A volume being removed has
+        // nothing left to install into: its group is leaving, and refusing would stop this process for it.
+        auto const v = hb_->get_volume(group_id_);
+        std::optional< vol_io_guard > vol_guard;
+        if (v) vol_guard.emplace(*v);
+        if (v && (*v)->is_destroying()) {
+            LOGW("group={}: the RAFT snapshot up to lsn {}: the volume is being removed, nothing installed",
+                 boost::uuids::to_string(group_id_), lsn);
+            return true;
+        }
         if (auto const guard = hb_->hold_off_shutdown()) { (void)complete_receive(lsn); }
     }
     if (!recv_ || recv_->hdr.raft_idx != lsn || !recv_->hdr.completed) {

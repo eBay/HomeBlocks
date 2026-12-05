@@ -295,8 +295,14 @@ public:
     // every group's superblock it still holds, the one being freed included.
     void note_craft_group_destroyed(volume_id_t const& id);
     void on_craft_group_left(volume_id_t const& id);
+    // Removes `replica` once HomeStore has dropped the group `destroyed` (the group as it was when it left) from its
+    // map, on a thread of its own: removing earlier forces a checkpoint whose flush writes the freed superblock.
+    void remove_replica_once_group_gone(volume_id_t const& id, void const* destroyed, volume_handle const& replica);
     std::mutex craft_destroyed_mu_;
     std::set< volume_id_t > craft_destroyed_; // guarded by craft_destroyed_mu_
+    // Groups whose teardown (on_craft_group_left()) found no replica here: a replica a snapshot was creating meanwhile
+    // removes itself (create_craft_volume_from_snapshot()). Guarded by craft_destroyed_mu_.
+    std::set< volume_id_t > craft_left_without_replica_;
     // CRAFT: rolls a failed create back, deleting the partition through its group (see the .cpp). Blocks: never on a
     // reactor. Returns whether its DeleteVolume may delete the group without having applied here yet.
     bool remove_craft_group(volume_id_t const& id);
@@ -449,8 +455,10 @@ private:
     void update_vol_sb_cb(uint64_t volume_ordinal, const std::vector< chunk_num_t >& chunk_ids);
 
     // CRAFT: creates this member's replica of a volume a committed CreateVolume entry defines.
-    // before_publish runs on the new replica before callers can find it (see create_craft_volume_from_snapshot()).
-    status create_craft_volume_local(volume_info&& info, std::function< void(volume&) > const& before_publish = {});
+    // before_serving runs on the new replica's device before anything can reach it, peers included (see
+    // create_craft_volume_from_snapshot()).
+    status create_craft_volume_local(volume_info&& info,
+                                     std::function< void(CraftReplDev&) > const& before_serving = {});
 
     // CRAFT create_volume on the member that receives it. form_craft_volume blocks (group formation, then the wait
     // for CreateVolume), so it runs on a thread of its own, never on a reactor.

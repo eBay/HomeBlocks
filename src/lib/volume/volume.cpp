@@ -172,7 +172,8 @@ bool volume::init(bool is_recovery) {
     return true;
 }
 
-bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id) {
+bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id,
+                        std::function< void(CraftReplDev&) > const& before_serving) {
 #ifdef _PRERELEASE
     if (iomgr_flip::instance()->test_flip("craft_create_volume_init_error")) {
         LOGI("vol={}: flip craft_create_volume_init_error set, local create fails", id_str());
@@ -233,6 +234,9 @@ bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, pee
     state_change(volume_state::ONLINE);
 
     craft_dev_ = make_craft_dev(std::move(journal), my_id); // a new partition: nothing to recover
+    // Before the peers can poll it: a replica created for a snapshot install is held behind its barrier first, so a
+    // login's quorum never counts the empty replica.
+    if (before_serving) before_serving(*craft_dev_);
     serve_craft_peers();
     LOGI("Created CRAFT volume: {} uuid: {} ordinal: {} size: {} pdev: {} num_chunks: {} journal: {}/{}",
          vol_info_->name, id_str(), ordinal(), vol_info_->size_bytes, pdev_id, chunk_ids.size(), logdev_id,
@@ -303,10 +307,10 @@ size_t volume::publish_craft_dev(shared< CraftReplDev > const& dev, bool recover
         for (auto& e : held) {
             switch (e.what) {
             case held_craft_entry::kind::pin:
-                dev->pin_retain(e.lsn, e.digest, e.w);
+                dev->pin_retain(e.lsn, e.digest, e.w, e.entry);
                 break;
             case held_craft_entry::kind::unpin:
-                dev->unpin_retain(e.lsn, e.digest);
+                dev->unpin_retain(e.lsn, e.digest, e.entry);
                 break;
             case held_craft_entry::kind::commit:
                 dev->raft_listener().on_commit(
@@ -326,32 +330,32 @@ shared< CraftReplDev > volume::unpublish_craft_dev_for_test() {
     return std::exchange(craft_dev_, nullptr);
 }
 
-void volume::pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w) {
+void volume::pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w, int64_t entry) {
     shared< CraftReplDev > dev;
     {
         std::lock_guard lk{craft_hold_mu_};
         if (!craft_dev_) {
             if (craft_dev_expected_ && !is_destroying())
-                craft_held_.push_back(held_pin(held_craft_entry::kind::pin, raft_idx, digest, w));
+                craft_held_.push_back(held_pin(held_craft_entry::kind::pin, raft_idx, digest, w, entry));
             return;
         }
         dev = craft_dev_;
     }
-    dev->pin_retain(raft_idx, digest, w);
+    dev->pin_retain(raft_idx, digest, w, entry);
 }
 
-void volume::unpin_craft_retain(int64_t raft_idx, uint32_t digest) {
+void volume::unpin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t entry) {
     shared< CraftReplDev > dev;
     {
         std::lock_guard lk{craft_hold_mu_};
         if (!craft_dev_) {
             if (craft_dev_expected_ && !is_destroying())
-                craft_held_.push_back(held_pin(held_craft_entry::kind::unpin, raft_idx, digest, -1));
+                craft_held_.push_back(held_pin(held_craft_entry::kind::unpin, raft_idx, digest, -1, entry));
             return;
         }
         dev = craft_dev_;
     }
-    dev->unpin_retain(raft_idx, digest);
+    dev->unpin_retain(raft_idx, digest, entry);
 }
 
 void volume::fault_unreplayed_craft() {

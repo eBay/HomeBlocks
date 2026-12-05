@@ -561,29 +561,29 @@ TEST_F(CraftVolumeTest, HeldPinsAndCommitsReachTheDeviceInOrder) {
                                            sisl::blob{key.data(), static_cast< uint32_t >(key.size())}, {}, ctx);
     };
 
-    // The release first, then the pin: the pin stays.
+    // The release first, then a newer round's pin (its RetainFrom after the release in the log): the pin stays.
     auto dev = (*vol)->unpublish_craft_dev_for_test();
     ASSERT_NE(dev, nullptr);
     ASSERT_TRUE(release());
-    (*vol)->pin_craft_retain(100, 7, -1);
+    (*vol)->pin_craft_retain(100, 7, -1, lsn + 10);
     EXPECT_TRUE(dev->retain_pins().empty()) << "held, not applied, until published";
     (*vol)->publish_craft_dev_for_test(dev);
     ASSERT_EQ(dev->retain_pins().size(), 1u) << "an earlier release took a pin that came after it";
-    EXPECT_EQ(dev->retain_pins().front(), (CraftRetainPin{.raft_idx = 100, .digest = 7, .w = -1}));
+    EXPECT_EQ(dev->retain_pins().front(), (CraftRetainPin{.raft_idx = 100, .digest = 7, .w = -1, .entry = lsn + 10}));
 
     // The pin first, then the release: it goes.
     dev->unpin_retain(100, 7);
     dev = (*vol)->unpublish_craft_dev_for_test();
     ASSERT_NE(dev, nullptr);
-    (*vol)->pin_craft_retain(100, 7, -1);
-    ASSERT_TRUE(release());
+    (*vol)->pin_craft_retain(100, 7, -1, ++lsn);
+    ASSERT_TRUE(release()); // after it in the log
     (*vol)->publish_craft_dev_for_test(dev);
     EXPECT_TRUE(dev->retain_pins().empty()) << "a released pin came back";
 
     // A pin rolled back while held goes too.
     dev = (*vol)->unpublish_craft_dev_for_test();
-    (*vol)->pin_craft_retain(101, 8, -1);
-    (*vol)->unpin_craft_retain(101, 8);
+    (*vol)->pin_craft_retain(101, 8, -1, lsn + 20);
+    (*vol)->unpin_craft_retain(101, 8, lsn + 20);
     (*vol)->publish_craft_dev_for_test(dev);
     EXPECT_TRUE(dev->retain_pins().empty()) << "a rolled back pin was held";
     remove(id);

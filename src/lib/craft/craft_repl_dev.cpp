@@ -3935,7 +3935,7 @@ void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& h
             LOGE("on_commit lsn={} RetainFrom key malformed ({} bytes)", lsn, key.size());
             return invalid();
         }
-        owner_->pin_retain(r->raft_idx, r->digest, r->w);
+        owner_->pin_retain(r->raft_idx, r->digest, r->w, lsn);
         complete_proposal(ctx, ok());
         return;
     }
@@ -3945,7 +3945,7 @@ void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& h
             LOGE("on_commit lsn={} ReleaseRetain key malformed ({} bytes)", lsn, key.size());
             return invalid();
         }
-        owner_->unpin_retain(r->raft_idx, r->digest);
+        owner_->release_retain(r->raft_idx, r->digest, lsn);
         complete_proposal(ctx, ok());
         return;
     }
@@ -4410,7 +4410,7 @@ void CraftReplDev::CraftRaftListener::on_rollback(int64_t lsn, sisl::blob const&
     LOGW("on_rollback lsn={}", lsn);
     // A RetainFrom pinned at pre-commit and never committed holds nothing.
     if (craft_entry_type(header) == CraftEntryType::RetainFrom) {
-        if (auto const r = parse_retain_from(key)) owner_->unpin_retain(r->raft_idx, r->digest);
+        if (auto const r = parse_retain_from(key)) owner_->unpin_retain(r->raft_idx, r->digest, lsn);
     }
     complete_proposal(ctx, std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER)));
 }
@@ -4598,6 +4598,7 @@ struct PinRecord {
     int64_t raft_idx;
     uint32_t digest;
     int64_t w;
+    int64_t entry;
 };
 struct LoginRecord {
     uint64_t term;
@@ -4682,7 +4683,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
         }
     }
     for (auto const& pin : s.retain_pins) {
-        PinRecord const r{.raft_idx = pin.raft_idx, .digest = pin.digest, .w = pin.w};
+        PinRecord const r{.raft_idx = pin.raft_idx, .digest = pin.digest, .w = pin.w, .entry = pin.entry};
         std::memcpy(out.data() + off, &r, sizeof(r));
         off += sizeof(r);
     }
@@ -4785,7 +4786,7 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         PinRecord r;
         std::memcpy(&r, buf + off, sizeof(r));
         off += sizeof(r);
-        s.retain_pins.push_back(CraftRetainPin{.raft_idx = r.raft_idx, .digest = r.digest, .w = r.w});
+        s.retain_pins.push_back(CraftRetainPin{.raft_idx = r.raft_idx, .digest = r.digest, .w = r.w, .entry = r.entry});
     }
     if ((len - off) / sizeof(int64_t) < h.n_voided) return std::nullopt;
     prev = -1;
@@ -5036,7 +5037,8 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
                                       durable_.install_voided.upper_bound(d.durable_commit_lsn));
         retain_pins_.clear();
         for (auto const& pin : d.retain_pins)
-            retain_pins_[{pin.raft_idx, pin.digest}] = RetainPinState{pin.w, std::chrono::steady_clock::now()};
+            retain_pins_[{pin.raft_idx, pin.digest}] =
+                RetainPinState{.w = pin.w, .since = std::chrono::steady_clock::now(), .entry = pin.entry};
     }
     if (d.read_gate == k_install_in_progress) {
         // A snapshot install was in progress: the journal and the index are partly replaced, so the partition takes
@@ -6642,22 +6644,43 @@ void CraftReplDev::resume_apply_if_queued() {
 void CraftReplDev::sync_durable_pins_locked() {
     durable_.retain_pins.clear();
     for (auto const& [key, pin] : retain_pins_)
-        durable_.retain_pins.push_back(CraftRetainPin{.raft_idx = key.first, .digest = key.second, .w = pin.w});
+        durable_.retain_pins.push_back(
+            CraftRetainPin{.raft_idx = key.first, .digest = key.second, .w = pin.w, .entry = pin.entry});
 }
 
-void CraftReplDev::pin_retain(int64_t raft_idx, uint32_t digest, int64_t w) {
+void CraftReplDev::pin_retain(int64_t raft_idx, uint32_t digest, int64_t w, int64_t entry) {
     std::lock_guard lk{state_mu_};
+    auto const now = std::chrono::steady_clock::now();
     auto const [it, added] =
-        retain_pins_.try_emplace({raft_idx, digest}, RetainPinState{w, std::chrono::steady_clock::now()});
-    if (!added) return;
+        retain_pins_.try_emplace({raft_idx, digest}, RetainPinState{.w = w, .since = now, .entry = entry});
+    if (!added) {
+        // A newer round's pin of the same snapshot: it takes the pin over, and its age starts again.
+        if (entry <= it->second.entry) return;
+        it->second.entry = entry;
+        it->second.since = now;
+        sync_durable_pins_locked();
+        return;
+    }
     sync_durable_pins_locked();
     LOGI("retain: pinned W={} for the snapshot at raft lsn {} (journal reclaimed up to {})", w, raft_idx,
          reclaimed_upto_);
 }
 
-void CraftReplDev::unpin_retain(int64_t raft_idx, uint32_t digest) {
+void CraftReplDev::unpin_retain(int64_t raft_idx, uint32_t digest, int64_t entry) {
     std::lock_guard lk{state_mu_};
-    if (retain_pins_.erase({raft_idx, digest}) == 0) return;
+    auto const it = retain_pins_.find({raft_idx, digest});
+    if (it == retain_pins_.end() || (entry >= 0 && it->second.entry != entry)) return; // another round's
+    retain_pins_.erase(it);
+    sync_durable_pins_locked();
+    LOGI("retain: dropped the pin of the snapshot at raft lsn {} (its RetainFrom rolled back)", raft_idx);
+}
+
+void CraftReplDev::release_retain(int64_t raft_idx, uint32_t digest, int64_t at) {
+    std::lock_guard lk{state_mu_};
+    auto const it = retain_pins_.find({raft_idx, digest});
+    // A pin taken by a RetainFrom after this release in the log is a newer round's, which reached this member first.
+    if (it == retain_pins_.end() || it->second.entry > at) return;
+    retain_pins_.erase(it);
     sync_durable_pins_locked();
     LOGI("retain: released the pin of the snapshot at raft lsn {}", raft_idx);
 }
@@ -6672,7 +6695,7 @@ std::vector< CraftRetainPin > CraftReplDev::retain_pins() const {
     std::lock_guard lk{state_mu_};
     std::vector< CraftRetainPin > out;
     for (auto const& [key, pin] : retain_pins_)
-        out.push_back(CraftRetainPin{.raft_idx = key.first, .digest = key.second, .w = pin.w});
+        out.push_back(CraftRetainPin{.raft_idx = key.first, .digest = key.second, .w = pin.w, .entry = pin.entry});
     return out;
 }
 

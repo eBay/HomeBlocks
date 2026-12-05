@@ -478,6 +478,10 @@ struct CraftRetainPin {
     int64_t raft_idx{-1};
     uint32_t digest{0};
     int64_t w{-1};
+    // The log index of the RetainFrom that took it (-1: not known). A snapshot can be pinned again after a release
+    // (a new round), so a ReleaseRetain releases only the pins taken before it in the log, whatever order the two
+    // reach this member in.
+    int64_t entry{-1};
     bool operator==(CraftRetainPin const&) const = default;
 };
 
@@ -962,8 +966,12 @@ public:
     // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until unpin_retain(), or until
     // the pin is older than craft_retain_timeout_s or holds more than craft_retain_max_slots slots (then it is dropped
     // here, logged, and that transfer may fail: journal space is never traded for it). Idempotent.
-    void pin_retain(int64_t raft_idx, uint32_t digest, int64_t w);
-    void unpin_retain(int64_t raft_idx, uint32_t digest);
+    // `entry`: the RetainFrom's log index; a pin already held takes the newer one.
+    void pin_retain(int64_t raft_idx, uint32_t digest, int64_t w, int64_t entry = -1);
+    // A RetainFrom at log index `entry` rolled back: drops the pin only if that entry took it (-1: whichever did).
+    void unpin_retain(int64_t raft_idx, uint32_t digest, int64_t entry = -1);
+    // A ReleaseRetain committed at log index `at`: drops the pin only if a RetainFrom before it took it.
+    void release_retain(int64_t raft_idx, uint32_t digest, int64_t at);
     std::vector< CraftRetainPin > retain_pins() const;
     // Whether the pin of the snapshot {raft_idx, digest} still holds, after dropping the pins past their age or slot
     // cap: a donor serves the snapshot only while it does.
@@ -2021,6 +2029,7 @@ private:
     struct RetainPinState {
         int64_t w{-1};
         std::chrono::steady_clock::time_point since{};
+        int64_t entry{-1}; // CraftRetainPin::entry
     };
     std::map< std::pair< int64_t, uint32_t >, RetainPinState > retain_pins_;
     // Drops the pins past their age or slot cap; refreshes durable_.retain_pins. Under state_mu_.
