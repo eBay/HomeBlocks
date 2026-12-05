@@ -126,9 +126,13 @@ void HomeBlocksImpl::on_craft_snapshot_meta_blk_found(sisl::byte_view const& buf
         sb->magic == craft_snapshot_sb_t::k_magic &&
         (sb->version == craft_snapshot_sb_t::k_version || sb->version == craft_snapshot_sb_t::k_version_v1);
     auto const header = known ? craft_snapshot_sb_t::header_size(sb->version) : 0;
-    auto const payload =
-        known ? uint64_t{sb->ctx_len} + (sb->version == craft_snapshot_sb_t::k_version_v1 ? 0 : sb->meta_len) : 0;
-    RELEASE_ASSERT(known && sb.size() >= header && payload <= sb.size() - header,
+    // And the whole of its version's header before meta_len is read: a truncated version 2 record passes the check
+    // above.
+    bool const whole_header = known && sb.size() >= header;
+    auto const payload = whole_header
+        ? uint64_t{sb->ctx_len} + (sb->version == craft_snapshot_sb_t::k_version_v1 ? 0 : sb->meta_len)
+        : 0;
+    RELEASE_ASSERT(whole_header && payload <= sb.size() - header,
                    "CRAFT snapshot record of {} bytes, magic {:#x} version {}: unknown format", sb.size(), sb->magic,
                    sb->version);
     volume_id_t const id = sb->group_id;
@@ -519,9 +523,13 @@ void HomeBlocksImpl::finish_received_snapshot_installs() {
         auto obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
         if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) continue;
         auto meta = std::get< craft_snapshot::snapshot_meta >(std::move(*obj));
+        // Every region and the trailer received, as the listener's received_all() checks: a newer snapshot nuraft
+        // has can pass the check above while this one still lacks its trailer, which bounds the fuzzy regions.
         bool const all = rec->hdr.completed ||
             (rec->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending &&
-             (rec->hdr.control_only || rec->hdr.next_region > meta.region_count));
+             (rec->hdr.control_only ||
+              (rec->hdr.next_region > meta.region_count &&
+               rec->hdr.w_hi != craft_snapshot::snapshot_receive_sb_t::k_no_trailer)));
         if (!all) continue;
         todos.push_back(todo{.group = group, .rec = std::move(*rec), .meta = std::move(meta)});
     }
@@ -1101,10 +1109,6 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
         LOGW("vol={}: this member left the group, no replica created from the snapshot", boost::uuids::to_string(id));
         return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
     }
-    {
-        std::lock_guard lk{craft_destroyed_mu_};
-        craft_left_without_replica_.erase(id); // an earlier group's: this one is still here
-    }
     auto const guard = hold_off_shutdown();
     if (!guard) {
         LOGW("vol={}: HomeBlocks is shutting down, no replica created from the snapshot", boost::uuids::to_string(id));
@@ -1127,14 +1131,18 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.erase(creating_vols_.find(id));
     }
-    // The group may have left while the replica was made. Its teardown (on_craft_group_left()) removes the replica it
-    // finds; one that ran before the replica was published found none and said so, and the replica then removes
-    // itself, once the group is out of HomeStore's map, as that teardown would have. A teardown still to come finds it.
+    // The group may have left while the replica was made. Its teardown (on_craft_group_left()) records itself, then
+    // looks for the replica; this looks for that record once the replica is published. Whichever erases the record
+    // removes the replica, once the group is out of HomeStore's map: the teardown if it found the replica, else this.
+    // A record of another group (one destroyed before this group was made) is only dropped.
     if (st) {
-        bool missed;
+        bool missed = false;
         {
             std::lock_guard lk{craft_destroyed_mu_};
-            missed = craft_left_without_replica_.erase(id) > 0;
+            if (auto it = craft_left_without_replica_.find(id); it != craft_left_without_replica_.end()) {
+                missed = it->second == group->get();
+                craft_left_without_replica_.erase(it);
+            }
         }
         auto const vol = get_volume(id);
         if (missed && vol) {
@@ -1485,12 +1493,20 @@ void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {
     // under the same id can install a new group and replica meanwhile, which must not be removed.
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
     void const* const destroyed = group ? group->get() : nullptr;
-    auto const vol = get_volume(id);
-    if (!vol) {
-        // No replica here: nothing to remove. One a snapshot is creating meanwhile finds this and removes itself.
+    // Recorded before the replica is looked for, as a snapshot's creation of one publishes it before it looks for this
+    // record: either this finds the replica, or that creation finds the record. Whichever erases the record removes
+    // the replica, so it is removed once (see create_craft_volume_from_snapshot()).
+    {
         std::lock_guard lk{craft_destroyed_mu_};
-        craft_left_without_replica_.insert(id);
-        return;
+        craft_left_without_replica_.insert_or_assign(id, destroyed);
+    }
+    auto const vol = get_volume(id);
+    if (!vol) return; // none yet: one a snapshot is creating meanwhile finds the record and removes itself
+    {
+        std::lock_guard lk{craft_destroyed_mu_};
+        auto const it = craft_left_without_replica_.find(id);
+        if (it == craft_left_without_replica_.end() || it->second != destroyed) return; // the creation took it
+        craft_left_without_replica_.erase(it);
     }
     remove_replica_once_group_gone(id, destroyed, *vol);
 }

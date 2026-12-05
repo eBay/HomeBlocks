@@ -348,6 +348,9 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         auto const round = start_pin_round(dev, lsn, meta.digest, meta.tuple.data_watermark);
         if (round->st.load() != pin_round::state::pinned) {
             if (round->st.load() == pin_round::state::failed) {
+                // Asked at every refusal, not only when the round failed: then nothing may have committed past L yet,
+                // and the request waits for one (ask_newer_snapshot() asks once per snapshot either way).
+                ask_newer_snapshot(lsn, meta.digest);
                 return refuse_snapshot(lsn, "a journal source reclaimed past its W; a newer snapshot is coming");
             }
             return -1; // still pinning
@@ -380,6 +383,17 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         slot = nullptr;
         ask_newer_snapshot(lsn, digest);
         return refuse_snapshot(lsn, "its RetainFrom pin expired mid-transfer; a newer snapshot is coming");
+    }
+    // Each object read whole inside the install barrier's admission: an install this member began since (it lost
+    // leadership, and receives one) refuses it, or waits for it before replacing anything. The transfer ends then: its
+    // regions so far were read from the index the install replaces. The install also records the received snapshot as
+    // this member's last, so this one isn't served from here again.
+    auto const replica = craft_device();
+    auto const admitted = replica ? replica->admit_snapshot_read() : nullptr;
+    if (!admitted) {
+        delete t;
+        slot = nullptr;
+        return refuse_snapshot(lsn, "this replica began installing a snapshot mid-transfer");
     }
     auto reply = t->reader.serve(snp_obj->offset);
     using st = craft_snapshot::snapshot_reader::status;
@@ -434,8 +448,12 @@ void CraftGroupListener::ask_newer_snapshot(int64_t lsn, uint32_t digest) {
         }
         return;
     }
-    // Nothing past it: an idle group may never commit one. Releasing this snapshot's pin, which it no longer needs,
-    // commits one; the snapshot is taken after it. Off nuraft's thread, since the proposal waits for its commit.
+    // Nothing past it: an idle group may never commit one. This member's state is still lsn's, so the snapshot is taken
+    // again here. A commit would need a vote, which a group whose only live follower is behind lsn can't give: that
+    // follower appends nothing until it installs a snapshot.
+    if (recapture_snapshot(lsn, digest)) return;
+    // Else releasing this snapshot's pin, which it no longer needs, commits one; the snapshot is taken after it. Off
+    // nuraft's thread, since the proposal waits for its commit.
     auto const releasing = newer_snapshot_releasing_;
     for (auto asked = releasing->load(); asked < lsn;) {
         if (!releasing->compare_exchange_weak(asked, lsn)) continue;
@@ -453,10 +471,45 @@ void CraftGroupListener::ask_newer_snapshot(int64_t lsn, uint32_t digest) {
                 releasing->compare_exchange_strong(expected, prev);
                 return;
             }
-            rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
+            if (!is_going_away(*rd)) rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false);
         }}.detach();
         return;
     }
+}
+
+bool CraftGroupListener::recapture_snapshot(int64_t lsn, uint32_t digest) {
+    auto const dev = craft_device();
+    auto const rd_res = homestore::hs()->repl_service().get_repl_dev(group_id_);
+    if (!dev || !rd_res || is_going_away(**rd_res)) return false;
+    auto const rd = *rd_res;
+    std::lock_guard lk{snapshot_mu_};
+    auto const last = last_snapshot_locked();
+    auto const rec = hb_->craft_snapshot(group_id_);
+    if (!last || last->get_lsn() != lsn || !rec || rec->lsn != lsn) return false;
+    uint32_t current = 0;
+    if (!rec->meta.empty()) {
+        auto const obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
+        if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) return false;
+        current = std::get< craft_snapshot::snapshot_meta >(*obj).digest;
+    }
+    // Taken again already: its successor is served, and replaced only once it fails in turn.
+    if (current != digest) return true;
+    // The tuple is commit-time state: it is lsn's only while nothing past lsn committed, and no commit runs as it is
+    // read (one of an entry at or below lsn included).
+    auto const calls = dev->commit_calls();
+    if (calls.first != calls.second || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) return false;
+    auto meta = capture_snapshot_meta(lsn);
+    if (meta.empty() || dev->commit_calls() != calls || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) {
+        return false;
+    }
+    auto const obj = craft_snapshot::decode(meta.data(), meta.size());
+    if (!obj || std::get< craft_snapshot::snapshot_meta >(*obj).digest == digest) {
+        return false; // the same tuple: it would fail the same way
+    }
+    hb_->save_craft_snapshot(group_id_, *last, meta);
+    LOGI("group={}: the snapshot at raft lsn {} taken again (nothing committed past it): digest {:#x}",
+         boost::uuids::to_string(group_id_), lsn, std::get< craft_snapshot::snapshot_meta >(*obj).digest);
+    return true;
 }
 
 void CraftGroupListener::free_user_snp_ctx(void*& user_snp_ctx) {
@@ -527,11 +580,15 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         propose_release();
         forget();
     };
+    // A round can outlive its group's deletion, and HomeStore's reaper tears down the RAFT server while the replica
+    // may still exist: every access to it is checked first, as the proposer's are (craft_repl_dev.cpp), and the round
+    // ends there. Nothing is pinned on a group that is going away.
+    auto const leaving = [&] { return is_going_away(*rd); };
     auto const fail = [&](char const* why) {
         LOGW("group={}: the snapshot at raft lsn {} can't be served: {}; asking for a newer one", group, lsn, why);
         propose_release();
         round->st.store(pin_round::state::failed); // kept in the registry: this snapshot stays refused
-        rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
+        if (!leaving()) rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
     };
 
     // 1. Pin: every member takes it as soon as the entry is in its log (on_pre_commit(), which also records the
@@ -544,6 +601,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             round->propose_failed.store(true);
         }
     }(dev, round, lsn, digest, w, group));
+    if (leaving()) return forget();
     auto const me = rd->get_leader_id();
 
     // 2. Wait until the entry is in this member's log, then until every journal source has it. A member behind L is a
@@ -560,6 +618,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         }
         receivers.clear();
         sources.clear();
+        if (leaving()) return forget();
         bool all = pin_idx >= 0;
         for (auto const& p : rd->get_replication_status()) {
             if (p.id_ == me) continue;
@@ -591,7 +650,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
     auto const until = std::chrono::steady_clock::now() + timeout;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
-        if (hb_->is_shutting_down() || !rd->is_leader() || !hb_->get_volume(group_id_)) return forget();
+        if (hb_->is_shutting_down() || leaving() || !rd->is_leader() || !hb_->get_volume(group_id_)) return forget();
         if (timeout.count() > 0 && std::chrono::steady_clock::now() >= until) return release();
         // Its transfer lost the pin before the end (read_snapshot_obj()): the round ends, kept in the registry, so
         // this snapshot stays refused.
@@ -602,6 +661,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         auto const w_hi = round->w_hi.load();
         if (w_hi == pin_round::k_unsent) continue; // the transfer hasn't ended yet
         bool installed = true;
+        if (leaving()) return forget();
         for (auto const& p : rd->get_replication_status()) {
             if (std::find(receivers.begin(), receivers.end(), p.id_) != receivers.end() &&
                 static_cast< int64_t >(p.replication_idx_) < lsn)
@@ -770,6 +830,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             snp_obj->offset = recv_->hdr.control_only ? craft_snapshot::LAST_OBJ_ID
                 : recv_->hdr.next_region <= regions   ? id_of(recv_->hdr.next_region, 1)
                                                       : id_of(regions + 1, 0);
+            recv_->next_batch = 1;
             LOGI("group={}: resuming the snapshot at raft lsn {} from region {}", group, lsn, recv_->hdr.next_region);
             return;
         }
@@ -813,10 +874,25 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
 
     if (std::holds_alternative< craft_snapshot::region_batch >(*obj)) {
         auto const& b = std::get< craft_snapshot::region_batch >(*obj);
-        if (b.region != recv_->hdr.next_region) {
+        auto const restart_region = [&] {
+            recv_->next_batch = 1;
             snp_obj->offset =
                 recv_->hdr.next_region <= regions ? id_of(recv_->hdr.next_region, 1) : id_of(regions + 1, 0);
-            return;
+        };
+        if (b.region != recv_->hdr.next_region) { return restart_region(); }
+        // Before anything of the range is replaced: the batch must be the next one of its region, contiguous with the
+        // one before it, inside the region, and the region's last exactly when it reaches the region's end. Else it
+        // could replace a neighbouring region's range, skip batches never installed, or certify an unfinished region.
+        auto const [region_start, region_end] =
+            craft_snapshot::region_range(b.region, recv_->meta.total_lbas, recv_->meta.region_lbas);
+        auto const start = recv_->next_batch == 1 ? region_start : recv_->next_start;
+        if (b.region > regions || b.batch != recv_->next_batch || b.lba_size != recv_->meta.lba_size ||
+            b.start != start || b.end > region_end || b.last_in_region != (b.end == region_end)) {
+            LOGW("group={}: snapshot batch {}|{} [{}, {}){} isn't batch {} from {} of region [{}, {}): the region "
+                 "starts over",
+                 group, b.region, b.batch, b.start, b.end, b.last_in_region ? " (last)" : "", recv_->next_batch, start,
+                 region_start, region_end);
+            return restart_region();
         }
         auto const dev = craft_device();
         if (!dev) { return; }
@@ -826,9 +902,12 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             return;
         }
         if (!b.last_in_region) {
+            recv_->next_batch = b.batch + 1;
+            recv_->next_start = b.end;
             snp_obj->offset = id_of(b.region, b.batch + 1);
             return;
         }
+        recv_->next_batch = 1;
         // Region boundary: the new index durable first, then the blocks it replaced freed, then the cursor.
         // Through the device's trigger, which waits out HomeStore's initialization (a resumed install may get here
         // before it ends).
@@ -863,8 +942,11 @@ void CraftGroupListener::record_installed_snapshot(std::shared_ptr< homestore::s
 bool CraftGroupListener::received_all(int64_t lsn) const {
     if (!recv_ || recv_->hdr.raft_idx != lsn) return false;
     if (recv_->hdr.completed) return true;
+    // A full install's last region and then its trailer: a region's completion alone doesn't bound what it holds.
     return recv_->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending &&
-        (recv_->hdr.control_only || recv_->hdr.next_region > recv_->meta.region_count);
+        (recv_->hdr.control_only ||
+         (recv_->hdr.next_region > recv_->meta.region_count &&
+          recv_->hdr.w_hi != craft_snapshot::snapshot_receive_sb_t::k_no_trailer));
 }
 
 bool CraftGroupListener::complete_receive(int64_t lsn) {

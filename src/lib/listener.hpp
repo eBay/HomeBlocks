@@ -156,9 +156,15 @@ private:
     // Refuses a transfer: counted, logged once (nuraft asks again at every heartbeat).
     int refuse_snapshot(int64_t lsn, char const* why);
     // Asks nuraft for a snapshot newer than the one at lsn {digest}, which can't be served. nuraft takes one only past
-    // the last snapshot, so with nothing committed past lsn the snapshot's pin is released first, which commits an
-    // entry past it. Once per lsn; a release that fails is asked again at the next request.
+    // the last snapshot. With nothing committed past lsn, this member's state is still lsn's, so the snapshot is taken
+    // again at lsn here (recapture_snapshot()), which needs no member's vote. Else (or if that can't be done) the
+    // snapshot's pin is released first, which commits an entry past it. Once per lsn; a release that fails is asked
+    // again at the next request.
     void ask_newer_snapshot(int64_t lsn, uint32_t digest);
+    // Takes the snapshot at lsn again, from this member's replica, if it is still the group's last, its record still
+    // the one {digest} that couldn't be served (0: one without a tuple), nothing committed past lsn, and no commit ran
+    // during the capture. True if the record now holds another tuple (taken here, or before).
+    bool recapture_snapshot(int64_t lsn, uint32_t digest);
     // Completes the install of the snapshot at lsn once every object was received; true once that is durable. Never
     // serves a half-installed volume: false leaves apply_snapshot() refusing it.
     // Every object of the snapshot at lsn is durable here (the trailer after the last region), or it completed.
@@ -181,6 +187,12 @@ private:
     struct receive_state {
         craft_snapshot::snapshot_receive_sb_t hdr{};
         craft_snapshot::snapshot_meta meta{};
+        // The batch of hdr.next_region expected next, and where it starts (batch 1: the region's start). In memory
+        // only: a region's batches are durable only with its checkpoint, so a restart, a resume or a region restarted
+        // starts at its first batch; a donor that continues at a later one (nuraft keeps its offset across this
+        // member's restart) is sent back to it.
+        uint32_t next_batch{1};
+        lba_t next_start{0};
     };
     std::optional< receive_state > recv_;
     // The leader's RetainFrom rounds, by transfer identity {L, digest}: pin, wait for every journal source, validate,

@@ -300,9 +300,11 @@ public:
     void remove_replica_once_group_gone(volume_id_t const& id, void const* destroyed, volume_handle const& replica);
     std::mutex craft_destroyed_mu_;
     std::set< volume_id_t > craft_destroyed_; // guarded by craft_destroyed_mu_
-    // Groups whose teardown (on_craft_group_left()) found no replica here: a replica a snapshot was creating meanwhile
-    // removes itself (create_craft_volume_from_snapshot()). Guarded by craft_destroyed_mu_.
-    std::set< volume_id_t > craft_left_without_replica_;
+    // Groups in teardown (on_craft_group_left()), each with the group destroyed, until the replica's removal is taken:
+    // by the teardown, if it finds the replica published, or by a snapshot's creation of it
+    // (create_craft_volume_from_snapshot()), which publishes it and then looks here. Each takes it by erasing the
+    // entry, so exactly one removes the replica, whichever order the two run in. Guarded by craft_destroyed_mu_.
+    std::map< volume_id_t, void const* > craft_left_without_replica_;
     // CRAFT: rolls a failed create back, deleting the partition through its group (see the .cpp). Blocks: never on a
     // reactor. Returns whether its DeleteVolume may delete the group without having applied here yet.
     bool remove_craft_group(volume_id_t const& id);

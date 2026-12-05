@@ -948,6 +948,11 @@ public:
     // still queued or being applied, else from the applied state. W is commit_lsn: commit() advances it only once the
     // slots up to it are in the index. Doesn't wait for anything (nuraft's commit thread is blocked meanwhile).
     craft_snapshot::control_tuple capture_snapshot_tuple();
+    // This replica's listener calls (on_commit), begun and ended: equal and unchanged across a read of the commit-time
+    // state, no entry's commit ran during it (CraftGroupListener::recapture_snapshot()).
+    std::pair< uint64_t, uint64_t > commit_calls() const {
+        return {commit_calls_begun_.load(), commit_calls_ended_.load()};
+    }
 
     // A snapshot reader's view of this partition: its LBA index and its blocks, read synchronously (nuraft's snapshot
     // thread, never a reactor). The source holds the device. total_lbas: the volume's size in LBAs.
@@ -976,6 +981,11 @@ public:
     // Whether the pin of the snapshot {raft_idx, digest} still holds, after dropping the pins past their age or slot
     // cap: a donor serves the snapshot only while it does.
     bool holds_retain_pin(int64_t raft_idx, uint32_t digest);
+    // A donor's read of one snapshot object, admitted as an op is: refused (null) behind an install barrier, and the
+    // barrier's drain waits for one in progress, because the read goes through the index and blocks an install
+    // replaces. nuraft reads objects outside its server lock, so a read can outlive this member's leadership and meet
+    // an install it then receives.
+    shared< void > admit_snapshot_read();
     // The leader's side of the round (resync.md 4.8): propose RetainFrom / ReleaseRetain through the group.
     async_status propose_retain(int64_t raft_idx, uint32_t digest, int64_t w);
     async_status propose_release_retain(int64_t raft_idx, uint32_t digest);
@@ -1209,6 +1219,9 @@ private:
         void on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                        std::vector< homestore::multi_blk_id > const& blkids,
                        cintrusive< homestore::repl_req_ctx >& ctx) override;
+        // on_commit()'s work, between its counts (commit_calls()).
+        void commit_entry(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
+                          cintrusive< homestore::repl_req_ctx >& ctx);
 
         // ── no-ops ────────────────────────────────────────────────────────
         // repl_dev::propose() reports its failures to its caller, never here.
@@ -1431,7 +1444,11 @@ private:
     // empty_slots, or its rejection if a committed login replaced its session; a newer InternalLogin's write fence and
     // truncation, or its rejection if a committed Sync is past its watermark) and queues the rest. Under apply_mu_, so
     // once stop_apply() has run, nothing changes.
-    void enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots = {});
+    // `replay`: one held during an install, decided now (see install_held_).
+    void enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots = {}, bool replay = false);
+    // Decides the entries held during an install, in log order, on the state it left (or the one a lowered barrier
+    // kept), then stops holding.
+    void release_install_held_commits();
     std::optional< PendingApply > next_apply();
     // login(): resumes once a login at `term` or newer has applied here (state_.term >= term), or a LoginAborted for
     // it has (aborted_upto_ >= term). Fails INTERNAL_ERROR on a faulted partition, operation_canceled once the queue is
@@ -1453,7 +1470,18 @@ private:
     bool apply_running_{false};              // guarded by apply_mu_: a drainer is active
     bool apply_stopped_{false};              // guarded by apply_mu_
     bool apply_paused_{false};               // guarded by apply_mu_; set by stop(keep_queued) and pause_apply()
-    bool apply_idle_wanted_{false};          // guarded by apply_mu_: stop_apply() is waiting on apply_idle_
+    // Behind an install barrier, the entries that commit are held here, undecided, until the install completes (or the
+    // barrier is lowered): their commit-time rules (a login's fence, a logout's or a Sync's session check) are decided
+    // against the control state, which the snapshot's tuple replaces or merges into. Decided before, a logout of the
+    // snapshot's newer session would be rejected against the old one, and that client stay active. Not durable: the
+    // log replay at a restart delivers them again, as nothing applied them. Guarded by apply_mu_.
+    struct InstallHeldCommit {
+        PendingApply entry;
+        std::vector< int64_t > empty_slots;
+    };
+    bool holding_for_install_{false};
+    std::deque< InstallHeldCommit > install_held_;
+    bool apply_idle_wanted_{false}; // guarded by apply_mu_: stop_apply() is waiting on apply_idle_
     sisl::async::value_awaitable< bool > apply_idle_;
     // RAFT entries at or below this were applied before the restart, or are queued again from the restored image: the
     // log replay delivers some of them again, and they are skipped. Guarded by apply_mu_; -1 = nothing restored.
@@ -1996,6 +2024,7 @@ private:
     // Ops in progress, counted by admit_op(); installing_ refuses new ones. Both seq_cst: an op either sees the
     // barrier, or the barrier's drain sees the op.
     std::atomic< int64_t > active_ops_{0};
+    std::atomic< uint64_t > commit_calls_begun_{0}, commit_calls_ended_{0}; // see commit_calls()
     std::atomic< bool > installing_{false};
     int64_t read_gate_{-1};                           // guarded by state_mu_
     std::vector< homestore::blk_id > snapshot_frees_; // guarded by state_mu_

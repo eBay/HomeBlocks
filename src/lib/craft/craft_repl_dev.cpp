@@ -1890,6 +1890,11 @@ void CraftReplDev::expire_login_deadline(std::chrono::steady_clock::time_point n
 // Ends the session: proposes InternalLogout, which marks "no active client" on every member at commit (rpcs.md #6,
 // #11). The term is kept (C3), because terms only increase: the next login goes above it.
 async_status CraftReplDev::logout(craft::client_hdr hdr) {
+    // Admitted and drained as a login is (see begin_snapshot_install()), because an installing replica's session is
+    // the one from before its install: STALE_TERM from it would read as "already logged out" while completion may
+    // still admit the snapshot's newer session. OFFLINE instead, and the client retries.
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("logout rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -3871,6 +3876,13 @@ async_result< int64_t > CraftReplDev::rebuild_overlay() {
 void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                                                 std::vector< homestore::multi_blk_id > const& /* blkids */,
                                                 cintrusive< homestore::repl_req_ctx >& ctx) {
+    owner_->commit_calls_begun_.fetch_add(1);
+    commit_entry(lsn, header, key, ctx);
+    owner_->commit_calls_ended_.fetch_add(1);
+}
+
+void CraftReplDev::CraftRaftListener::commit_entry(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
+                                                   cintrusive< homestore::repl_req_ctx >& ctx) {
     auto const invalid = [&ctx] {
         complete_proposal(ctx, std::unexpected(make_error_condition(volume_error::INVALID_ENTRY)));
     };
@@ -3958,7 +3970,7 @@ void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& h
 
 // ─── RAFT apply queue ─────────────────────────────────────────────────────────
 
-void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots) {
+void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots, bool replay) {
     std::optional< std::error_condition > rejected;
     bool start = false;
     std::optional< int64_t > applied_before_restart;
@@ -3972,6 +3984,9 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
             // journal stay as the fault left them, for whoever recovers it by hand. Entries held while a recovery that
             // failed ran end here too.
             rejected = make_error_condition(volume_error::INTERNAL_ERROR);
+        } else if (holding_for_install_ && !replay) {
+            install_held_.push_back(InstallHeldCommit{.entry = std::move(entry), .empty_slots = empty_slots});
+            return;
         } else if (entry.lsn <= restored_raft_idx_) {
             // Applied before the restart, and its effects restored from the image: applying it again could e.g. free
             // the blocks of a slot it voided a second time.
@@ -4240,6 +4255,10 @@ async_status CraftReplDev::stop_apply() {
         std::lock_guard lk{apply_mu_};
         apply_stopped_ = true;
         dropped.swap(apply_queue_);
+        // And those held behind an install barrier, undecided: none is applied now either.
+        for (auto& h : install_held_)
+            dropped.push_back(std::move(h.entry));
+        install_held_.clear();
         wait = apply_running_;
         if (wait) apply_idle_wanted_ = true;
     }
@@ -5049,6 +5068,7 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
             // index or journal (requeue_pending() starts nothing while paused), and no catch-up runs.
             std::lock_guard al{apply_mu_};
             apply_paused_ = true;
+            holding_for_install_ = true;
         }
         {
             std::lock_guard lk{state_mu_};
@@ -6207,6 +6227,16 @@ bool CraftReplDev::snapshot_read_blocks(homestore::blk_id const& blocks, uint8_t
 
 // ─── snapshot install, the receiver's side (resync.md 4.9) ──────────────────
 
+shared< void > CraftReplDev::admit_snapshot_read() {
+    active_ops_.fetch_add(1);
+    if (installing_.load()) {
+        active_ops_.fetch_sub(1);
+        return nullptr;
+    }
+    // The caller holds the device (the transfer's source does) for as long as it holds this.
+    return shared< void >(this, [](CraftReplDev* dev) { dev->active_ops_.fetch_sub(1); });
+}
+
 bool CraftReplDev::snapshot_drained() {
     if (active_ops_.load() != 0) return false;
     {
@@ -6227,6 +6257,7 @@ void CraftReplDev::hold_new_replica_for_install() {
     {
         std::lock_guard lk{apply_mu_};
         apply_paused_ = true;
+        holding_for_install_ = true;
     }
     std::lock_guard lk{state_mu_};
     catch_up_held_ = true;
@@ -6279,6 +6310,7 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
     {
         std::lock_guard lk{apply_mu_};
         apply_paused_ = true; // nuraft delivers nothing during an install; what is queued waits
+        holding_for_install_ = true;
     }
     {
         // The catch-up runner fills slots off the apply queue (request_catch_up()), so pausing the queue doesn't stop
@@ -6295,6 +6327,7 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
             apply_paused_ = false;
         }
         installing_.store(false);
+        release_install_held_commits(); // decided on the state the barrier kept
         resume_apply_if_queued();
         release_catch_up_hold(false);
         return std::unexpected(e);
@@ -6445,9 +6478,12 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     int64_t commit, last_append, gate;
     uint64_t term;
     std::vector< intrusive< homestore::repl_req_ctx > > covered; // proposals of the queued entries the snapshot covers
+    // The image as the barrier saved it, restored if the completed one fails to save (below).
+    CraftDurableState barrier_image;
     {
         std::lock_guard al{apply_mu_};
         std::lock_guard sl{state_mu_};
+        barrier_image = durable_;
         commit = control_only ? own_commit : t.data_watermark;
         // Never below a gate already in force: one an earlier install left unreached (the floor, saved with the
         // barrier), or this one's own from a completion whose save failed and is being retried.
@@ -6554,7 +6590,19 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         overlay_extent_.clear();
     }
     if (auto r = detail::sync_get(persist_state()); !r) {
-        LOGE("snapshot install: persisting the completed state failed: {}", r.error().message());
+        // The barrier stays up, and so does its image: the install sentinel, P and the voided records, with this
+        // attempt's gate as the floor. Left completed in memory, any later save (a region's checkpoint in a
+        // replacement transfer) would write a finite gate and no P under a partly replaced index, and a crash would
+        // restore it without the barrier. Saved again before a replacement transfer replaces or frees anything
+        // (begin_snapshot_install()), and a retried completion recomputes the rest.
+        {
+            std::lock_guard lk{state_mu_};
+            auto const floor = std::max(barrier_image.install_gate_floor, gate);
+            durable_ = std::move(barrier_image);
+            durable_.install_gate_floor = floor;
+            install_barrier_durable_ = false;
+        }
+        LOGE("snapshot install: persisting the completed state failed: {}; the barrier stays", r.error().message());
         return std::unexpected(r.error());
     }
     std::vector< int64_t > covered_frees;
@@ -6580,6 +6628,9 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         !r && r.error() != std::errc::operation_not_supported) {
         LOGW("snapshot install: reclaiming the journal to {} failed: {}", own_commit, r.error().message());
     }
+    // The entries committed during the install, decided now on the snapshot's control state, in log order, ahead of
+    // any that commits from here on. Queued, not yet applied: the pause holds until below.
+    release_install_held_commits();
     {
         std::lock_guard lk{apply_mu_};
         apply_paused_ = false;
@@ -6594,6 +6645,23 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     LOGI("snapshot install complete at raft lsn {}: {} commit_lsn={} last_append_lsn={} read gate={} term={}",
          meta.raft_idx, control_only ? "control only," : "data and control,", commit, last_append, gate, term);
     return ok();
+}
+
+void CraftReplDev::release_install_held_commits() {
+    for (;;) {
+        std::deque< InstallHeldCommit > held;
+        {
+            std::lock_guard lk{apply_mu_};
+            if (install_held_.empty()) {
+                holding_for_install_ = false;
+                return;
+            }
+            held.swap(install_held_);
+        }
+        // Outside the lock, as nuraft delivers them; one that commits meanwhile is held, and taken at the next turn.
+        for (auto& h : held)
+            enqueue_apply(std::move(h.entry), h.empty_slots, true /* replay */);
+    }
 }
 
 void CraftReplDev::release_catch_up_hold(bool installed) {

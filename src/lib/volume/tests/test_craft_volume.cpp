@@ -1415,6 +1415,36 @@ TEST_F(CraftSnapshotReceiveRestartTest, AReceivedInstallCompletesAfterTheRestart
     remove(id);
 }
 
+// A full install whose regions are all in but whose trailer isn't: the restart doesn't complete it, though nuraft
+// has the snapshot, because the trailer's W_hi bounds the fuzzy regions (without it the read gate would open below
+// them). Once the trailer is recorded, the next restart completes it.
+TEST_F(CraftSnapshotReceiveRestartTest, AFullInstallWithoutItsTrailerIsNotCompletedAtTheRestart) {
+    auto info = craft_vol_info("craft_vol_recv_no_trailer");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const l = partition_with_a_snapshot(id);
+    auto const dev = (*vol)->craft_dev_ref();
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    ASSERT_TRUE(p) << p.error().message();
+    auto rec = received(id, *dev, l, *p);
+    rec.hdr.control_only = 0; // no regions (total_lbas 0): next_region 1 is past the last
+    ASSERT_EQ(rec.hdr.w_hi, homeblocks::craft_snapshot::snapshot_receive_sb_t::k_no_trailer);
+    impl()->save_craft_snapshot_receive(rec);
+
+    auto again = restarted(id);
+    std::this_thread::sleep_for(std::chrono::seconds(2)); // the worker's first passes, had it any
+    EXPECT_TRUE(impl()->has_craft_snapshot_receive(id));
+    EXPECT_TRUE(again->craft_dev()->snapshot_installing()) << "completed without its trailer";
+
+    rec.hdr.w_hi = *p;
+    impl()->save_craft_snapshot_receive(rec);
+    again = restarted(id);
+    ASSERT_TRUE(wait_until([&] { return !impl()->has_craft_snapshot_receive(id); })) << "the record stays";
+    EXPECT_FALSE(again->craft_dev()->snapshot_installing());
+    remove(id);
+}
+
 // A record whose completion was durable before the restart (apply_snapshot() never came): removed, nothing redone.
 TEST_F(CraftSnapshotReceiveRestartTest, ACompletedRecordIsRemovedAtTheRestart) {
     auto info = craft_vol_info("craft_vol_recv_completed");

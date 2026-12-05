@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -166,7 +167,10 @@ struct snapshot_receive_sb_t {
     boost::uuids::uuid group_id{};
     int64_t raft_idx{-1}; // L
     int64_t p{-1};        // the receiver's last_append_lsn when the barrier went up
-    int64_t w_hi{-1};     // from the trailer, once received
+    // From the trailer, once received; k_no_trailer until then, because -1 is a W_hi too (a volume with no data
+    // writes). A full install completes only once it came: its regions are fuzzy, bounded by it.
+    static constexpr int64_t k_no_trailer = std::numeric_limits< int64_t >::min();
+    int64_t w_hi{k_no_trailer};
     // Regions before it are installed and durable. k_volume_pending: the volume is being created for this install and
     // its barrier isn't saved yet (HomeBlocksImpl::hold_pending_snapshot_install()).
     static constexpr uint64_t k_volume_pending = 0;

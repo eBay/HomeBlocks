@@ -3525,9 +3525,78 @@ TEST_F(CraftRaftEntriesTest, ARetriedCompletionKeepsAnUnreachedReadGate) {
     store->fail_persist = true;
     EXPECT_FALSE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
     store->fail_persist = false;
+    // The barrier's image stays, so a later save under the partly replaced index (a replacement transfer's region
+    // checkpoint) writes the barrier, not a finite gate: the sentinel, P, and the attempt's gate as the floor. The
+    // next barrier attempt saves it again before anything is replaced.
+    EXPECT_TRUE(dev_->snapshot_installing());
+    EXPECT_EQ(dev_->durable_state().read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_EQ(dev_->durable_state().install_p, *p);
+    EXPECT_EQ(dev_->durable_state().install_gate_floor, 10);
+    auto const again = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(again) << again.error().message();
+    EXPECT_EQ(*again, *p);
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_EQ(store->saved->install_gate_floor, 10);
     ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
     EXPECT_EQ(dev_->read_gate(), 10);
     EXPECT_EQ(store->saved->read_gate, 10);
+}
+
+// An entry committed behind an install barrier is held undecided, and decided once the install completes, on the
+// snapshot's control state: a logout of the snapshot's newer session ends it, where the replaced state (no session)
+// would have rejected it and left that client active.
+TEST_F(CraftRaftEntriesTest, ALogoutCommittedDuringAnInstallIsDecidedOnTheSnapshotsSession) {
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    auto const ctx = make_test_proposal_ctx();
+    auto hdr = make_header(CraftEntryType::InternalLogout);
+    auto key = make_internal_logout_key(42, /*term=*/9);
+    dev_->raft_listener().on_commit(110, as_blob(hdr), as_blob(key), {}, ctx);
+    EXPECT_FALSE(take_test_proposal_outcome(ctx).has_value()) << "held, undecided";
+    EXPECT_EQ(dev_->logged_out_term(), 0u);
+
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100,
+        .tuple = craft_snapshot::control_tuple{
+            .session_term = 9, .client_token = 42, .data_watermark = -1, .logins = {{9, -1}}}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->term(), 9u);
+    EXPECT_EQ(dev_->logged_out_term(), 9u) << "decided on the snapshot's session";
+    EXPECT_TRUE(dev_->logged_out());
+    auto const outcome = take_test_proposal_outcome(ctx);
+    ASSERT_TRUE(outcome.has_value()) << "applied once the install completed";
+    EXPECT_TRUE(outcome->has_value());
+}
+
+// A logout behind an install barrier is refused as OFFLINE, as a login is: the replica's session is the one from
+// before the install, and STALE_TERM from it would read as "already logged out".
+TEST_F(CraftRaftEntriesTest, ALogoutIsRefusedBehindAnInstallBarrier) {
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    auto const r = homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{1, -1, -1}));
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error(), make_error_condition(volume_error::OFFLINE));
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+}
+
+// A donor's object read is admitted as an op is: the barrier's drain waits for one in progress, and none is admitted
+// behind the barrier.
+TEST_F(CraftRaftEntriesTest, ADonorReadHoldsTheBarriersDrainAndIsRefusedBehindIt) {
+    {
+        auto const read = dev_->admit_snapshot_read();
+        ASSERT_TRUE(read);
+        EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{50})) << "the drain waits for the read";
+        EXPECT_FALSE(dev_->snapshot_installing()) << "lowered on the timeout";
+    }
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    EXPECT_FALSE(dev_->admit_snapshot_read());
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_TRUE(dev_->admit_snapshot_read());
 }
 
 // The install barrier checkpoints as it goes up, a control-only install's too: this member's own commits up to its
@@ -3668,11 +3737,14 @@ TEST_F(CraftRaftEntriesTest, AFullInstallFetchesNothingAboveS) {
 // A Sync above L, committed behind the barrier, made its commit-time effects on the state the install replaces: the
 // completion makes them again on the snapshot's, so its verdict stays Empty and the slots it spans stay missing.
 TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheCommitTimeEffectsOfASyncAboveIt) {
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
-    ASSERT_TRUE(p) << p.error().message();
+    // Committed before the barrier, queued behind a paused apply: one committed behind the barrier is held undecided
+    // (ALogoutCommittedDuringAnInstallIsDecidedOnTheSnapshotsSession).
+    dev_->pause_apply();
     commit(110, make_header(CraftEntryType::SyncRSCommitLSN),
            make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/8, /*client_token=*/0, /*empty_slots=*/{7}));
-    ASSERT_TRUE(dev_->is_empty_slot(7)) << "installed at commit, queued behind the barrier";
+    ASSERT_TRUE(dev_->is_empty_slot(7)) << "installed at commit, queued";
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
     craft_snapshot::snapshot_meta meta{
         .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
     auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/5, *p, /*control_only=*/false);
@@ -3693,11 +3765,12 @@ TEST_F(CraftRaftEntriesTest, AnInstallFreesTheSlotsOfTheEntriesItCovers) {
     journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
     dev_->seed_lsns(5, {});
     dev_->seed_commit_lsn(3);
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
-    ASSERT_TRUE(p) << p.error().message();
+    dev_->pause_apply(); // queued, decided before the barrier
     commit(10, make_header(CraftEntryType::SyncRSCommitLSN),
            make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/5, /*client_token=*/0, /*empty_slots=*/{5}));
-    ASSERT_TRUE(dev_->is_empty_slot(5)) << "installed at commit, queued behind the barrier";
+    ASSERT_TRUE(dev_->is_empty_slot(5)) << "installed at commit, queued";
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
     auto const before = journal_->free_data_calls;
 
     craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
@@ -3713,11 +3786,12 @@ TEST_F(CraftRaftEntriesTest, ARetriedCompletionStillFreesTheSlotsOfTheEntriesItC
     journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
     dev_->seed_lsns(5, {});
     dev_->seed_commit_lsn(3);
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
-    ASSERT_TRUE(p) << p.error().message();
+    dev_->pause_apply(); // queued, decided before the barrier
     commit(10, make_header(CraftEntryType::SyncRSCommitLSN),
            make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/5, /*client_token=*/0, /*empty_slots=*/{5}));
     ASSERT_TRUE(dev_->is_empty_slot(5));
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
 
     craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
     store->fail_persist = true;
