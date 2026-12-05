@@ -911,7 +911,7 @@ TEST_F(CraftVolumeTest, ASnapshotInstallsIntoAnotherPartition) {
     ASSERT_TRUE(receiver);
     auto const dev = (*receiver)->craft_dev_ref();
 
-    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10), meta.raft_idx);
     ASSERT_TRUE(p) << p.error().message();
     EXPECT_TRUE(dev->snapshot_installing());
     EXPECT_FALSE(write_slot(*receiver, craft::client_hdr{0, -1, -1}, 0)) << "the barrier admits no write";
@@ -953,7 +953,7 @@ TEST_F(CraftVolumeTest, ASnapshotInstallsIntoAnotherPartition) {
     }
 
     // A restart in the middle of an install comes back behind the barrier.
-    ASSERT_TRUE(dev->begin_snapshot_install(std::chrono::seconds(10)));
+    ASSERT_TRUE(dev->begin_snapshot_install(std::chrono::seconds(10), 100));
     g_helper->restart();
     auto again = hb()->get_volume(recv_id);
     ASSERT_TRUE(again);
@@ -995,7 +995,7 @@ TEST_F(CraftVolumeTest, AnOlderSnapshotInstallsControlOnly) {
                                .sync_watermark = 1,
                                .logins = {{7, -1}, {9, 1}}};
     meta.digest = tuple_digest(meta.tuple);
-    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10), meta.raft_idx);
     ASSERT_TRUE(p);
     EXPECT_EQ(*p, 5);
     auto const st = dev->complete_snapshot_install(meta, -1, *p, true /* control_only */);
@@ -1401,7 +1401,7 @@ TEST_F(CraftSnapshotReceiveRestartTest, AReceivedInstallCompletesAfterTheRestart
     ASSERT_TRUE(vol);
     auto const l = partition_with_a_snapshot(id);
     auto const dev = (*vol)->craft_dev_ref();
-    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10), l);
     ASSERT_TRUE(p) << p.error().message();
     impl()->save_craft_snapshot_receive(received(id, *dev, l, *p));
 
@@ -1415,6 +1415,28 @@ TEST_F(CraftSnapshotReceiveRestartTest, AReceivedInstallCompletesAfterTheRestart
     remove(id);
 }
 
+// A record whose snapshot the barrier doesn't name: a later install saved its barrier, and the restart came before it
+// replaced the record. Completing the record would rebase the replica on its older snapshot: it is removed, and the
+// replica stays behind the later install's barrier, which nuraft sends again.
+TEST_F(CraftSnapshotReceiveRestartTest, ARecordAnotherBarrierSupersededIsRemovedNotCompleted) {
+    auto info = craft_vol_info("craft_vol_recv_superseded");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const l = partition_with_a_snapshot(id);
+    auto const dev = (*vol)->craft_dev_ref();
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10), l);
+    ASSERT_TRUE(p) << p.error().message();
+    impl()->save_craft_snapshot_receive(received(id, *dev, l, *p));
+    ASSERT_TRUE(dev->begin_snapshot_install(std::chrono::seconds(10), l + 1000)); // the later install's barrier
+
+    auto const again = restarted(id);
+    ASSERT_TRUE(wait_until([&] { return !impl()->has_craft_snapshot_receive(id); })) << "the stale record stays";
+    EXPECT_TRUE(again->craft_dev()->snapshot_installing()) << "completed on another install's barrier";
+    EXPECT_EQ(again->craft_dev()->install_raft_idx(), l + 1000);
+    remove(id);
+}
+
 // A full install whose regions are all in but whose trailer isn't: the restart doesn't complete it, though nuraft
 // has the snapshot, because the trailer's W_hi bounds the fuzzy regions (without it the read gate would open below
 // them). Once the trailer is recorded, the next restart completes it.
@@ -1425,7 +1447,7 @@ TEST_F(CraftSnapshotReceiveRestartTest, AFullInstallWithoutItsTrailerIsNotComple
     ASSERT_TRUE(vol);
     auto const l = partition_with_a_snapshot(id);
     auto const dev = (*vol)->craft_dev_ref();
-    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10), l);
     ASSERT_TRUE(p) << p.error().message();
     auto rec = received(id, *dev, l, *p);
     rec.hdr.control_only = 0; // no regions (total_lbas 0): next_region 1 is past the last
@@ -1472,7 +1494,7 @@ TEST_F(CraftSnapshotReceiveRestartTest, AnInstallNuraftSendsAgainStaysBehindItsB
     ASSERT_TRUE(vol);
     auto const l = partition_with_a_snapshot(id);
     auto const dev = (*vol)->craft_dev_ref();
-    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10), l + 1000);
     ASSERT_TRUE(p) << p.error().message();
     auto const rec = received(id, *dev, l + 1000, *p); // a snapshot past the one the group saved
     impl()->save_craft_snapshot_receive(rec);

@@ -884,7 +884,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 group, lsn, meta.tuple.data_watermark, dev->commit_lsn(), recv_->hdr.raft_idx);
             return; // asked again
         }
-        auto const p = dev->begin_snapshot_install(k_install_drain_timeout);
+        auto const p = dev->begin_snapshot_install(k_install_drain_timeout, lsn);
         if (!p) { return; } // asked again
         craft_snapshot::snapshot_receive_sb_t hdr{};
         hdr.group_id = group_id_;

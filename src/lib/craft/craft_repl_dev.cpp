@@ -4606,8 +4606,8 @@ constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" littl
 // 0: a partition upgraded mid-life restarts as it was.
 // v5 adds logged_out_term (S7 / SDSTOR-26202) after them. A v4 image decodes with it 0, because no logout existed then.
 // v6 adds the journal floor and the read gate a snapshot install sets, and the count of RetainFrom pins (SDSTOR-26659),
-// after it; the pins follow the pending entries. A v5 or older image decodes with no install (both -1) and no pins,
-// because neither existed then.
+// after it; the pins follow the pending entries, and the RAFT index of the install the barrier belongs to ends the
+// header. A v5 or older image decodes with no install (all -1) and no pins, because neither existed then.
 constexpr uint32_t k_durable_version = 6;
 constexpr uint32_t k_durable_version_v5 = 5;
 constexpr uint32_t k_durable_version_v4 = 4;
@@ -4639,10 +4639,11 @@ struct DurableHeader : DurableHeaderV5 {
     int64_t install_gate_floor;
     uint32_t n_voided;
     uint32_t n_pins;
+    int64_t install_raft_idx;
 };
 static_assert(sizeof(DurableHeaderV4) == sizeof(DurableHeaderV3) + 2 * sizeof(uint64_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV5) == sizeof(DurableHeaderV4) + sizeof(uint64_t), "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV5) + 4 * sizeof(int64_t) + 2 * sizeof(uint32_t),
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV5) + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t),
               "the image header is packed");
 struct PinRecord {
     int64_t raft_idx;
@@ -4700,6 +4701,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.read_gate = s.read_gate;
     h.install_p = s.install_p;
     h.install_gate_floor = s.install_gate_floor;
+    h.install_raft_idx = s.install_raft_idx;
     h.n_voided = static_cast< uint32_t >(s.install_voided.size());
     h.n_pins = static_cast< uint32_t >(s.retain_pins.size());
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
@@ -4758,6 +4760,7 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     h.read_gate = -1;
     h.install_p = -1;
     h.install_gate_floor = -1;
+    h.install_raft_idx = -1;
     h.n_voided = 0;
     h.n_pins = 0;
     size_t hsize;
@@ -4787,7 +4790,8 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                         .journal_floor = h.journal_floor,
                         .read_gate = h.read_gate,
                         .install_p = h.install_p,
-                        .install_gate_floor = h.install_gate_floor};
+                        .install_gate_floor = h.install_gate_floor,
+                        .install_raft_idx = h.install_raft_idx};
     int64_t prev = -1;
     for (uint32_t i = 0; i < h.n_empty; ++i) {
         int64_t lsn;
@@ -6312,14 +6316,24 @@ void CraftReplDev::hold_new_replica_for_install() {
     LOGI("snapshot install: barrier up on a new replica, saved when the install begins");
 }
 
-result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds timeout) {
+result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds timeout, int64_t snapshot_idx) {
     if (installing_.exchange(true)) {
         bool durable;
+        bool renamed = false;
+        int64_t named = -1; // the snapshot it named before
         int64_t p;
         {
             std::lock_guard lk{state_mu_};
             catch_up_held_ = true; // a restart found one in progress: no runner started since (see restore_state())
             durable = install_barrier_durable_;
+            // Raised again for another snapshot (a newer one replacing an unfinished transfer): the barrier names it
+            // before the receiver saves that snapshot's record, so a restart never pairs the barrier with the record
+            // of a transfer it no longer belongs to.
+            if (durable_.install_raft_idx != snapshot_idx) {
+                named = durable_.install_raft_idx;
+                durable_.install_raft_idx = snapshot_idx;
+                renamed = true;
+            }
             // Already up: a transfer restarted, or a restart found one in progress. P is the one saved with the
             // barrier, because a restart trimmed the tail to the durable commit since.
             p = durable_.install_p >= 0 ? durable_.install_p : state_.last_append_lsn;
@@ -6351,6 +6365,15 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
             }
             std::lock_guard lk{state_mu_};
             install_barrier_durable_ = true;
+        } else if (renamed) {
+            if (auto r = detail::sync_get(persist_state()); !r) {
+                LOGE("snapshot install: persisting the barrier for the snapshot at raft lsn {} failed: {}",
+                     snapshot_idx, r.error().message());
+                // Named again, so the transfer's retry saves the name again rather than find it already set.
+                std::lock_guard lk{state_mu_};
+                if (durable_.install_raft_idx == snapshot_idx) durable_.install_raft_idx = named;
+                return std::unexpected(r.error());
+            }
         }
         return p;
     }
@@ -6400,6 +6423,7 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
         own_commit = state_.commit_lsn;
         durable_.read_gate = k_install_in_progress;
         durable_.install_p = p;
+        durable_.install_raft_idx = snapshot_idx;
         // A gate an earlier install left unreached stays: its regions may hold data up to it (read_gate_ holds the
         // gate in force until this install completes; a restart reads the floor saved here).
         if (read_gate_ >= 0 && read_gate_ != k_install_in_progress) {

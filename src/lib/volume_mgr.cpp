@@ -609,10 +609,18 @@ bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, 
         return true;
     }
     if (!rec.hdr.completed) {
-        if (!dev->snapshot_installing()) {
-            LOGW("group={}: the snapshot at raft lsn {} was received but its replica isn't installing it: not "
-                 "completed here",
-                 id, rec.hdr.raft_idx);
+        // Completed only behind the barrier saved for this snapshot. With none up, the replica completed it durably
+        // (only a completion lifts a saved barrier) and the crash came before the record was marked; with another's up,
+        // a later install saved its barrier and the crash came before it replaced this record. Either way the record
+        // is stale: removed, as completing it again would rebase the replica on this older snapshot's W. The later
+        // install's snapshot isn't one nuraft has as installed, so it is sent again, and its receive saves its record.
+        auto const barrier = dev->install_raft_idx();
+        if (!dev->snapshot_installing() || barrier != rec.hdr.raft_idx) {
+            LOGW("group={}: the receive record of the snapshot at raft lsn {} is stale ({}): removed", id,
+                 rec.hdr.raft_idx,
+                 dev->snapshot_installing() ? fmt::format("the barrier is the snapshot at raft lsn {}'s", barrier)
+                                            : std::string{"the replica completed it"});
+            remove_craft_snapshot_receive(group);
             return true;
         }
         if (auto r = dev->complete_snapshot_install(meta, rec.hdr.w_hi, rec.hdr.p, rec.hdr.control_only != 0); !r) {

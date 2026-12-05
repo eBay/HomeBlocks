@@ -520,6 +520,11 @@ struct CraftDurableState {
     // While an install is in progress: the read gate an earlier install left unreached when this one's barrier went
     // up. Its fuzzy regions may hold data up to it, so this install's gate takes it in rather than lowering it.
     int64_t install_gate_floor{-1};
+    // The RAFT index of the snapshot whose install the barrier belongs to, saved with the barrier (and again when a
+    // barrier already up is raised for another snapshot), kept after its completion; -1 if none ever. A restart
+    // completes a receive record only for the install this names, and still behind its barrier: any other record is
+    // one a later barrier superseded before saving its own record, or one this member completed already.
+    int64_t install_raft_idx{-1};
     // The dLSNs whose journal records a snapshot install drops: the records stay on disk, their blocks freed, so
     // recovery treats each as missing (CraftReplDev::voided_by_install_locked()). Persisted when the install barrier
     // goes up, before anything is freed. A write or fill that lands on one takes it out, since its record is live.
@@ -1015,7 +1020,8 @@ public:
     // comes back behind it. Returns P, the last_append_lsn after the drain; timed_out (the barrier lowered again) if
     // the drain doesn't finish in time. Raising it again while it is up (a transfer restarted) only returns the current
     // last_append_lsn.
-    result< int64_t > begin_snapshot_install(std::chrono::milliseconds timeout);
+    // `snapshot_idx`: the RAFT index of the snapshot installed, persisted with the barrier (install_raft_idx()).
+    result< int64_t > begin_snapshot_install(std::chrono::milliseconds timeout, int64_t snapshot_idx);
     // The barrier on a replica created for an install and not yet published, up in memory only, because it holds
     // nothing to checkpoint or void. The receive record saved before the volume's first record is what makes it
     // durable: a restart that finds that record raises it again here, before recover() requeues anything.
@@ -1040,6 +1046,11 @@ public:
     // A forced checkpoint for complete_snapshot_install(): checkpoint_trigger_ if wired, else HomeStore's.
     status checkpoint_for_install();
     bool snapshot_installing() const { return installing_.load(std::memory_order_acquire); }
+    // The RAFT index of the snapshot the barrier is for, or of the last install completed (CraftDurableState).
+    int64_t install_raft_idx() const {
+        std::lock_guard lk{state_mu_};
+        return durable_.install_raft_idx;
+    }
     // The read gate: reads are NOT_ELIGIBLE while commit_lsn is below it.
     int64_t read_gate() const {
         std::lock_guard lk{state_mu_};

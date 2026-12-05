@@ -2977,9 +2977,9 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
 
 // ── codec ──
 
-// v6 carries a snapshot install's journal floor and read gate and the RetainFrom pins, v5 logged_out_term, v4 the fence
-// and aborted_upto. An older image decodes with the fields it lacks at their defaults, because none of them existed
-// when it was written.
+// v6 carries a snapshot install's journal floor, read gate and snapshot index and the RetainFrom pins, v5
+// logged_out_term, v4 the fence and aborted_upto. An older image decodes with the fields it lacks at their defaults,
+// because none of them existed when it was written.
 TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImages) {
     auto s = sample_state();
     s.fence_term = 4;
@@ -2989,6 +2989,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     s.read_gate = 9;
     s.install_p = 11;
     s.install_gate_floor = 10;
+    s.install_raft_idx = 200;
     s.install_voided = {12, 13, 15};
     {
         auto const v6 = encode_durable_state(s);
@@ -3009,7 +3010,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
     constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
     // the install fields, and the voided dLSNs' and the pins' counts
-    constexpr size_t k_v6_header = k_v5_header + 4 * sizeof(int64_t) + 2 * sizeof(uint32_t);
+    constexpr size_t k_v6_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t);
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
     auto const older = [&v6](size_t header, uint32_t version) {
         std::vector< uint8_t > img(v6.begin(), v6.begin() + header);
@@ -3026,6 +3027,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     expected.read_gate = -1;
     expected.install_p = -1;
     expected.install_gate_floor = -1;
+    expected.install_raft_idx = -1;
     EXPECT_EQ(*d5, expected);
 
     auto const v4 = older(k_v4_header, 4); // no logout either
@@ -3490,7 +3492,7 @@ TEST_F(CraftRaftEntriesTest, ARestartedInstallKeepsThePItsBarrierWentUpWith) {
     image.install_p = 5;
     restart(image, page_slots({0, 1}));
     ASSERT_TRUE(dev_->snapshot_installing());
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     EXPECT_EQ(*p, 5);
     (void)homeblocks::detail::sync_get(dev_->stop_apply());
@@ -3499,14 +3501,14 @@ TEST_F(CraftRaftEntriesTest, ARestartedInstallKeepsThePItsBarrierWentUpWith) {
 // A later install doesn't lower a gate an earlier one left unreached: that one's fuzzy regions may hold data up to it.
 TEST_F(CraftRaftEntriesTest, ALaterInstallKeepsAnUnreachedReadGate) {
     {
-        auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+        auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
         ASSERT_TRUE(p) << p.error().message();
         craft_snapshot::snapshot_meta meta{
             .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
         ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/10, *p, /*control_only=*/false));
         ASSERT_EQ(dev_->read_gate(), 10);
     }
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     craft_snapshot::snapshot_meta meta{.raft_idx = 200, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
     ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
@@ -3514,19 +3516,47 @@ TEST_F(CraftRaftEntriesTest, ALaterInstallKeepsAnUnreachedReadGate) {
     EXPECT_EQ(dev_->snapshot_last_append_lsn(), 10) << "a snapshot served from here bounds its receiver by the gate";
 }
 
+// The barrier names its snapshot durably: saved with it, saved again before a barrier already up returns for another
+// snapshot (the receiver saves that one's record after), kept after the completion. A restart completes a receive
+// record only for the snapshot the barrier names.
+TEST_F(CraftRaftEntriesTest, TheBarrierNamesItsSnapshotDurably) {
+    auto* store = with_store();
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    EXPECT_EQ(dev_->install_raft_idx(), 100);
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->install_raft_idx, 100);
+    auto const same = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(same) << same.error().message();
+    auto const newer = dev_->begin_snapshot_install(std::chrono::seconds{1}, 150);
+    ASSERT_TRUE(newer) << newer.error().message();
+    EXPECT_EQ(*newer, *p) << "the barrier already up keeps its P";
+    EXPECT_EQ(store->saved->install_raft_idx, 150) << "saved before the receiver saves the newer record";
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::seconds{1}, 175)) << "not named durably: refused";
+    store->fail_persist = false;
+    craft_snapshot::snapshot_meta meta{.raft_idx = 175, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->begin_snapshot_install(std::chrono::seconds{1}, 175));
+    EXPECT_EQ(store->saved->install_raft_idx, 175) << "the retry saves the name";
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_FALSE(dev_->snapshot_installing());
+    EXPECT_EQ(store->saved->install_raft_idx, 175) << "kept after the completion";
+}
+
 // A completion whose save failed, retried, doesn't lower the gate an earlier install left: the retry finds it in
 // force, though the failed attempt took the floor out of memory.
 TEST_F(CraftRaftEntriesTest, ARetriedCompletionKeepsAnUnreachedReadGate) {
     auto* store = with_store();
     {
-        auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+        auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
         ASSERT_TRUE(p) << p.error().message();
         craft_snapshot::snapshot_meta meta{
             .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
         ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/10, *p, /*control_only=*/false));
         ASSERT_EQ(dev_->read_gate(), 10);
     }
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     craft_snapshot::snapshot_meta meta{.raft_idx = 200, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
     store->fail_persist = true;
@@ -3539,7 +3569,7 @@ TEST_F(CraftRaftEntriesTest, ARetriedCompletionKeepsAnUnreachedReadGate) {
     EXPECT_EQ(dev_->durable_state().read_gate, CraftReplDev::k_install_in_progress);
     EXPECT_EQ(dev_->durable_state().install_p, *p);
     EXPECT_EQ(dev_->durable_state().install_gate_floor, 10);
-    auto const again = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const again = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(again) << again.error().message();
     EXPECT_EQ(*again, *p);
     ASSERT_TRUE(store->saved);
@@ -3554,7 +3584,7 @@ TEST_F(CraftRaftEntriesTest, ARetriedCompletionKeepsAnUnreachedReadGate) {
 // snapshot's control state: a logout of the snapshot's newer session ends it, where the replaced state (no session)
 // would have rejected it and left that client active.
 TEST_F(CraftRaftEntriesTest, ALogoutCommittedDuringAnInstallIsDecidedOnTheSnapshotsSession) {
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     auto const ctx = make_test_proposal_ctx();
     auto hdr = make_header(CraftEntryType::InternalLogout);
@@ -3582,7 +3612,7 @@ TEST_F(CraftRaftEntriesTest, ALogoutCommittedDuringAnInstallIsDecidedOnTheSnapsh
 // step, and the next image has its effect instead.
 TEST_F(CraftRaftEntriesTest, ACommitHeldBehindTheBarrierGoesInTheImage) {
     auto* store = with_store();
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     commit(110, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(42, /*term=*/9));
     ASSERT_TRUE(homeblocks::detail::sync_get(persist()));
@@ -3619,7 +3649,7 @@ TEST_F(CraftRaftEntriesTest, AHeldCommitIsHeldAgainBehindARestoredBarrier) {
     EXPECT_EQ(dev_->logged_out_term(), 0u) << "held";
     commit(110, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(42, /*term=*/9)); // the replay
 
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     craft_snapshot::snapshot_meta meta{
         .raft_idx = 100,
@@ -3654,7 +3684,7 @@ TEST_F(CraftRaftEntriesTest, AHeldCommitIsDecidedAtARestartWithoutABarrier) {
 // A logout behind an install barrier is refused as OFFLINE, as a login is: the replica's session is the one from
 // before the install, and STALE_TERM from it would read as "already logged out".
 TEST_F(CraftRaftEntriesTest, ALogoutIsRefusedBehindAnInstallBarrier) {
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     auto const r = homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{1, -1, -1}));
     ASSERT_FALSE(r);
@@ -3669,10 +3699,11 @@ TEST_F(CraftRaftEntriesTest, ADonorReadHoldsTheBarriersDrainAndIsRefusedBehindIt
     {
         auto const read = dev_->admit_snapshot_read();
         ASSERT_TRUE(read);
-        EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{50})) << "the drain waits for the read";
+        EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{50}, 100))
+            << "the drain waits for the read";
         EXPECT_FALSE(dev_->snapshot_installing()) << "lowered on the timeout";
     }
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     EXPECT_FALSE(dev_->admit_snapshot_read());
     craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
@@ -3685,7 +3716,7 @@ TEST_F(CraftRaftEntriesTest, ADonorReadHoldsTheBarriersDrainAndIsRefusedBehindIt
 // would replay them.
 TEST_F(CraftRaftEntriesTest, AnInstallCheckpointsAsItsBarrierGoesUp) {
     dev_->set_checkpoint_trigger(std::ref(trigger_));
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     EXPECT_EQ(trigger_.call_count, 1);
     craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
@@ -3704,7 +3735,7 @@ TEST_F(CraftRaftEntriesTest, AnInstallVoidsTheTailBeforeItFreesAndAWriteUnvoidsI
     dev_->seed_lsns(5, {});
     dev_->seed_commit_lsn(3);
 
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     ASSERT_TRUE(store->saved);
     EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
@@ -3733,7 +3764,7 @@ TEST_F(CraftRaftEntriesTest, AWriteOverAVoidedSlotAcksOnlyOnceThatIsDurable) {
     journal_->slots = page_slots({0, 1, 2, 3, 4, 5}, /*zeros=*/true);
     dev_->seed_lsns(5, {});
     dev_->seed_commit_lsn(3);
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
     ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
@@ -3759,9 +3790,9 @@ TEST_F(CraftRaftEntriesTest, ABarrierWhoseSaveFailedIsSavedOnTheNextAttempt) {
     dev_->seed_lsns(5, {});
     dev_->seed_commit_lsn(3);
     store->fail_persist = true;
-    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::seconds{1}));
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::seconds{1}, 100));
     store->fail_persist = false;
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     ASSERT_TRUE(store->saved);
     EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
@@ -3776,7 +3807,7 @@ TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedWhenItsInstallBegins) {
     EXPECT_TRUE(dev_->snapshot_installing());
     EXPECT_FALSE(store->saved) << "in memory only";
     dev_->hold_new_replica_for_install(); // a second hold changes nothing
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     ASSERT_TRUE(store->saved);
     EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
@@ -3789,11 +3820,11 @@ TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedOnlyOnceWhatRanBeforeItEn
     auto* store = with_store();
     dev_->hold_new_replica_for_install();
     dev_->add_active_ops_for_test(1);
-    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{50}));
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{50}, 100));
     EXPECT_TRUE(dev_->snapshot_installing());
     EXPECT_FALSE(store->saved);
     dev_->add_active_ops_for_test(-1);
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     ASSERT_TRUE(store->saved);
     EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
@@ -3803,7 +3834,7 @@ TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedOnlyOnceWhatRanBeforeItEn
 // A full install marks missing only up to S: catch-up fills a slot only below a committed Sync's watermark, where no
 // login can drop it. (S, W_hi] waits for the Sync or login that certifies it, and reads stay refused until then.
 TEST_F(CraftRaftEntriesTest, AFullInstallFetchesNothingAboveS) {
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     craft_snapshot::snapshot_meta meta{
         .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
@@ -3824,7 +3855,7 @@ TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheCommitTimeEffectsOfASyncAboveIt) {
     commit(110, make_header(CraftEntryType::SyncRSCommitLSN),
            make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/8, /*client_token=*/0, /*empty_slots=*/{7}));
     ASSERT_TRUE(dev_->is_empty_slot(7)) << "installed at commit, queued";
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     craft_snapshot::snapshot_meta meta{
         .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
@@ -3849,7 +3880,7 @@ TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApp
     commit(110, make_header(CraftEntryType::SyncRSCommitLSN),
            make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/8, /*client_token=*/0, /*empty_slots=*/{7}));
     ASSERT_TRUE(dev_->is_empty_slot(7));
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     craft_snapshot::snapshot_meta meta{
         .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
@@ -3875,7 +3906,7 @@ TEST_F(CraftRaftEntriesTest, AnInstallFreesTheSlotsOfTheEntriesItCovers) {
     commit(10, make_header(CraftEntryType::SyncRSCommitLSN),
            make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/5, /*client_token=*/0, /*empty_slots=*/{5}));
     ASSERT_TRUE(dev_->is_empty_slot(5)) << "installed at commit, queued";
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     auto const before = journal_->free_data_calls;
 
@@ -3896,7 +3927,7 @@ TEST_F(CraftRaftEntriesTest, ARetriedCompletionStillFreesTheSlotsOfTheEntriesItC
     commit(10, make_header(CraftEntryType::SyncRSCommitLSN),
            make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/5, /*client_token=*/0, /*empty_slots=*/{5}));
     ASSERT_TRUE(dev_->is_empty_slot(5));
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
 
     craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
@@ -4285,7 +4316,7 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
     auto const v6 = encode_durable_state(s);
 
     constexpr size_t k_v5_header = 8 + 4 * 4 + 5 * 8 + 3 * sizeof(uint64_t);
-    constexpr size_t k_v6_header = k_v5_header + 4 * sizeof(int64_t) + 2 * sizeof(uint32_t);
+    constexpr size_t k_v6_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t);
     constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
     std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);
     uint32_t const five = 5;
@@ -4310,6 +4341,7 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
     expected.read_gate = -1;
     expected.install_p = -1;
     expected.install_gate_floor = -1;
+    expected.install_raft_idx = -1;
     EXPECT_EQ(*d, expected);
 }
 
@@ -5209,7 +5241,7 @@ TEST_F(CraftRaftEntriesTest, ASnapshotInstallHoldsCatchUpUntilItCompletes) {
     auto const at = dev_->catch_up_retry_at();
     ASSERT_TRUE(at.has_value());
 
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     retry_catch_up_at(*at);
     EXPECT_EQ(fetcher_.range_requests.size(), 1u) << "held: no pass during the install";
@@ -5230,7 +5262,7 @@ TEST_F(CraftRaftEntriesTest, ASnapshotInstallHoldsCatchUpUntilItCompletes) {
 // The snapshot carries the donor's logout: a member that missed the InternalLogout must not admit the logged-out client
 // again.
 TEST_F(CraftRaftEntriesTest, ASnapshotInstallTakesTheDonorsLogout) {
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     craft_snapshot::snapshot_meta meta{
         .raft_idx = 100,
