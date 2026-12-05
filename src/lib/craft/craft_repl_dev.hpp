@@ -1008,6 +1008,7 @@ public:
     async_result< bool > sources_hold_above(int64_t w, std::vector< craft::peer_id_t > const& sources,
                                             uint32_t timeout_ms);
     // The members' watermarks, as a non-fencing poll reports them; empty without a peer fetcher.
+    // Waits for every member up to timeout_ms (poll_every_member_lsns()), fencing nothing.
     async_result< std::vector< QuorumLsnResponse > > poll_members(uint32_t timeout_ms);
     // ── snapshot install, the receiver's side (resync.md 4.9) ──
     //

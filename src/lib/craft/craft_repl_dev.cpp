@@ -6888,7 +6888,8 @@ async_result< std::vector< QuorumLsnResponse > > CraftReplDev::poll_members(uint
         std::lock_guard lk{state_mu_};
         term = state_.term;
     }
-    co_return co_await peer_fetcher_->poll_quorum_lsns(term, false /* not a login: no fence */, timeout_ms);
+    // Every member's reply, not the first majority's: the pin round needs each receiver's progress.
+    co_return co_await peer_fetcher_->poll_every_member_lsns(term, timeout_ms);
 }
 
 async_result< bool > CraftReplDev::sources_hold_above(int64_t w, std::vector< craft::peer_id_t > const& sources,

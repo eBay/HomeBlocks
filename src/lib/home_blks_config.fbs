@@ -75,6 +75,8 @@ table HomeBlksSettings{
 
     // CRAFT snapshot (docs/craft/resync.md 4.9): the data one object carries at most (a batch holds at least one LBA),
     // and the size of a region, the unit a receiver resumes from after a restart. A region must fit in 32767 batches.
+    // A batch is capped at 1024 MiB whatever this says (an object's payload is sized in 32 bits), and regions are sized
+    // to fit that cap.
     craft_snapshot_batch_mb: uint32 = 16;
     // Whether a leader serves snapshots at all. Off, a member behind the log compaction stays behind until a partition
     // move replaces it. Off by default until every member of a group runs a version that installs snapshots: one that

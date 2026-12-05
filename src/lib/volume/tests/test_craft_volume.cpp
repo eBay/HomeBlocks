@@ -1484,6 +1484,64 @@ TEST_F(CraftSnapshotReceiveRestartTest, ACompletedRecordIsRemovedAtTheRestart) {
     remove(id);
 }
 
+// A group snapshot record written before the upgrade (version 1: no meta_len, no meta) still loads, with exactly its
+// context and no metadata, so the group restarts with its snapshot; the next snapshot rewrites it as version 2.
+TEST_F(CraftSnapshotReceiveRestartTest, AVersion1SnapshotRecordLoadsAndIsRewrittenAsVersion2) {
+    auto info = craft_vol_info("craft_vol_snap_v1");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const l = partition_with_a_snapshot(id);
+    auto const v2 = impl()->craft_snapshot(id);
+    ASSERT_TRUE(v2);
+    ASSERT_FALSE(v2->meta.empty());
+    std::vector< uint8_t > const ctx(v2->ctx.cbytes(), v2->ctx.cbytes() + v2->ctx.size());
+
+    // The record as version 1 wrote it, in place of the version 2 one.
+    impl()->remove_craft_snapshot(id);
+    {
+        homestore::superblk< craft_snapshot_sb_t > sb{craft_snapshot_meta_name};
+        auto const header = craft_snapshot_sb_t::header_size(craft_snapshot_sb_t::k_version_v1);
+        sb.create(static_cast< uint32_t >(header + ctx.size()));
+        std::memset(sb.raw_buf()->bytes(), 0, header);
+        sb->magic = craft_snapshot_sb_t::k_magic;
+        sb->version = craft_snapshot_sb_t::k_version_v1;
+        sb->group_id = id;
+        sb->lsn = l;
+        sb->ctx_len = static_cast< uint32_t >(ctx.size());
+        std::memcpy(sb.raw_buf()->bytes() + header, ctx.data(), ctx.size()); // over where meta_len would be
+        sb.write();
+    }
+
+    restarted(id);
+    auto const v1 = impl()->craft_snapshot(id);
+    ASSERT_TRUE(v1) << "a version 1 record loads";
+    EXPECT_EQ(v1->lsn, l);
+    ASSERT_EQ(v1->ctx.size(), ctx.size());
+    EXPECT_EQ(std::memcmp(v1->ctx.cbytes(), ctx.data(), ctx.size()), 0) << "exactly its context";
+    EXPECT_TRUE(v1->meta.empty()) << "version 1 has no metadata";
+    auto const rd = group(id);
+    ASSERT_TRUE(rd);
+    ASSERT_NE(rd->get_listener()->last_snapshot(), nullptr);
+    EXPECT_EQ(rd->get_listener()->last_snapshot()->get_lsn(), l) << "the group restarted with it";
+
+    // The next snapshot rewrites it in the current version, and that reloads too.
+    ASSERT_TRUE(wait_until([&rd] { return rd->is_leader(); }));
+    auto const login = propose_login(id, 43 /* client_token */, 8 /* term */);
+    ASSERT_TRUE(login) << login.error().message();
+    rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
+    ASSERT_TRUE(wait_until([&rd, l] { return rd->get_listener()->last_snapshot()->get_lsn() > l; }));
+    auto const rewritten = impl()->craft_snapshot(id);
+    ASSERT_TRUE(rewritten);
+    EXPECT_FALSE(rewritten->meta.empty());
+    restarted(id);
+    auto const reloaded = impl()->craft_snapshot(id);
+    ASSERT_TRUE(reloaded);
+    EXPECT_EQ(reloaded->lsn, rewritten->lsn);
+    EXPECT_EQ(reloaded->meta, rewritten->meta) << "reloaded as version 2";
+    remove(id);
+}
+
 // A transfer whose context wasn't saved (the group's snapshot is older than its L) isn't completed at the restart:
 // nuraft sends that snapshot again, and the receiver resumes it. Meanwhile the replica stays behind its barrier and
 // refuses I/O. A completion attempt with a record other than the one saved (a newer transfer's) leaves it alone.

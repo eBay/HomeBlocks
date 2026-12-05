@@ -256,8 +256,10 @@ std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
     meta.digest = craft_snapshot::tuple_digest(meta.tuple);
     meta.total_lbas = info.size_bytes / lba_size;
     // A region must fit in k_max_batch batches of at least one LBA... and of batch_mb at most.
-    auto const batch_bytes = std::max< uint64_t >(HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb) * k_mib, lba_size);
-    auto region_lbas = std::max< uint64_t >(HB_DYNAMIC_CONFIG(craft_snapshot_region_mb) * k_mib / lba_size, 1);
+    auto const batch_bytes = std::clamp< uint64_t >(uint64_t{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)} * k_mib,
+                                                    lba_size, craft_snapshot::k_max_batch_bytes);
+    auto region_lbas =
+        std::max< uint64_t >(uint64_t{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)} * k_mib / lba_size, 1);
     region_lbas = std::min< uint64_t >(region_lbas, (batch_bytes / lba_size) * (craft_snapshot::k_max_batch - 1));
     meta.region_lbas = region_lbas;
     meta.region_count = craft_snapshot::region_count(meta.total_lbas, region_lbas);
@@ -325,10 +327,17 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         delete t;
         slot = t = nullptr;
     }
-    if (!t) {
-        if (!HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) {
-            return refuse_snapshot(lsn, "serving snapshots is off (craft_snapshot_enabled)");
+    // Checked for every object, not only when a transfer starts: turned off (a rolling upgrade adding a member that
+    // can't install one), a transfer running ends too, and its pin goes as its round fails.
+    if (!HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) {
+        if (t) {
+            std::static_pointer_cast< pin_round >(t->pin)->st.store(pin_round::state::failed);
+            delete t;
+            slot = nullptr;
         }
+        return refuse_snapshot(lsn, "serving snapshots is off (craft_snapshot_enabled)");
+    }
+    if (!t) {
         auto const rec = hb_->craft_snapshot(group_id_);
         if (!rec || rec->lsn != lsn) { return refuse_snapshot(lsn, "no record of that snapshot here"); }
         if (rec->meta.empty()) {
@@ -382,8 +391,13 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         auto const lba = std::max< uint64_t >(meta.lba_size, 1);
         auto const needed =
             (meta.region_lbas + craft_snapshot::k_max_batch - 2) / (craft_snapshot::k_max_batch - 1) * lba;
-        auto const batch_bytes = std::max< uint64_t >(
-            {static_cast< uint64_t >(HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb) * k_mib), needed, lba});
+        if (needed > craft_snapshot::k_max_batch_bytes) {
+            ask_newer_snapshot(lsn, meta.digest);
+            return refuse_snapshot(lsn, "its regions need batches above the object size limit; a newer one is coming");
+        }
+        auto const batch_bytes = std::clamp< uint64_t >(
+            std::max< uint64_t >({uint64_t{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)} * k_mib, needed, lba}), lba,
+            craft_snapshot::k_max_batch_bytes);
         auto const digest = meta.digest;
         t = new snapshot_transfer{
             lsn, digest, round, std::move(source),
@@ -820,6 +834,28 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             // The volume is here, its device not yet published (a restart still recovering it): asked again.
             return;
         }
+        // The regions' geometry, checked against the volume it installs into before anything is replaced: the meta's
+        // own checks only see it is consistent with itself, and a meta of zero regions for a non-empty volume would
+        // replace nothing, then certify W over an index that never got the data.
+        {
+            auto const def = parse_create_volume(sisl::blob{const_cast< uint8_t* >(meta.volume_def.data()),
+                                                            static_cast< uint32_t >(meta.volume_def.size())});
+            auto const fits = [&meta](uint64_t size_bytes, uint64_t page_size) {
+                return page_size > 0 && meta.lba_size == page_size && meta.total_lbas == size_bytes / page_size;
+            };
+            if (!def || !fits(def->size_bytes, def->page_size)) {
+                LOGE("group={}: refusing the snapshot at raft lsn {}: {} LBAs of {} bytes don't match its volume's "
+                     "definition",
+                     group, lsn, meta.total_lbas, meta.lba_size);
+                return; // asked again
+            }
+            if (auto const v = hb_->get_volume(group_id_);
+                v && !fits((*v)->info()->size_bytes, (*v)->info()->page_size)) {
+                LOGE("group={}: refusing the snapshot at raft lsn {}: {} LBAs of {} bytes don't match the replica here",
+                     group, lsn, meta.total_lbas, meta.lba_size);
+                return; // asked again
+            }
+        }
         // The member serving it: the leader.
         boost::uuids::uuid donor{};
         if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); rd) {
@@ -873,15 +909,18 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             return;
         }
         auto const was_installing = dev->snapshot_installing();
-        // A full install interrupted here may have replaced regions already, so this member's commit_lsn no longer
-        // vouches for its index: a replacement only completes as a full install. One that would be control-only is
-        // refused, the barrier and the receive record kept, until a snapshot that can replace every region comes.
-        if (was_installing && recv_ && !recv_->hdr.completed && !recv_->hdr.control_only &&
-            meta.tuple.data_watermark < dev->commit_lsn()) {
-            LOGW(
-                "group={}: refusing the snapshot at raft lsn {}: its W={} is below commit_lsn {}, and the full install "
-                "of the snapshot at raft lsn {} may have replaced regions already",
-                group, lsn, meta.tuple.data_watermark, dev->commit_lsn(), recv_->hdr.raft_idx);
+        // Behind a barrier, this member's commit_lsn vouches for its index only if the install the barrier is for is
+        // known to be control-only: a full one may have replaced regions already. That needs its receive record, of
+        // the snapshot the barrier names; with none (a restart removed one a later barrier superseded,
+        // HomeBlocksImpl::finish_received_snapshot_install()), or a full one's, a replacement only completes as a full
+        // install. One that would be control-only is refused, the barrier kept, until a snapshot that can replace
+        // every region comes.
+        bool const known_control_only =
+            recv_ && !recv_->hdr.completed && recv_->hdr.control_only && recv_->hdr.raft_idx == dev->install_raft_idx();
+        if (was_installing && !known_control_only && meta.tuple.data_watermark < dev->commit_lsn()) {
+            LOGW("group={}: refusing the snapshot at raft lsn {}: its W={} is below commit_lsn {}, and the install "
+                 "behind the barrier (the snapshot at raft lsn {}) may have replaced regions already",
+                 group, lsn, meta.tuple.data_watermark, dev->commit_lsn(), dev->install_raft_idx());
             return; // asked again
         }
         auto const p = dev->begin_snapshot_install(k_install_drain_timeout, lsn);

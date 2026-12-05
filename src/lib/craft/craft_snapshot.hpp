@@ -39,6 +39,13 @@ inline constexpr uint64_t k_app_bit = 1ull << 63;
 inline constexpr uint64_t LAST_OBJ_ID = ~0ull;
 inline constexpr uint64_t k_max_region = (1ull << 48) - 1;
 inline constexpr uint32_t k_max_batch = (1u << 15) - 1;
+// The data one batch carries at most, whatever craft_snapshot_batch_mb says: an object's payload is sized in 32 bits,
+// and a batch's also holds its header and each LBA's number and checksum (10 bytes per LBA, so 2.5 MiB at 1 GiB of 4
+// KiB LBAs), which this leaves room for.
+inline constexpr uint64_t k_max_batch_bytes = 1ull << 30;
+// A watermark: an LSN or -1 (none). INT64_MAX is reserved (CraftReplDev::k_install_in_progress), and completing an
+// install computes a watermark + 1, so it is refused too.
+inline constexpr bool valid_watermark(int64_t w) { return w >= -1 && w < std::numeric_limits< int64_t >::max(); }
 
 struct obj_id {
     uint64_t region{0};

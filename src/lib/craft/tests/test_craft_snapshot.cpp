@@ -142,15 +142,18 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
         EXPECT_FALSE(decode(buf.data(), buf.size()));
     }
 
-    for (int which = 0; which < 3; ++which) {
-        m = sample_meta();
-        // A watermark below -1, the first login's included: the RAFT parsers refuse them, and the merge doesn't parse.
-        if (which == 0) m.tuple.data_watermark = -2;
-        if (which == 1) m.tuple.sync_watermark = -2;
-        if (which == 2) m.tuple.logins = {{3, -2}};
-        m.digest = tuple_digest(m.tuple);
-        buf = encode(m);
-        EXPECT_FALSE(decode(buf.data(), buf.size())) << "watermark below -1, case " << which;
+    // A watermark below -1, the first login's included (the RAFT parsers refuse them, and the merge doesn't parse), or
+    // INT64_MAX (reserved, and the completion computes a watermark + 1).
+    for (int64_t const bad : {int64_t{-2}, std::numeric_limits< int64_t >::max()}) {
+        for (int which = 0; which < 3; ++which) {
+            m = sample_meta();
+            if (which == 0) m.tuple.data_watermark = bad;
+            if (which == 1) m.tuple.sync_watermark = bad;
+            if (which == 2) m.tuple.logins = {{3, bad}};
+            m.digest = tuple_digest(m.tuple);
+            buf = encode(m);
+            EXPECT_FALSE(decode(buf.data(), buf.size())) << "watermark " << bad << ", case " << which;
+        }
     }
 
     m = sample_meta();
@@ -178,7 +181,8 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
     EXPECT_TRUE((obj_id{.region = m.region_count + 1, .batch = 0}.pack()));
 
     // A trailer's W_hi is a watermark: -1 (no data) is one, below isn't, k_no_trailer included.
-    for (int64_t const w : {int64_t{-2}, snapshot_receive_sb_t::k_no_trailer}) {
+    for (int64_t const w :
+         {int64_t{-2}, snapshot_receive_sb_t::k_no_trailer, std::numeric_limits< int64_t >::max() /* the sentinel */}) {
         buf = encode(snapshot_trailer{.w_hi = w});
         EXPECT_FALSE(decode(buf.data(), buf.size())) << "trailer W_hi " << w;
     }

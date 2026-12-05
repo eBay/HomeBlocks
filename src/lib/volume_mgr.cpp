@@ -599,6 +599,13 @@ bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, 
             id, rec.hdr.raft_idx);
         return true;
     }
+    // Published but faulted (its recovery failed after): it refuses to persist, so the completion could never succeed.
+    // Given up as for a journal that never replayed, rather than retried until shutdown.
+    if (dev->is_faulted()) {
+        LOGW("group={}: the snapshot at raft lsn {} was received, but its replica is faulted: not completed", id,
+             rec.hdr.raft_idx);
+        return true;
+    }
     // Under the group's receive lock, against the record as it is now: a newer snapshot's receive may have begun
     // since (it saves its own record), and that install is the listener's.
     craft_receive_lock const receiving{*this, group};

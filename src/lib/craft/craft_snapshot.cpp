@@ -93,14 +93,15 @@ bool get_tuple(reader& r, control_tuple& t) {
     return true;
 }
 
-// W, S and every login's watermark are LSNs or -1 (none), as the RAFT entries' parsers require: the receiver merges
+// W, S and every login's watermark are LSNs or -1 (none), as the RAFT entries' parsers require, and below INT64_MAX
+// (valid_watermark()): the receiver merges
 // the logins without parsing them again, and a watermark of -2 would make dropped_by_login_locked() drop every slot of
 // an earlier session. The Empty verdicts are ascending, not negative, and at or below max(W, S); the logins have
 // ascending terms and watermarks that never decrease, as CraftReplDev's (dropped_by_login_locked() relies on both).
 bool valid_tuple(control_tuple const& t) {
-    if (t.data_watermark < -1 || t.sync_watermark < -1) return false;
+    if (!valid_watermark(t.data_watermark) || !valid_watermark(t.sync_watermark)) return false;
     for (auto const& [term, watermark] : t.logins)
-        if (watermark < -1) return false;
+        if (!valid_watermark(watermark)) return false;
     int64_t prev = -1;
     for (auto const lsn : t.empty_lsns) {
         if (lsn <= prev || lsn > std::max(t.data_watermark, t.sync_watermark)) return false;
@@ -173,9 +174,10 @@ std::optional< snapshot_object > decode_batch(reader& r) {
 std::optional< snapshot_object > decode_trailer(reader& r) {
     snapshot_trailer t;
     if (!(r.get(t.w_hi) && r.done())) return std::nullopt;
-    // W_hi >= -1, as every watermark: the receive record keeps k_no_trailer (below -1) for a trailer not received yet,
-    // so a trailer carrying it would read as missing once the transfer had ended.
-    if (t.w_hi < -1) return std::nullopt;
+    // A watermark (valid_watermark()): the receive record keeps k_no_trailer (below -1) for a trailer not received yet,
+    // so a trailer carrying it would read as missing once the transfer had ended; and the completion may persist W_hi
+    // as the read gate, where INT64_MAX is the unfinished install's sentinel.
+    if (!valid_watermark(t.w_hi)) return std::nullopt;
     return t;
 }
 
