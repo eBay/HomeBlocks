@@ -206,6 +206,11 @@ TEST_F(CraftHomeStoreBackendTest, AReclaimOnAWorkerCompletesPendingWritesOffIt) 
         homeblocks::detail::detach(write_then_read(backend, lsn, out));
     }
     ASSERT_TRUE(logstore->flush());
+    {
+        std::unique_lock lk{out->mu};
+        ASSERT_TRUE(out->cv.wait_for(lk, std::chrono::seconds{20}, [&] { return out->writes_done == 3; }))
+            << "the flushed writes never resumed";
+    }
     homeblocks::detail::detach(write_then_read(backend, 3, out));
 
     iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [backend, out] {
