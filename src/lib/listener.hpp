@@ -19,6 +19,7 @@
 #include <map>
 #include <homestore/replication/repl_dev.hpp>
 #include "homeblks_impl.hpp"
+#include "craft/group_lifetime.hpp"
 
 namespace homeblocks {
 
@@ -195,6 +196,10 @@ private:
         lba_t next_start{0};
     };
     std::optional< receive_state > recv_;
+    // Every snapshot callback runs inside a hold on this, and on_destroy() leaves it before it removes the group's
+    // records: none is saved again after the removal, so a later group of the same id inherits nothing. One owner for
+    // the group's snapshot work, instead of a going-away check in each path.
+    craft_snapshot::group_lifetime life_;
     // The leader's RetainFrom rounds, by transfer identity {L, digest}: pin, wait for every journal source, validate,
     // then release once the receiver caught up (or the pin times out). Each runs on its own thread.
     struct pin_round {

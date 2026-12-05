@@ -153,8 +153,17 @@ void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, 
 }
 
 void CraftGroupListener::on_destroy(homestore::group_id_t const& group_id) {
-    hb_->remove_craft_snapshot(group_id);
-    hb_->remove_craft_snapshot_receive(group_id);
+    // The group's snapshot work ends first: no callback is admitted from now on, and those running finish (each is
+    // bounded: a receive waits at most for the install's drain and the device's publication). Removed after that, and
+    // under the receive lock the restart's completion takes, the records can't be saved again by this group.
+    life_.leave(std::chrono::seconds{10}, [&group_id](uint64_t left) {
+        LOGW("group={}: teardown waits for {} snapshot callback(s) to end", boost::uuids::to_string(group_id), left);
+    });
+    {
+        std::lock_guard receiving{*hb_->craft_receive_mutex(group_id)};
+        hb_->remove_craft_snapshot(group_id);
+        hb_->remove_craft_snapshot_receive(group_id);
+    }
     // Only recorded here, because HomeStore calls this first in RaftReplDev::permanent_destroy(), before it destroys
     // the group's superblock. Removing the volume now would force a checkpoint whose flush writes that superblock while
     // it's being freed (HomeStore's cp_flush doesn't skip a group being destroyed). The removal starts once HomeStore
@@ -278,6 +287,8 @@ std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
 
 homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< homestore::snapshot_context > context) {
     auto const lsn = context->get_lsn();
+    auto const life = life_.enter();
+    if (!life) co_return homestore::ok(); // the group is leaving: its record is being removed
     std::lock_guard lk{snapshot_mu_};
     if (auto const last = last_snapshot_locked(); last && lsn <= last->get_lsn()) { co_return homestore::ok(); }
     // Captured now, while the local state is L's: nuraft is still on L's commit (see capture_snapshot_tuple()).
@@ -306,6 +317,8 @@ std::shared_ptr< homestore::snapshot_context > CraftGroupListener::last_snapshot
 int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
                                           std::shared_ptr< homestore::snapshot_obj > snp_obj) {
     auto const lsn = context->get_lsn();
+    auto const life = life_.enter();
+    if (!life) return refuse_snapshot(lsn, "the group is leaving");
     auto*& slot = snp_obj->user_ctx;
     auto* t = static_cast< snapshot_transfer* >(slot);
     if (t && t->lsn != lsn) { // a new context on the same transfer slot
@@ -394,6 +407,23 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
     // leadership, and receives one) refuses it, or waits for it before replacing anything. The transfer ends then: its
     // regions so far were read from the index the install replaces. The install also records the received snapshot as
     // this member's last, so this one isn't served from here again.
+    // And counted as a client op is, for the whole read: by shutdown, and on the volume, whose destroy waits for it
+    // before it tears down the index and blocks the read uses, or is seen here.
+    auto const off_shutdown = hb_->hold_off_shutdown();
+    if (!off_shutdown) return refuse_snapshot(lsn, "shutting down");
+    std::optional< vol_io_guard > vol_guard;
+    if (auto const v = hb_->get_volume(group_id_)) {
+        vol_guard.emplace(*v);
+        if ((*v)->is_destroying()) {
+            delete t;
+            slot = nullptr;
+            return refuse_snapshot(lsn, "the volume is being removed");
+        }
+    } else {
+        delete t;
+        slot = nullptr;
+        return refuse_snapshot(lsn, "no replica of the volume here");
+    }
     auto const replica = craft_device();
     auto const admitted = replica ? replica->admit_snapshot_read() : nullptr;
     if (!admitted) {
@@ -729,6 +759,8 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
     // Leaving snp_obj->offset as it came asks the leader for the same object again.
     auto const lsn = context->get_lsn();
     auto const group = boost::uuids::to_string(group_id_);
+    auto const life = life_.enter();
+    if (!life) return; // the group is leaving: nothing is installed, and no record saved again
     // Counted by shutdown, as a client op is: this writes the replica's journal and index, and its completion lifts
     // the apply pause; a shutdown waits for it before it stops the device.
     auto const guard = hb_->hold_off_shutdown();
@@ -976,6 +1008,13 @@ bool CraftGroupListener::complete_receive(int64_t lsn) {
 
 bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_context > context) {
     auto const lsn = context->get_lsn();
+    auto const life = life_.enter();
+    if (!life) {
+        // Refusing would stop this process for a group that is leaving anyway.
+        LOGW("group={}: the RAFT snapshot up to lsn {}: the group is leaving, nothing installed",
+             boost::uuids::to_string(group_id_), lsn);
+        return true;
+    }
     std::lock_guard receiving{*hb_->craft_receive_mutex(group_id_)};
     load_receive_state();
     // The last object may have come while completing wasn't possible (a device still being recovered): tried again.

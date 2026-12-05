@@ -93,9 +93,14 @@ bool get_tuple(reader& r, control_tuple& t) {
     return true;
 }
 
-// The Empty verdicts are ascending, not negative, and at or below max(W, S); the logins have ascending terms and
-// watermarks that never decrease, as CraftReplDev's (its dropped_by_login_locked() relies on both).
+// W, S and every login's watermark are LSNs or -1 (none), as the RAFT entries' parsers require: the receiver merges
+// the logins without parsing them again, and a watermark of -2 would make dropped_by_login_locked() drop every slot of
+// an earlier session. The Empty verdicts are ascending, not negative, and at or below max(W, S); the logins have
+// ascending terms and watermarks that never decrease, as CraftReplDev's (dropped_by_login_locked() relies on both).
 bool valid_tuple(control_tuple const& t) {
+    if (t.data_watermark < -1 || t.sync_watermark < -1) return false;
+    for (auto const& [term, watermark] : t.logins)
+        if (watermark < -1) return false;
     int64_t prev = -1;
     for (auto const lsn : t.empty_lsns) {
         if (lsn <= prev || lsn > std::max(t.data_watermark, t.sync_watermark)) return false;

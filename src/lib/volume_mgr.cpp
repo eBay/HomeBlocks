@@ -351,6 +351,11 @@ void HomeBlocksImpl::set_craft_handler(std::shared_ptr< craft_handler > handler)
 
 void HomeBlocksImpl::notify_craft_volume_created(volume_handle const& vol) {
     std::lock_guard lk{craft_exposure_mu_};
+    // Rechecked here, under the lock the teardown's on_volume_removed() is sent under (remove_craft_exposure()), and
+    // after which: a group's teardown records it destroyed before that removal (CraftGroupListener::on_destroy()), so a
+    // replica announced here is either announced before the removal or not at all. The physical removal of a replica
+    // sends no second notification, so one announced after it would stay registered.
+    if (vol->is_destroying() || is_craft_destroyed(vol->id())) { return; }
     if (craft_handler_ && !craft_exposure_replaying_.contains(vol->id())) {
         craft_handler_->on_volume_created(vol->id(), vol->info()->name, vol);
     }

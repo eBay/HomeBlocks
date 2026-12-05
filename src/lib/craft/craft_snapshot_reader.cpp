@@ -54,12 +54,15 @@ snapshot_reader::reply snapshot_reader::serve(uint64_t raw) {
     if (!id || !accept(*id)) {
         cur_.reset();
         starts_.clear();
+        ends_.clear();
         return reply{.st = status::bad_cursor};
     }
     auto const regions = meta_.region_count;
+    bool const resend = cur_ && *id == *cur_;
     if (id->region == 0 && id->batch == 0) {
         cur_ = id;
         starts_.clear();
+        ends_.clear();
         return reply{.st = status::ok, .blob = meta_blob_};
     }
     if (id->region == regions + 1 && id->batch == 0) {
@@ -70,6 +73,7 @@ snapshot_reader::reply snapshot_reader::serve(uint64_t raw) {
     if (id->region < 1 || id->region > regions || id->batch < 1) {
         cur_.reset();
         starts_.clear();
+        ends_.clear();
         return reply{.st = status::bad_cursor};
     }
     // Built again if a block was freed meanwhile (source_.free_epoch()): one the index pointed to may hold another
@@ -77,7 +81,7 @@ snapshot_reader::reply snapshot_reader::serve(uint64_t raw) {
     std::optional< region_batch > batch;
     for (int attempt = 0; attempt < k_reread_attempts && !batch; ++attempt) {
         auto const epoch = source_.free_epoch();
-        batch = build_batch(id->region, id->batch);
+        batch = build_batch(id->region, id->batch, resend);
         if (batch && source_.free_epoch() != epoch) {
             ++checksum_retries_;
             batch.reset();
@@ -89,24 +93,31 @@ snapshot_reader::reply snapshot_reader::serve(uint64_t raw) {
     return reply{.st = status::ok, .blob = encode(*batch)};
 }
 
-std::optional< region_batch > snapshot_reader::build_batch(uint64_t region, uint32_t batch) {
+std::optional< region_batch > snapshot_reader::build_batch(uint64_t region, uint32_t batch, bool resend) {
     auto const [region_start, region_end] = region_range(region, meta_.total_lbas, meta_.region_lbas);
-    if (batch == 1) starts_.assign(1, region_start);
+    if (batch == 1 && !resend) {
+        starts_.assign(1, region_start);
+        ends_.clear();
+    }
     if (starts_.size() < batch) return std::nullopt; // accept() only lets through a batch whose start is known
     auto const start = starts_[batch - 1];
     auto const lba_size = source_.lba_size();
 
-    // At most `max_lbas` mapped LBAs per batch; the last batch a region may have takes all that is left.
+    // At most `max_lbas` mapped LBAs per batch; the last batch a region may have takes all that is left. A batch
+    // served before is read again over exactly its range, however many LBAs it maps now: the region's end is its end.
     uint64_t max_lbas = std::max< uint64_t >(batch_bytes_ / lba_size, 1);
     if (batch >= k_max_batch) max_lbas = std::numeric_limits< uint64_t >::max();
+    auto const served_end = ends_.size() >= batch ? std::optional< lba_t >{ends_[batch - 1]} : std::nullopt;
+    if (served_end) max_lbas = std::numeric_limits< uint64_t >::max();
+    lba_t const read_end = served_end.value_or(region_end);
 
     // Read the index in windows, so a batch costs about what it carries, not the rest of its region; at least
     // k_min_window LBAs each, so a sparse region isn't swept a few LBAs at a time.
     std::vector< index_entry > entries;
     lba_t cursor = start;
-    auto const window = std::max< uint64_t >(std::min< uint64_t >(max_lbas, region_end), k_min_window);
-    while (entries.size() <= max_lbas && cursor < region_end) {
-        auto const window_end = std::min< lba_t >(region_end, cursor + window);
+    auto const window = std::max< uint64_t >(std::min< uint64_t >(max_lbas, read_end), k_min_window);
+    while (entries.size() <= max_lbas && cursor < read_end) {
+        auto const window_end = std::min< lba_t >(read_end, cursor + window);
         auto found = source_.read_index(cursor, window_end);
         if (!found) return std::nullopt;
         entries.insert(entries.end(), found->begin(), found->end());
@@ -128,6 +139,8 @@ std::optional< region_batch > snapshot_reader::build_batch(uint64_t region, uint
     out.lbas.reserve(entries.size());
     for (auto const& e : entries)
         out.lbas.push_back(snapshot_lba{.lba = e.lba, .csum = e.csum});
+    ends_.resize(std::max< size_t >(ends_.size(), batch));
+    ends_[batch - 1] = end;
     if (!out.last_in_region) {
         starts_.resize(std::max< size_t >(starts_.size(), batch + 1));
         starts_[batch] = end;

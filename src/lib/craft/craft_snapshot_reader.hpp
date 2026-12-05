@@ -72,7 +72,8 @@ public:
 private:
     std::optional< obj_id > expected_next() const;
     bool accept(obj_id id);
-    std::optional< region_batch > build_batch(uint64_t region, uint32_t batch);
+    // `resend`: the batch served last, asked again; rebuilt over the range it was served with.
+    std::optional< region_batch > build_batch(uint64_t region, uint32_t batch, bool resend);
     // Reads `entries` (mapped, ascending, one region's) into data; drops an LBA that turns out to be unmapped now, and
     // retries one whose block changed under it. False on an IO error or a checksum that stays wrong.
     bool read_entries(std::vector< index_entry >& entries, std::vector< uint8_t >& data);
@@ -89,6 +90,10 @@ private:
     // Start LBA of each batch of the current region: starts_[b - 1] is batch b's. Kept so a resend rebuilds the same
     // range.
     std::vector< lba_t > starts_{};
+    // The end of each batch of the current region served so far: ends_[b - 1] is batch b's. A resend reads exactly
+    // [start, end) again, because the budget recomputed over a changed index (an LBA mapped or unmapped since) would
+    // end it elsewhere, and the receiver expects the next batch where the first send ended.
+    std::vector< lba_t > ends_{};
     uint64_t resends_{0};
     uint64_t checksum_retries_{0};
     std::optional< int64_t > trailer_w_hi_{};

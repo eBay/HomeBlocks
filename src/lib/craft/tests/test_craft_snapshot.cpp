@@ -2,6 +2,9 @@
 // and that decode() refuses anything a receiver must ask for again.
 
 #include <cstring>
+#include <atomic>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 #include <limits>
@@ -15,6 +18,7 @@
 #include <homestore/crc.hpp>
 
 #include "craft/craft_snapshot.hpp"
+#include "craft/group_lifetime.hpp"
 #include "craft/craft_snapshot_reader.hpp"
 #include "hb_internal.hpp"
 
@@ -136,6 +140,17 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
         m.digest = tuple_digest(m.tuple);
         buf = encode(m);
         EXPECT_FALSE(decode(buf.data(), buf.size()));
+    }
+
+    for (int which = 0; which < 3; ++which) {
+        m = sample_meta();
+        // A watermark below -1, the first login's included: the RAFT parsers refuse them, and the merge doesn't parse.
+        if (which == 0) m.tuple.data_watermark = -2;
+        if (which == 1) m.tuple.sync_watermark = -2;
+        if (which == 2) m.tuple.logins = {{3, -2}};
+        m.digest = tuple_digest(m.tuple);
+        buf = encode(m);
+        EXPECT_FALSE(decode(buf.data(), buf.size())) << "watermark below -1, case " << which;
     }
 
     m = sample_meta();
@@ -397,6 +412,69 @@ TEST(CraftSnapshotReader, AResendRebuildsTheSameRange) {
     EXPECT_EQ(b2.end, b2r.end);
     EXPECT_NE(b2.data, b2r.data) << "the range is read again, live";
     (void)first;
+}
+
+// A resend reads the range it was first served with, though LBAs mapped or unmapped since would end a batch built anew
+// elsewhere: the receiver expects the next batch where the first send ended.
+TEST(CraftSnapshotReader, AResendKeepsItsRangeAcrossMappingChanges) {
+    fake_volume v;
+    v.lbas = 16;
+    for (lba_t l : {0, 4, 8})
+        v.write(l, 0x10);
+    snapshot_reader rd{meta_for(v, 16), v, 2 * k_lba, k_seed};
+    ASSERT_EQ(rd.serve(id(0, 0)).st, snapshot_reader::status::ok);
+    auto const range = [](snapshot_reader::reply const& r) {
+        auto const b = std::get< region_batch >(*decode(r.blob.data(), r.blob.size()));
+        return std::tuple{b.start, b.end, b.lbas.size(), b.last_in_region};
+    };
+    auto const first = rd.serve(id(1, 1));
+    ASSERT_EQ(first.st, snapshot_reader::status::ok);
+    EXPECT_EQ(range(first), std::tuple(lba_t{0}, lba_t{8}, size_t{2}, false));
+
+    v.write(2, 0x22); // a budget of two would now end the batch at 4
+    auto const inserted = rd.serve(id(1, 1));
+    ASSERT_EQ(inserted.st, snapshot_reader::status::ok);
+    EXPECT_EQ(range(inserted), std::tuple(lba_t{0}, lba_t{8}, size_t{3}, false));
+
+    v.index.erase(2);
+    v.index.erase(4); // and now past 8
+    auto const removed = rd.serve(id(1, 1));
+    ASSERT_EQ(removed.st, snapshot_reader::status::ok);
+    EXPECT_EQ(range(removed), std::tuple(lba_t{0}, lba_t{8}, size_t{1}, false));
+
+    auto const next = rd.serve(id(1, 2));
+    ASSERT_EQ(next.st, snapshot_reader::status::ok);
+    EXPECT_EQ(std::get< 0 >(range(next)), lba_t{8}) << "the next batch starts where the first send ended";
+    EXPECT_EQ(rd.resends(), 2u);
+}
+
+// The group's snapshot work: a hold is refused once the group leaves, and leave() returns only once every hold given
+// before has ended, nested ones included, so nothing a callback saves outlives the teardown's removal.
+TEST(CraftGroupLifetime, LeaveRefusesNewHoldsAndWaitsForThoseGiven) {
+    homeblocks::craft_snapshot::group_lifetime life;
+    auto outer = life.enter();
+    ASSERT_TRUE(outer);
+    auto inner = life.enter();
+    ASSERT_TRUE(inner);
+    std::atomic< bool > left{false};
+    std::thread teardown{[&] {
+        life.leave(std::chrono::milliseconds{5}, [](uint64_t) {});
+        left = true;
+    }};
+    while (!life.leaving())
+        std::this_thread::yield();
+    EXPECT_FALSE(life.enter()) << "refused once leaving";
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    EXPECT_FALSE(left) << "a hold given before is still running";
+    inner = {};
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    EXPECT_FALSE(left);
+    auto moved = std::move(outer);
+    EXPECT_FALSE(outer);
+    moved = {};
+    teardown.join();
+    EXPECT_TRUE(left);
+    EXPECT_FALSE(life.enter());
 }
 
 TEST(CraftSnapshotReader, CursorRules) {
