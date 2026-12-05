@@ -192,6 +192,10 @@ private:
         // transfer still running is told apart by a value no watermark takes.
         static constexpr int64_t k_unsent = std::numeric_limits< int64_t >::min();
         std::atomic< int64_t > w_hi{k_unsent};
+        // The RetainFrom entry's log index, once it is in this member's log (on_pre_commit()); -1 before.
+        std::atomic< int64_t > entry_idx{-1};
+        // Its proposal ended without a commit (a lost leadership, a refused proposal).
+        std::atomic< bool > propose_failed{false};
     };
     // Shared with the rounds' threads, which can outlive this listener (a group destroyed mid-round).
     struct pin_registry {

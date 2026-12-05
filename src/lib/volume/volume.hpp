@@ -283,6 +283,10 @@ public:
     bool deliver_craft_entry(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                              std::vector< homestore::multi_blk_id > const& blkids,
                              cintrusive< homestore::repl_req_ctx >& ctx);
+    // Tests: takes the published device back, as a reattach finds it (expected, unpublished), and publishes it again
+    // through the reattach's delivery of what was held meanwhile.
+    shared< CraftReplDev > unpublish_craft_dev_for_test();
+    void publish_craft_dev_for_test(shared< CraftReplDev > const& dev) { (void)publish_craft_dev(dev, true, {}); }
 
     volume_info_ptr info() const { return vol_info_; }
 
@@ -345,6 +349,10 @@ private:
     bool init(bool is_recovery);
     bool init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id);
     shared< CraftReplDev > make_craft_dev(shared< homestore::home_log_store > journal, peer_id_t const& my_id);
+    // Hands `dev` what was held for it, in order, and publishes it once nothing more is: the entries committed during
+    // the delivery are held too, until then. Returns how many commits it delivered.
+    size_t publish_craft_dev(shared< CraftReplDev > const& dev, bool recovered,
+                             std::function< void(CraftReplDev&) > const& before_publish);
     // Called once craft_dev_ is published: a poll reads it unlocked, as every CRAFT op does.
     void serve_craft_peers();
 
@@ -375,17 +383,29 @@ private:
     superblk< craft_state_sb_t > craft_state_sb_{craft_state_meta_name};
     // CRAFT: the committed entries held for the device expected since the load, in log order. Publishing the device,
     // or giving it up, clears them. Guarded by craft_hold_mu_, which also orders craft_dev_'s changes against them.
+    // RetainFrom pins taken at pre-commit (and their rollbacks) are held in the same queue as the commits, because
+    // their order matters: a ReleaseRetain committed before a new pin of the same snapshot must not release it, nor a
+    // pin come back after the ReleaseRetain that followed it.
     struct held_craft_entry {
-        int64_t lsn;
+        enum class kind : uint8_t { commit, pin, unpin };
+        kind what{kind::commit};
+        int64_t lsn{-1}; // commit: the entry's lsn; pin, unpin: the snapshot's raft index
         std::vector< uint8_t > header;
         std::vector< uint8_t > key;
         cintrusive< homestore::repl_req_ctx > ctx;
+        uint32_t digest{0}; // pin, unpin
+        int64_t w{-1};      // pin
     };
+    static held_craft_entry held_pin(held_craft_entry::kind what, int64_t raft_idx, uint32_t digest, int64_t w) {
+        held_craft_entry e;
+        e.what = what;
+        e.lsn = raft_idx;
+        e.digest = digest;
+        e.w = w;
+        return e;
+    }
     mutable std::mutex craft_hold_mu_;
     std::vector< held_craft_entry > craft_held_;
-    // RetainFrom pins taken at pre-commit while the device is being reattached, applied as it's published (rolled back
-    // ones removed). Guarded by craft_hold_mu_.
-    std::map< std::pair< int64_t, uint32_t >, int64_t > craft_held_pins_;
     bool craft_dev_expected_{false};
     bool craft_unreplayed_{false}; // fault_unreplayed_craft() ran
 };

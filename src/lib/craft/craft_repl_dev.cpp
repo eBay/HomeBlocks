@@ -4015,6 +4015,7 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                            to_free) {
                     // Its verdicts fence write() and its watermark fences pre_resolve_slots() from now on.
                     entry.to_free = std::move(*to_free);
+                    entry.empty_slots = std::move(empty_slots);
                 } else {
                     rejected = to_free.error();
                 }
@@ -4538,7 +4539,8 @@ void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
                                                 .rs_commit_lsn = p.rs_commit_lsn,
                                                 .client_token = p.client_token,
                                                 .to_free = p.to_free,
-                                                .term = p.term});
+                                                .term = p.term,
+                                                .empty_slots = p.empty_slots});
             restored_raft_idx_ = p.raft_idx; // the log replay delivers it too
         }
         start = !apply_queue_.empty() && !apply_paused_ && !std::exchange(apply_running_, true);
@@ -4609,6 +4611,10 @@ struct PendingRecord { // followed by n_free int64_t: CraftPendingEntry::to_free
     uint64_t term;
     uint32_t n_free;
 };
+// v6: followed by n_free int64_t, then n_verdicts int64_t: CraftPendingEntry::empty_slots.
+struct PendingRecordV6 : PendingRecord {
+    uint32_t n_verdicts;
+};
 #pragma pack(pop)
 } // namespace
 
@@ -4621,7 +4627,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
                    s.logins.size(), s.pending.size());
     size_t frees = 0;
     for (auto const& p : s.pending)
-        frees += p.to_free.size();
+        frees += p.to_free.size() + p.empty_slots.size();
     DurableHeader h;
     static_cast< DurableHeaderV3& >(h) = DurableHeaderV3{k_durable_magic,
                                                          k_durable_version,
@@ -4643,7 +4649,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.n_voided = static_cast< uint32_t >(s.install_voided.size());
     h.n_pins = static_cast< uint32_t >(s.retain_pins.size());
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
-                               s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecord) +
+                               s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecordV6) +
                                frees * sizeof(int64_t) + s.retain_pins.size() * sizeof(PinRecord) +
                                s.install_voided.size() * sizeof(int64_t));
     std::memcpy(out.data(), &h, sizeof(h));
@@ -4658,17 +4664,21 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
         off += sizeof(r);
     }
     for (auto const& p : s.pending) {
-        PendingRecord const r{.raft_idx = p.raft_idx,
-                              .type = static_cast< uint8_t >(p.type),
-                              .rs_commit_lsn = p.rs_commit_lsn,
-                              .client_token = p.client_token,
-                              .term = p.term,
-                              .n_free = static_cast< uint32_t >(p.to_free.size())};
+        PendingRecordV6 r;
+        static_cast< PendingRecord& >(r) = PendingRecord{.raft_idx = p.raft_idx,
+                                                         .type = static_cast< uint8_t >(p.type),
+                                                         .rs_commit_lsn = p.rs_commit_lsn,
+                                                         .client_token = p.client_token,
+                                                         .term = p.term,
+                                                         .n_free = static_cast< uint32_t >(p.to_free.size())};
+        r.n_verdicts = static_cast< uint32_t >(p.empty_slots.size());
         std::memcpy(out.data() + off, &r, sizeof(r));
         off += sizeof(r);
-        for (int64_t lsn : p.to_free) {
-            std::memcpy(out.data() + off, &lsn, sizeof(lsn));
-            off += sizeof(lsn);
+        for (auto const* v : {&p.to_free, &p.empty_slots}) {
+            for (int64_t lsn : *v) {
+                std::memcpy(out.data() + off, &lsn, sizeof(lsn));
+                off += sizeof(lsn);
+            }
         }
     }
     for (auto const& pin : s.retain_pins) {
@@ -4742,11 +4752,13 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         s.logins.emplace_hint(s.logins.end(), r.term, r.rs_commit_lsn);
     }
     int64_t prev_idx = -1;
+    // A v6 record also counts its verdicts.
+    size_t const rsize = h.version == k_durable_version ? sizeof(PendingRecordV6) : sizeof(PendingRecord);
     for (uint32_t i = 0; i < h.n_pending; ++i) {
-        PendingRecord r;
-        if (len - off < sizeof(r)) return std::nullopt;
-        std::memcpy(&r, buf + off, sizeof(r));
-        off += sizeof(r);
+        PendingRecordV6 r{};
+        if (len - off < rsize) return std::nullopt;
+        std::memcpy(&r, buf + off, rsize);
+        off += rsize;
         auto const type = static_cast< CraftEntryType >(r.type);
         if (r.raft_idx <= prev_idx) return std::nullopt; // strictly ascending
         if (type != CraftEntryType::SyncRSCommitLSN && type != CraftEntryType::InternalLogin &&
@@ -4761,6 +4773,10 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         p.to_free.resize(r.n_free);
         std::memcpy(p.to_free.data(), buf + off, r.n_free * sizeof(int64_t));
         off += r.n_free * sizeof(int64_t);
+        if ((len - off) / sizeof(int64_t) < r.n_verdicts) return std::nullopt;
+        p.empty_slots.resize(r.n_verdicts);
+        std::memcpy(p.empty_slots.data(), buf + off, r.n_verdicts * sizeof(int64_t));
+        off += r.n_verdicts * sizeof(int64_t);
         s.pending.push_back(std::move(p));
         prev_idx = r.raft_idx;
     }
@@ -6505,6 +6521,25 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
             covered.push_back(std::move(e.ctx));
             return true;
         });
+        // The queued entries left are above L, committed since the barrier went up or the restart that found it. A
+        // Sync's commit-time effects (its verdicts, the slots it spans marked missing, the tail it raises) were made
+        // on the state replaced above, so they are made again on the snapshot's, in log order, as its commit made
+        // them: else its apply would advance commit_lsn over slots nothing marks missing, and a late write to a slot
+        // it voided would be taken. Its frees stay its apply's. A login's (its truncation, its fence and history)
+        // survive: the history is merged, and its watermark is at or above S.
+        for (auto const& e : apply_queue_) {
+            if (e.type != CraftEntryType::SyncRSCommitLSN) continue;
+            for (int64_t l : e.empty_slots)
+                missing_lsns_.erase(l);
+            empty_lsns_.insert(e.empty_slots.begin(), e.empty_slots.end());
+            durable_.empty_lsns.insert(e.empty_slots.begin(), e.empty_slots.end());
+            for (int64_t l = last_append + 1; l <= e.rs_commit_lsn; ++l)
+                if (!empty_lsns_.contains(l)) missing_lsns_.insert(l);
+            last_append = std::max(last_append, e.rs_commit_lsn);
+            applied_sync_lsn_ = std::max(applied_sync_lsn_, e.rs_commit_lsn);
+            durable_.sync_watermark = std::max(durable_.sync_watermark, e.rs_commit_lsn);
+        }
+        state_.last_append_lsn = last_append;
         term = state_.term;
     }
     for (auto const& ctx : covered)

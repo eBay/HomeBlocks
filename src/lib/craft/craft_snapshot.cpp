@@ -130,7 +130,11 @@ std::optional< snapshot_object > decode_meta(reader& r) {
           r.done()))
         return std::nullopt;
     if (!valid_tuple(m.tuple) || tuple_digest(m.tuple) != m.digest) return std::nullopt;
-    if (m.lba_size == 0 || m.region_count != region_count(m.total_lbas, m.region_lbas)) return std::nullopt;
+    // A volume with blocks needs a region size: region_count() is 0 for region_lbas == 0, so the count check alone
+    // would accept a meta whose regions the receiver can never ask for.
+    if (m.lba_size == 0 || (m.total_lbas > 0 && m.region_lbas == 0) ||
+        m.region_count != region_count(m.total_lbas, m.region_lbas))
+        return std::nullopt;
     return m;
 }
 

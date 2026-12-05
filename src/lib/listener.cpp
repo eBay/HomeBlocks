@@ -88,6 +88,12 @@ bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header
         auto const r = parse_retain_from(key);
         if (auto const vol = hb_->get_volume(group_id_); r && vol)
             (*vol)->pin_craft_retain(r->raft_idx, r->digest, r->w);
+        // The leader's round waits for the sources to replicate this index, not for the entry's commit.
+        if (r && !replaying_.load()) {
+            std::lock_guard lk{pins_->mu};
+            if (auto it = pins_->rounds.find({r->raft_idx, r->digest}); it != pins_->rounds.end())
+                it->second->entry_idx.store(lsn);
+        }
     }
     return true;
 }
@@ -226,6 +232,14 @@ std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
              boost::uuids::to_string(group_id_), lsn);
         return {};
     }
+    // Nor does a replica still installing a received snapshot (a restarted one can lead behind its barrier): its
+    // control state is the pre-install one while its regions are partly replaced. The record then holds no tuple,
+    // and a later snapshot, taken once the install completes, is served instead.
+    if (dev->snapshot_installing()) {
+        LOGW("group={}: snapshot at raft lsn {}: the replica is still installing a snapshot, nothing captured",
+             boost::uuids::to_string(group_id_), lsn);
+        return {};
+    }
     auto const& info = *(*vol)->info();
     auto const lba_size = dev->lba_size();
     craft_snapshot::snapshot_meta meta{.raft_idx = lsn, .tuple = dev->capture_snapshot_tuple(), .lba_size = lba_size};
@@ -300,11 +314,16 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         if (rec->meta.empty()) {
             // A member that installed this snapshot didn't capture it at L (apply_snapshot()), and one without a
             // healthy replica at L couldn't. With a healthy one now, a newer snapshot is taken here.
-            if (auto const dev = craft_device(); dev && !dev->is_faulted()) { ask_newer_snapshot(lsn, 0); }
+            if (auto const dev = craft_device(); dev && !dev->is_faulted() && !dev->snapshot_installing()) {
+                ask_newer_snapshot(lsn, 0);
+            }
             return refuse_snapshot(lsn, "no tuple was captured for it here; a newer snapshot is asked for");
         }
         auto const dev = craft_device();
         if (!dev) { return refuse_snapshot(lsn, "no replica of the volume here"); }
+        // A replica still installing a received snapshot (a restarted one can lead behind its barrier) serves none:
+        // its regions are partly replaced. Asked again once the install completes.
+        if (dev->snapshot_installing()) { return refuse_snapshot(lsn, "this replica is still installing a snapshot"); }
         auto obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
         if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) {
             return refuse_snapshot(lsn, "its record doesn't decode");
@@ -488,42 +507,59 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             pins->rounds.erase(it);
         }
     };
+    // Neither RetainFrom nor ReleaseRetain is waited on to commit: either may need a receiver's vote, and a receiver
+    // behind L appends nothing until it installs the snapshot. With a member down, a three-member group's quorum is
+    // the leader and that receiver, so waiting would hold back the very transfer the commit waits for. The pin is
+    // taken as each member appends the entry, which is all the round needs; the release commits once the receivers
+    // are back, and until then every pin expires on its own. The proposals run detached, without holding off shutdown,
+    // because one may never commit.
+    auto const propose_release = [&] {
+        detail::detach([](shared< CraftReplDev > dev, int64_t lsn, uint32_t digest,
+                          std::string group) -> sisl::async::task< void > {
+            if (auto r = co_await dev->propose_release_retain(lsn, digest); !r) {
+                LOGW("group={}: releasing the pin of the snapshot at raft lsn {} failed ({}): it expires on its own",
+                     group, lsn, r.error().message());
+            }
+        }(dev, lsn, digest, group));
+    };
     auto const release = [&] {
-        if (auto r = detail::sync_get(dev->propose_release_retain(lsn, digest)); !r) {
-            LOGW("group={}: releasing the pin of the snapshot at raft lsn {} failed ({}): it expires on its own", group,
-                 lsn, r.error().message());
-        }
+        propose_release();
         forget();
     };
     auto const fail = [&](char const* why) {
         LOGW("group={}: the snapshot at raft lsn {} can't be served: {}; asking for a newer one", group, lsn, why);
-        if (auto r = detail::sync_get(dev->propose_release_retain(lsn, digest)); !r) {
-            LOGW("group={}: releasing the pin failed ({}): it expires on its own", group, r.error().message());
-        }
+        propose_release();
         round->st.store(pin_round::state::failed); // kept in the registry: this snapshot stays refused
         rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
     };
 
-    // 1. Pin: every member takes it as soon as the entry is in its log.
-    if (auto r = detail::sync_get(dev->propose_retain(lsn, digest, w)); !r) {
-        LOGW("group={}: proposing RetainFrom for the snapshot at raft lsn {} failed: {}", group, lsn,
-             r.error().message());
-        round->st.store(pin_round::state::failed);
-        forget(); // nothing pinned: the next request tries again
-        return;
-    }
-    auto const pin_idx = rd->get_last_commit_lsn();
+    // 1. Pin: every member takes it as soon as the entry is in its log (on_pre_commit(), which also records the
+    // entry's index here).
+    detail::detach([](shared< CraftReplDev > dev, shared< pin_round > round, int64_t lsn, uint32_t digest, int64_t w,
+                      std::string group) -> sisl::async::task< void > {
+        if (auto r = co_await dev->propose_retain(lsn, digest, w); !r) {
+            LOGW("group={}: proposing RetainFrom for the snapshot at raft lsn {} failed: {}", group, lsn,
+                 r.error().message());
+            round->propose_failed.store(true);
+        }
+    }(dev, round, lsn, digest, w, group));
     auto const me = rd->get_leader_id();
 
-    // 2. Wait until every journal source has the entry. A member behind L is a snapshot recipient, not a source: it
-    // couldn't take the pin before its install, and every durable slot is on another member as well.
+    // 2. Wait until the entry is in this member's log, then until every journal source has it. A member behind L is a
+    // snapshot recipient, not a source: it couldn't take the pin before its install, and every durable slot is on
+    // another member as well.
     std::vector< homestore::replica_id_t > receivers;
     std::vector< homestore::replica_id_t > sources;
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     for (;;) {
+        auto const pin_idx = round->entry_idx.load();
+        if (pin_idx < 0 && round->propose_failed.load()) {
+            round->st.store(pin_round::state::failed);
+            return forget(); // nothing pinned: the next request tries again
+        }
         receivers.clear();
         sources.clear();
-        bool all = true;
+        bool all = pin_idx >= 0;
         for (auto const& p : rd->get_replication_status()) {
             if (p.id_ == me) continue;
             if (static_cast< int64_t >(p.replication_idx_) < lsn) {
@@ -559,9 +595,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         // Its transfer lost the pin before the end (read_snapshot_obj()): the round ends, kept in the registry, so
         // this snapshot stays refused.
         if (round->st.load() == pin_round::state::failed) {
-            if (auto r = detail::sync_get(dev->propose_release_retain(lsn, digest)); !r) {
-                LOGW("group={}: releasing the pin failed ({}): it expires on its own", group, r.error().message());
-            }
+            propose_release();
             return;
         }
         auto const w_hi = round->w_hi.load();
@@ -583,7 +617,9 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
                 return resp.member == id && resp.reply.lsns.commit_lsn >= w_hi;
             });
         });
-        if (caught_up) return release();
+        // A second transfer may have raised the round's W_hi during the poll: the replies are checked against it at
+        // the next turn, not released at the bound they were polled for.
+        if (caught_up && round->w_hi.load() == w_hi) return release();
     }
 }
 

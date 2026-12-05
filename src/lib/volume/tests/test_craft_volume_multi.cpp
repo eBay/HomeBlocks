@@ -399,6 +399,8 @@ TEST_F(CraftVolumeMultiTest, CreateOnMemberWithoutReplicaKeepsTheGroup) {
 // (resync.md 4.9): the leader serves it, the member installs it, and it ends with the group's commit and session. So
 // it does from a leader that restarted since the compaction: the tuple it serves is the one its record kept.
 TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot) {
+    // Off by default (a rolling upgrade's members may not install snapshots): on here, on every member.
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_snapshot_enabled = true; });
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(5);
     if (me() == 0) {

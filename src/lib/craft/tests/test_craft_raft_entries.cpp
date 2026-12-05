@@ -3665,6 +3665,27 @@ TEST_F(CraftRaftEntriesTest, AFullInstallFetchesNothingAboveS) {
     EXPECT_EQ(dev_->read_gate(), 5);
 }
 
+// A Sync above L, committed behind the barrier, made its commit-time effects on the state the install replaces: the
+// completion makes them again on the snapshot's, so its verdict stays Empty and the slots it spans stay missing.
+TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheCommitTimeEffectsOfASyncAboveIt) {
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    commit(110, make_header(CraftEntryType::SyncRSCommitLSN),
+           make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/8, /*client_token=*/0, /*empty_slots=*/{7}));
+    ASSERT_TRUE(dev_->is_empty_slot(7)) << "installed at commit, queued behind the barrier";
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/5, *p, /*control_only=*/false);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+    EXPECT_TRUE(dev_->is_empty_slot(7)) << "the queued Sync's verdict was dropped";
+    EXPECT_EQ(dev_->last_append_lsn(), 8);
+    for (int64_t l : {4, 5, 6, 8})
+        EXPECT_TRUE(dev_->is_missing(l)) << "slot " << l;
+    EXPECT_FALSE(dev_->is_missing(7));
+    EXPECT_TRUE(dev_->durable_state().empty_lsns.contains(7));
+}
+
 // A queued entry the snapshot covers still frees the slots it chose at commit (a Sync's voided ones here): truncate()
 // skips them, as they are Empty, so the install frees them once the image no longer holds the entry.
 TEST_F(CraftRaftEntriesTest, AnInstallFreesTheSlotsOfTheEntriesItCovers) {
@@ -4029,6 +4050,22 @@ TEST(CraftDurableStateCodec, RoundTripsPendingEntries) {
     auto const d = decode_durable_state(bytes.data(), bytes.size());
     ASSERT_TRUE(d.has_value());
     EXPECT_EQ(*d, s);
+}
+
+// A v6 pending Sync carries its verdicts, which a snapshot install completing ahead of its apply makes again. A v5
+// pending record has none and decodes without them.
+TEST(CraftDurableStateCodec, RoundTripsAPendingSyncsVerdicts) {
+    auto s = sample_state();
+    auto sync = pending_sync(10, 7, {5});
+    sync.empty_slots = {6, 7};
+    s.pending = {sync, pending_login(11, 55, 6)};
+    auto const bytes = encode_durable_state(s);
+    auto const d = decode_durable_state(bytes.data(), bytes.size());
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(*d, s);
+    auto cut = bytes;
+    cut.pop_back(); // a verdict the record counts, missing
+    EXPECT_FALSE(decode_durable_state(cut.data(), cut.size()));
 }
 
 // The login history goes with the image, between the verdicts and the pending entries.

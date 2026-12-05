@@ -274,18 +274,22 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
     // it's published, for a record loaded meanwhile.
     if (before_publish) before_publish(*dev);
     auto const recovered = co_await dev->recover();
+    auto const delivered = publish_craft_dev(dev, recovered.has_value(), before_publish);
+    serve_craft_peers();
+    LOGI("CRAFT volume: {} uuid: {} reattached to its journal, {} entr(ies) held meanwhile", vol_info_->name, id_str(),
+         delivered);
+    co_return recovered;
+}
+
+size_t volume::publish_craft_dev(shared< CraftReplDev > const& dev, bool recovered,
+                                 std::function< void(CraftReplDev&) > const& before_publish) {
+    size_t delivered = 0;
     // Then the entries committed meanwhile, in log order and outside the lock, ahead of any that commits from now on:
     // those wait in the hold until it is empty and the device published.
-    size_t delivered = 0;
     for (;;) {
         std::vector< held_craft_entry > held;
         {
             std::lock_guard lk{craft_hold_mu_};
-            // Pins first: each was taken at its entry's pre-commit, so ahead of any commit held after it (a
-            // ReleaseRetain's among them). Applied after those, a released pin would come back.
-            for (auto const& [k, w] : craft_held_pins_)
-                dev->pin_retain(k.first, k.second, w);
-            craft_held_pins_.clear();
             if (craft_held_.empty()) {
                 if (recovered && before_publish) before_publish(*dev);
                 craft_dev_expected_ = false;
@@ -294,16 +298,32 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
             }
             held.swap(craft_held_);
         }
+        // In the order they were held: a pin taken at its entry's pre-commit comes ahead of the commits held after it
+        // (a ReleaseRetain's among them), and a rollback or a release after it.
         for (auto& e : held) {
-            dev->raft_listener().on_commit(e.lsn, sisl::blob{e.header.data(), static_cast< uint32_t >(e.header.size())},
-                                           sisl::blob{e.key.data(), static_cast< uint32_t >(e.key.size())}, {}, e.ctx);
+            switch (e.what) {
+            case held_craft_entry::kind::pin:
+                dev->pin_retain(e.lsn, e.digest, e.w);
+                break;
+            case held_craft_entry::kind::unpin:
+                dev->unpin_retain(e.lsn, e.digest);
+                break;
+            case held_craft_entry::kind::commit:
+                dev->raft_listener().on_commit(
+                    e.lsn, sisl::blob{e.header.data(), static_cast< uint32_t >(e.header.size())},
+                    sisl::blob{e.key.data(), static_cast< uint32_t >(e.key.size())}, {}, e.ctx);
+                ++delivered;
+                break;
+            }
         }
-        delivered += held.size();
     }
-    serve_craft_peers();
-    LOGI("CRAFT volume: {} uuid: {} reattached to its journal, {} entr(ies) held meanwhile", vol_info_->name, id_str(),
-         delivered);
-    co_return recovered;
+    return delivered;
+}
+
+shared< CraftReplDev > volume::unpublish_craft_dev_for_test() {
+    std::lock_guard lk{craft_hold_mu_};
+    craft_dev_expected_ = true;
+    return std::exchange(craft_dev_, nullptr);
 }
 
 void volume::pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w) {
@@ -311,7 +331,8 @@ void volume::pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w) {
     {
         std::lock_guard lk{craft_hold_mu_};
         if (!craft_dev_) {
-            if (craft_dev_expected_) craft_held_pins_[{raft_idx, digest}] = w;
+            if (craft_dev_expected_ && !is_destroying())
+                craft_held_.push_back(held_pin(held_craft_entry::kind::pin, raft_idx, digest, w));
             return;
         }
         dev = craft_dev_;
@@ -324,7 +345,8 @@ void volume::unpin_craft_retain(int64_t raft_idx, uint32_t digest) {
     {
         std::lock_guard lk{craft_hold_mu_};
         if (!craft_dev_) {
-            craft_held_pins_.erase({raft_idx, digest});
+            if (craft_dev_expected_ && !is_destroying())
+                craft_held_.push_back(held_pin(held_craft_entry::kind::unpin, raft_idx, digest, -1));
             return;
         }
         dev = craft_dev_;
@@ -353,10 +375,11 @@ bool volume::deliver_craft_entry(int64_t lsn, sisl::blob const& header, sisl::bl
         if (craft_dev_) {
             dev = craft_dev_;
         } else if (craft_dev_expected_ && !is_destroying()) {
-            craft_held_.push_back({lsn,
-                                   {header.cbytes(), header.cbytes() + header.size()},
-                                   {key.cbytes(), key.cbytes() + key.size()},
-                                   ctx});
+            craft_held_.push_back({.what = held_craft_entry::kind::commit,
+                                   .lsn = lsn,
+                                   .header = {header.cbytes(), header.cbytes() + header.size()},
+                                   .key = {key.cbytes(), key.cbytes() + key.size()},
+                                   .ctx = ctx});
             return true;
         } else {
             return false;

@@ -531,14 +531,16 @@ void HomeBlocksImpl::finish_received_snapshot_installs() {
     // Off this thread, and only once HomeBlocks' start has ended: the completion checkpoints, which fails while
     // HomeStore initializes, and the volume may not be loaded nor its device published yet. Tried again until it
     // completes, or until shutdown: the replica stays behind its barrier meanwhile.
-    std::thread([this, hold = std::move(hold), todos = std::move(todos)] {
-        for (auto const& t : todos) {
-            for (auto delay = std::chrono::milliseconds{100};;
-                 delay = std::min(delay * 2, std::chrono::milliseconds{5000})) {
-                if (is_shutting_down()) return;
-                if (finish_received_snapshot_install(t.group, t.rec, t.meta)) break;
-                std::this_thread::sleep_for(delay);
-            }
+    // Each pass tries every group still pending, so one that can't complete yet (or ever: a device that won't come)
+    // doesn't hold back the others.
+    std::thread([this, hold = std::move(hold), todos = std::move(todos)]() mutable {
+        for (auto delay = std::chrono::milliseconds{100};;
+             delay = std::min(delay * 2, std::chrono::milliseconds{5000})) {
+            if (is_shutting_down()) return;
+            std::erase_if(todos,
+                          [this](todo const& t) { return finish_received_snapshot_install(t.group, t.rec, t.meta); });
+            if (todos.empty()) return;
+            std::this_thread::sleep_for(delay);
         }
     }).detach();
 }
@@ -553,7 +555,14 @@ bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, 
     vol_io_guard const guard{*vol};
     if ((*vol)->is_destroying()) return true;
     auto const dev = (*vol)->craft_dev_ref();
-    if (!dev) return false; // not published yet
+    if (!dev) {
+        if (!(*vol)->craft_unreplayed()) return false; // not published yet
+        // Its journal never replayed: the partition is faulted for good, and no device will come.
+        LOGW(
+            "group={}: the snapshot at raft lsn {} was received, but its replica faulted at the restart: not completed",
+            id, rec.hdr.raft_idx);
+        return true;
+    }
     // Under the group's receive lock, against the record as it is now: a newer snapshot's receive may have begun
     // since (it saves its own record), and that install is the listener's.
     std::lock_guard lk{*craft_receive_mutex(group)};

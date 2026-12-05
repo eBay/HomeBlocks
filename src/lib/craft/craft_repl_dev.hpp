@@ -465,6 +465,9 @@ struct CraftPendingEntry {
     // SyncRSCommitLSN still queued: the slots held here that its verdicts voided, which its apply frees. Empty for the
     // entry being applied: its frees may have happened.
     std::vector< int64_t > to_free{};
+    // SyncRSCommitLSN: its Empty verdicts, made at its commit. A snapshot install completing ahead of its apply
+    // replaces the state they were made on, and makes them again (complete_snapshot_install()).
+    std::vector< int64_t > empty_slots{};
 
     bool operator==(CraftPendingEntry const&) const = default;
 };
@@ -1403,6 +1406,7 @@ private:
         uint64_t term{0};
         uint64_t login_term{0}; // SyncRSCommitLSN: the login attempt's term, for a login's Sync (decided at commit)
         intrusive< homestore::repl_req_ctx > ctx{}; // this member's own proposal, if any; completed once applied
+        std::vector< int64_t > empty_slots{};       // SyncRSCommitLSN: its verdicts (CraftPendingEntry::empty_slots)
 
         // As the durable image holds it (CraftDurableState::pending).
         CraftPendingEntry as_pending() const {
@@ -1411,7 +1415,8 @@ private:
                                      .rs_commit_lsn = rs_commit_lsn,
                                      .client_token = client_token,
                                      .term = term,
-                                     .to_free = to_free};
+                                     .to_free = to_free,
+                                     .empty_slots = empty_slots};
         }
     };
     // Admits a committed entry: unless the queue is stopped, makes its commit-time effects (a Sync's state change from
