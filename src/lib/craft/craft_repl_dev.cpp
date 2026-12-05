@@ -25,6 +25,7 @@
 #include <homestore/blkdata_service.hpp>    // data_service(), async_alloc_write, blk_alloc_hints
 #include <homestore/crc.hpp>                // crc16_t10dif -- same routine and seed volume.cpp uses
 #include <homestore/checkpoint/cp_mgr.hpp>  // cp_mgr(), CPManager::trigger_cp_flush()
+#include <thread>                           // snapshot install: the barrier drain polls
 #include <homestore/logstore/log_store.hpp> // home_log_store, logstore_seq_num_t, log_write_comp_cb_t
 #include <iomgr/iomgr.hpp>                  // iomanager singleton, reactor_regex
 #include <iomgr/timer.hpp>                  // iomgr::schedule_recurring -- the watchdog's RAII timer
@@ -892,6 +893,10 @@ CraftReplDev::~CraftReplDev() {
 // write() which updates state_ under the same lock.
 
 async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, bool is_login) {
+    // A snapshot install drains every op in progress and admits none until it completes (see
+    // begin_snapshot_install()).
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     // Same as fetch_data(): a faulted member answers nothing, so it can't count toward anyone's quorum.
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("get_rs_commit_lsn rejected: partition permanently faulted");
@@ -1392,6 +1397,10 @@ void CraftReplDev::wake_login_waiters() {
 //     craft_client 3.4); until it does, a CRAFT server maps it to the closest one, because the client must retry
 //     rather than treat the member as down.
 async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
+    // A snapshot install drains every op in progress and admits none until it completes (see
+    // begin_snapshot_install()).
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("login rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -1881,6 +1890,11 @@ void CraftReplDev::expire_login_deadline(std::chrono::steady_clock::time_point n
 // Ends the session: proposes InternalLogout, which marks "no active client" on every member at commit (rpcs.md #6,
 // #11). The term is kept (C3), because terms only increase: the next login goes above it.
 async_status CraftReplDev::logout(craft::client_hdr hdr) {
+    // Admitted and drained as a login is (see begin_snapshot_install()), because an installing replica's session is
+    // the one from before its install: STALE_TERM from it would read as "already logged out" while completion may
+    // still admit the snapshot's newer session. OFFLINE instead, and the client retries.
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("logout rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -1944,6 +1958,10 @@ async_status CraftReplDev::logout(craft::client_hdr hdr) {
 
 async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64_t dlsn, uint64_t addr, uint64_t len,
                                                     sisl::sg_list data) {
+    // A snapshot install drains every op in progress and admits none until it completes (see
+    // begin_snapshot_install()).
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     // Checked ahead of recovering_: a faulted partition is permanent, not a "still starting up,
     // try again shortly" condition -- see faulted_'s doc comment.
     if (faulted_.load(std::memory_order_acquire)) {
@@ -1989,6 +2007,21 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         co_return std::unexpected(make_error_condition(std::errc::invalid_argument));
     }
 
+    // A duplicate of a write whose record replaced an install-voided one: the image saying so must be durable before
+    // the duplicate acks (the first write's own save may have failed, or still be running).
+    for (;;) {
+        bool save;
+        {
+            std::lock_guard lock{state_mu_};
+            save = unvoided_unsaved_.contains(dlsn);
+        }
+        if (!save) break;
+        if (auto r = co_await persist_state(); !r) {
+            LOGW("write not acked: dlsn={} is not durably out of the install-voided set: {}", dlsn,
+                 r.error().message());
+            co_return std::unexpected(r.error());
+        }
+    }
     {
         std::lock_guard lock{state_mu_};
         // state_.term is guarded by state_mu_ like the rest of state_ -- read it under the same lock
@@ -2021,6 +2054,12 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         }
         // Idempotent: slot already successfully written — return snapshot without a second write_slot call.
         if (dlsn <= state_.last_append_lsn && !missing_lsns_.contains(dlsn)) {
+            // Its record replaced an install-voided one, and no durable image says so yet (saved above, unless a write
+            // landed it since): not acked, or a restart could void what was acked. Retried.
+            if (unvoided_unsaved_.contains(dlsn)) {
+                LOGW("write not acked: dlsn={} is written, but not durably out of the install-voided set", dlsn);
+                co_return std::unexpected(make_error_condition(std::errc::operation_in_progress));
+            }
             LOGT("write idempotent: dlsn={} already written", dlsn);
             co_return craft::lsn_pair{state_.commit_lsn, state_.last_append_lsn};
         }
@@ -2138,6 +2177,7 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
     bool dropped = false;
     bool voided = false;
     bool kept = false;
+    bool unvoided = false;
     craft::lsn_pair snapshot;
     {
         std::lock_guard lock{state_mu_};
@@ -2149,6 +2189,10 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
             voided = true;
         } else {
             missing_lsns_.erase(dlsn);
+            // Its record replaces one a snapshot install voided: live now, and acked only once the image says so,
+            // or a restart would void it again.
+            unvoided = durable_.install_voided.erase(dlsn) > 0;
+            if (unvoided) unvoided_unsaved_.insert(dlsn);
             // Locally readable ahead of commit() indexing it. Under state_mu_, so an Empty verdict either voids this
             // write above or retires this entry.
             populate_overlay(dlsn, static_cast< lba_t >(addr) / lba_size_, static_cast< uint32_t >(len / lba_size_),
@@ -2170,6 +2214,14 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         // slot's journal record may be reclaimed by now (the verdict lets the commit step over it).
         if (blkid_allocated) co_await free_once_durable(dlsn, blkid);
         co_return std::unexpected(make_error_condition(volume_error::EMPTY_SLOT));
+    }
+    if (unvoided) {
+        if (auto r = co_await persist_state(); !r) {
+            LOGW(
+                "write not acked: dlsn={} replaces an install-voided record, and the image saying so isn't durable: {}",
+                dlsn, r.error().message());
+            co_return std::unexpected(r.error());
+        }
     }
 
     // Best-effort piggyback: advance commit_lsn toward the client's own view of it. Every outcome --
@@ -2363,6 +2415,8 @@ void CraftReplDev::keep_replay_owned(int64_t lsn, std::vector< homestore::blk_id
 }
 
 async_status CraftReplDev::free_blocks(int64_t lsn, std::vector< homestore::blk_id > blocks) {
+    // Before the frees: a snapshot read that sees the epoch unchanged after its block reads read none of these.
+    if (!blocks.empty()) blocks_freed_epoch_.fetch_add(1, std::memory_order_acq_rel);
     for (auto const& blk : blocks) {
         if (auto fr = co_await journal_->free_data(homestore::multi_blk_id{blk}); !fr)
             LOGE("free_data failed reclaiming blk={} lsn={}: {}", blk.to_string(), lsn, fr.error().message());
@@ -2856,6 +2910,18 @@ void CraftReplDev::populate_overlay_from_slot(int64_t lsn, JournalSlot const& sl
 
 async_result< craft::read_result > CraftReplDev::read(craft::client_hdr hdr, int64_t read_lsn, uint64_t addr,
                                                       uint64_t len, sisl::sg_list dest) {
+    // A snapshot install drains every op in progress and admits none until it completes (see
+    // begin_snapshot_install()).
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    // After a snapshot install, reads wait until commit_lsn reaches the gate: below the trailer's W_hi a fuzzy region
+    // may hold a version newer than the read horizon, and up to P this member may have acked writes it dropped.
+    {
+        std::lock_guard lk{state_mu_};
+        if (state_.commit_lsn < read_gate_) {
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_ELIGIBLE));
+        }
+    }
     // Checked ahead of recovering_: a faulted partition is permanent, not a "still starting up,
     // try again shortly" condition -- see faulted_'s doc comment.
     if (faulted_.load(std::memory_order_acquire)) {
@@ -3122,6 +3188,10 @@ async_result< craft::read_result > CraftReplDev::read_impl(int64_t read_lsn, uin
 }
 
 async_result< craft::lsn_pair > CraftReplDev::keep_alive(craft::client_hdr hdr) {
+    // A snapshot install drains every op in progress and admits none until it completes (see
+    // begin_snapshot_install()).
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     // Checked ahead of recovering_: a faulted partition is permanent, not a "still starting up,
     // try again shortly" condition -- see faulted_'s doc comment.
     if (faulted_.load(std::memory_order_acquire)) {
@@ -3358,6 +3428,10 @@ void CraftReplDev::maybe_trigger_periodic_sync() {
 }
 
 async_result< craft::resolution_result > CraftReplDev::request_resolution(craft::client_hdr hdr, int64_t upto) {
+    // A snapshot install drains every op in progress and admits none until it completes (see
+    // begin_snapshot_install()).
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     if (faulted_.load(std::memory_order_acquire)) {
         LOGE("request_resolution rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -3551,6 +3625,10 @@ async_status CraftReplDev::propose_entry([[maybe_unused]] AsyncMutex::Lock const
 // the journal reclaim has dropped (see the classification below).
 
 async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector< int64_t > lsns) {
+    // A snapshot install drains every op in progress and admits none until it completes (see
+    // begin_snapshot_install()).
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     // A faulted partition's slots no longer match the replica set's, so they can't be evidence for anyone's
     // resolution. Failing makes it a non-responder, which only makes other members' rounds more cautious.
     if (faulted_.load(std::memory_order_acquire)) {
@@ -3564,13 +3642,18 @@ async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector<
     {
         std::lock_guard lk{state_mu_};
         for (int64_t lsn : lsns) {
-            if (empty_lsns_.contains(lsn)) {
-                kinds.push_back(SlotKind::Empty);
-            } else if (lsn >= 0 && lsn <= reclaimed_upto_) {
-                // Held here, and reclaimed from the journal since: the batch fails. Omitting the slot would read as
-                // "not held here", which a leader can count toward verdicting a committed slot Empty.
-                LOGW("fetch_data rejected: lsn={} is reclaimed (journal reclaimed up to {})", lsn, reclaimed_upto_);
+            if (lsn >= 0 && lsn <= std::max(reclaimed_upto_, reclaim_target_)) {
+                // Held here, and reclaimed from the journal since (or by the reclaim running): the batch fails.
+                // Omitting the slot would read as "not held here", which a leader can count toward verdicting a
+                // committed slot Empty. Checked before the Empty verdicts, so any answer for a slot shows the journal
+                // floor is below it, as a RetainFrom validation needs (sources_hold_above()); nothing else fetches at
+                // or below the floor, since it is at most every member's commit_lsn. A reclaim's target counts, because
+                // the pin a validation follows doesn't stop a reclaim already running.
+                LOGW("fetch_data rejected: lsn={} is reclaimed (journal reclaimed up to {}, reclaiming to {})", lsn,
+                     reclaimed_upto_, reclaim_target_);
                 co_return std::unexpected(std::make_error_condition(std::errc::result_out_of_range));
+            } else if (empty_lsns_.contains(lsn)) {
+                kinds.push_back(SlotKind::Empty);
             } else if (lsn >= 0 && lsn <= state_.last_append_lsn && !missing_lsns_.contains(lsn)) {
                 kinds.push_back(SlotKind::Present);
             } else {
@@ -3761,7 +3844,7 @@ async_result< int64_t > CraftReplDev::rebuild_overlay() {
         bool dropped;
         {
             std::lock_guard lk{state_mu_};
-            dropped = dropped_by_login_locked(lsn, slot_r->term);
+            dropped = dropped_by_login_locked(lsn, slot_r->term) || voided_by_install_locked(lsn);
             if (dropped) missing_lsns_.insert(lsn);
         }
         if (dropped) continue;
@@ -3793,6 +3876,13 @@ async_result< int64_t > CraftReplDev::rebuild_overlay() {
 void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                                                 std::vector< homestore::multi_blk_id > const& /* blkids */,
                                                 cintrusive< homestore::repl_req_ctx >& ctx) {
+    owner_->commit_calls_begun_.fetch_add(1);
+    commit_entry(lsn, header, key, ctx);
+    owner_->commit_calls_ended_.fetch_add(1);
+}
+
+void CraftReplDev::CraftRaftListener::commit_entry(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
+                                                   cintrusive< homestore::repl_req_ctx >& ctx) {
     auto const invalid = [&ctx] {
         complete_proposal(ctx, std::unexpected(make_error_condition(volume_error::INVALID_ENTRY)));
     };
@@ -3849,6 +3939,28 @@ void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& h
         entry.term = logout->term;
         break;
     }
+    case CraftEntryType::RetainFrom: {
+        // Pinned at pre-commit already (CraftGroupListener::on_pre_commit); again here for a member that had no device
+        // then. Nothing to apply in order.
+        auto const r = parse_retain_from(key);
+        if (!r) {
+            LOGE("on_commit lsn={} RetainFrom key malformed ({} bytes)", lsn, key.size());
+            return invalid();
+        }
+        owner_->pin_retain(r->raft_idx, r->digest, r->w, lsn);
+        complete_proposal(ctx, ok());
+        return;
+    }
+    case CraftEntryType::ReleaseRetain: {
+        auto const r = parse_release_retain(key);
+        if (!r) {
+            LOGE("on_commit lsn={} ReleaseRetain key malformed ({} bytes)", lsn, key.size());
+            return invalid();
+        }
+        owner_->release_retain(r->raft_idx, r->digest, lsn);
+        complete_proposal(ctx, ok());
+        return;
+    }
     default:
         LOGE("on_commit lsn={} unrecognized CraftEntryType={}", lsn, static_cast< uint8_t >(entry.type));
         return invalid();
@@ -3858,13 +3970,19 @@ void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& h
 
 // ─── RAFT apply queue ─────────────────────────────────────────────────────────
 
-void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots) {
+void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots, bool replay) {
     std::optional< std::error_condition > rejected;
     bool start = false;
     std::optional< int64_t > applied_before_restart;
     bool fault_pending = false;
     {
         std::lock_guard lk{apply_mu_};
+        if (replay) {
+            // Off the held list in the section that decides it, so an image taken meanwhile holds it held or decided.
+            // Not at its front: stop_apply() dropped the list and answered its proposer already.
+            if (install_held_.empty() || install_held_.front().entry.lsn != entry.lsn) return;
+            install_held_.pop_front();
+        }
         if (apply_stopped_) {
             rejected = std::make_error_condition(std::errc::operation_canceled);
         } else if (faulted_.load(std::memory_order_acquire)) {
@@ -3872,10 +3990,14 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
             // journal stay as the fault left them, for whoever recovers it by hand. Entries held while a recovery that
             // failed ran end here too.
             rejected = make_error_condition(volume_error::INTERNAL_ERROR);
-        } else if (entry.lsn <= restored_raft_idx_) {
+        } else if (!replay && entry.lsn <= restored_raft_idx_) {
             // Applied before the restart, and its effects restored from the image: applying it again could e.g. free
-            // the blocks of a slot it voided a second time.
+            // the blocks of a slot it voided a second time. Or held when the image was taken, and held (or decided)
+            // again from it: the log replay delivering it once more must not hold it twice. Checked before the hold.
             applied_before_restart = restored_raft_idx_;
+        } else if (holding_for_install_ && !replay) {
+            install_held_.push_back(InstallHeldCommit{.entry = std::move(entry), .empty_slots = empty_slots});
+            return;
         } else {
             // Fences take effect at commit; only I/O waits for the queue. Both session rules below are decided here,
             // in log order, so every replica decides them the same way.
@@ -3915,6 +4037,7 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                            to_free) {
                     // Its verdicts fence write() and its watermark fences pre_resolve_slots() from now on.
                     entry.to_free = std::move(*to_free);
+                    entry.empty_slots = std::move(empty_slots);
                 } else {
                     rejected = to_free.error();
                 }
@@ -4139,6 +4262,10 @@ async_status CraftReplDev::stop_apply() {
         std::lock_guard lk{apply_mu_};
         apply_stopped_ = true;
         dropped.swap(apply_queue_);
+        // And those held behind an install barrier, undecided: none is applied now either.
+        for (auto& h : install_held_)
+            dropped.push_back(std::move(h.entry));
+        install_held_.clear();
         wait = apply_running_;
         if (wait) apply_idle_wanted_ = true;
     }
@@ -4304,10 +4431,13 @@ std::vector< std::string > CraftReplDev::invariant_violations() {
 }
 #endif
 
-void CraftReplDev::CraftRaftListener::on_rollback(int64_t lsn, sisl::blob const& /* header */,
-                                                  sisl::blob const& /* key */,
+void CraftReplDev::CraftRaftListener::on_rollback(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                                                   cintrusive< homestore::repl_req_ctx >& ctx) {
     LOGW("on_rollback lsn={}", lsn);
+    // A RetainFrom pinned at pre-commit and never committed holds nothing.
+    if (craft_entry_type(header) == CraftEntryType::RetainFrom) {
+        if (auto const r = parse_retain_from(key)) owner_->unpin_retain(r->raft_idx, r->digest, lsn);
+    }
     complete_proposal(ctx, std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER)));
 }
 
@@ -4418,10 +4548,32 @@ async_status CraftReplDev::recover() {
 // fence) are in the image too: it applies as is.
 void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
     bool start = false;
+    bool decide_held = false;
     {
         std::lock_guard lk{apply_mu_};
         for (auto const& p : pending) {
             if (p.raft_idx <= restored_raft_idx_) continue; // applied before the restart
+            if (p.held) {
+                // Committed behind an install barrier, undecided: held again, behind the barrier the image restored
+                // (decided when the install completes), or decided below, on the restored state, if the install had
+                // completed. The log replay delivering it again skips it (restored_raft_idx_).
+                restored_raft_idx_ = p.raft_idx;
+                if (std::any_of(install_held_.begin(), install_held_.end(),
+                                [&p](auto const& h) { return h.entry.lsn == p.raft_idx; }))
+                    continue; // held already
+                install_held_.push_back(InstallHeldCommit{.entry = PendingApply{.lsn = p.raft_idx,
+                                                                                .type = p.type,
+                                                                                .rs_commit_lsn = p.rs_commit_lsn,
+                                                                                .client_token = p.client_token,
+                                                                                .term = p.term,
+                                                                                .login_term = p.login_term},
+                                                          .empty_slots = p.empty_slots});
+                if (!holding_for_install_) {
+                    holding_for_install_ = true;
+                    decide_held = true;
+                }
+                continue;
+            }
             {
                 std::lock_guard sl{state_mu_};
                 if (p.type == CraftEntryType::InternalLogin) login_fence_term_ = std::max(login_fence_term_, p.term);
@@ -4435,12 +4587,15 @@ void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
                                                 .rs_commit_lsn = p.rs_commit_lsn,
                                                 .client_token = p.client_token,
                                                 .to_free = p.to_free,
-                                                .term = p.term});
+                                                .term = p.term,
+                                                .login_term = p.login_term,
+                                                .empty_slots = p.empty_slots});
             restored_raft_idx_ = p.raft_idx; // the log replay delivers it too
         }
         start = !apply_queue_.empty() && !apply_paused_ && !std::exchange(apply_running_, true);
     }
     if (start) detail::detach(drain_apply());
+    if (decide_held) release_install_held_commits();
 }
 
 // ─── durable partition state (S8 / SDSTOR-22745) ─────────────────────────────
@@ -4450,7 +4605,11 @@ constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" littl
 // v4 adds the login fence and aborted_upto (S7 / SDSTOR-22910) at the header's end. A v3 image still decodes, with both
 // 0: a partition upgraded mid-life restarts as it was.
 // v5 adds logged_out_term (S7 / SDSTOR-26202) after them. A v4 image decodes with it 0, because no logout existed then.
-constexpr uint32_t k_durable_version = 5;
+// v6 adds the journal floor and the read gate a snapshot install sets, and the count of RetainFrom pins (SDSTOR-26659),
+// after it; the pins follow the pending entries. A v5 or older image decodes with no install (both -1) and no pins,
+// because neither existed then.
+constexpr uint32_t k_durable_version = 6;
+constexpr uint32_t k_durable_version_v5 = 5;
 constexpr uint32_t k_durable_version_v4 = 4;
 constexpr uint32_t k_durable_version_v3 = 3;
 #pragma pack(push, 1)
@@ -4470,11 +4629,27 @@ struct DurableHeaderV4 : DurableHeaderV3 {
     uint64_t fence_term;
     uint64_t aborted_upto;
 };
-struct DurableHeader : DurableHeaderV4 {
+struct DurableHeaderV5 : DurableHeaderV4 {
     uint64_t logged_out_term;
 };
+struct DurableHeader : DurableHeaderV5 {
+    int64_t journal_floor;
+    int64_t read_gate;
+    int64_t install_p;
+    int64_t install_gate_floor;
+    uint32_t n_voided;
+    uint32_t n_pins;
+};
 static_assert(sizeof(DurableHeaderV4) == sizeof(DurableHeaderV3) + 2 * sizeof(uint64_t), "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV4) + sizeof(uint64_t), "the image header is packed");
+static_assert(sizeof(DurableHeaderV5) == sizeof(DurableHeaderV4) + sizeof(uint64_t), "the image header is packed");
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV5) + 4 * sizeof(int64_t) + 2 * sizeof(uint32_t),
+              "the image header is packed");
+struct PinRecord {
+    int64_t raft_idx;
+    uint32_t digest;
+    int64_t w;
+    int64_t entry;
+};
 struct LoginRecord {
     uint64_t term;
     int64_t rs_commit_lsn;
@@ -4486,6 +4661,13 @@ struct PendingRecord { // followed by n_free int64_t: CraftPendingEntry::to_free
     uint64_t client_token;
     uint64_t term;
     uint32_t n_free;
+};
+// v6: followed by n_free int64_t, then n_verdicts int64_t: CraftPendingEntry::empty_slots. login_term and held
+// (CraftPendingEntry) were added to v6 before any release wrote it, so v6 has one record layout.
+struct PendingRecordV6 : PendingRecord {
+    uint32_t n_verdicts;
+    uint64_t login_term;
+    uint8_t held;
 };
 #pragma pack(pop)
 } // namespace
@@ -4499,7 +4681,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
                    s.logins.size(), s.pending.size());
     size_t frees = 0;
     for (auto const& p : s.pending)
-        frees += p.to_free.size();
+        frees += p.to_free.size() + p.empty_slots.size();
     DurableHeader h;
     static_cast< DurableHeaderV3& >(h) = DurableHeaderV3{k_durable_magic,
                                                          k_durable_version,
@@ -4514,9 +4696,16 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.fence_term = s.fence_term;
     h.aborted_upto = s.aborted_upto;
     h.logged_out_term = s.logged_out_term;
+    h.journal_floor = s.journal_floor;
+    h.read_gate = s.read_gate;
+    h.install_p = s.install_p;
+    h.install_gate_floor = s.install_gate_floor;
+    h.n_voided = static_cast< uint32_t >(s.install_voided.size());
+    h.n_pins = static_cast< uint32_t >(s.retain_pins.size());
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
-                               s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecord) +
-                               frees * sizeof(int64_t));
+                               s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecordV6) +
+                               frees * sizeof(int64_t) + s.retain_pins.size() * sizeof(PinRecord) +
+                               s.install_voided.size() * sizeof(int64_t));
     std::memcpy(out.data(), &h, sizeof(h));
     size_t off = sizeof(h);
     for (int64_t lsn : s.empty_lsns) {
@@ -4529,18 +4718,33 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
         off += sizeof(r);
     }
     for (auto const& p : s.pending) {
-        PendingRecord const r{.raft_idx = p.raft_idx,
-                              .type = static_cast< uint8_t >(p.type),
-                              .rs_commit_lsn = p.rs_commit_lsn,
-                              .client_token = p.client_token,
-                              .term = p.term,
-                              .n_free = static_cast< uint32_t >(p.to_free.size())};
+        PendingRecordV6 r;
+        static_cast< PendingRecord& >(r) = PendingRecord{.raft_idx = p.raft_idx,
+                                                         .type = static_cast< uint8_t >(p.type),
+                                                         .rs_commit_lsn = p.rs_commit_lsn,
+                                                         .client_token = p.client_token,
+                                                         .term = p.term,
+                                                         .n_free = static_cast< uint32_t >(p.to_free.size())};
+        r.n_verdicts = static_cast< uint32_t >(p.empty_slots.size());
+        r.login_term = p.login_term;
+        r.held = p.held ? 1 : 0;
         std::memcpy(out.data() + off, &r, sizeof(r));
         off += sizeof(r);
-        for (int64_t lsn : p.to_free) {
-            std::memcpy(out.data() + off, &lsn, sizeof(lsn));
-            off += sizeof(lsn);
+        for (auto const* v : {&p.to_free, &p.empty_slots}) {
+            for (int64_t lsn : *v) {
+                std::memcpy(out.data() + off, &lsn, sizeof(lsn));
+                off += sizeof(lsn);
+            }
         }
+    }
+    for (auto const& pin : s.retain_pins) {
+        PinRecord const r{.raft_idx = pin.raft_idx, .digest = pin.digest, .w = pin.w, .entry = pin.entry};
+        std::memcpy(out.data() + off, &r, sizeof(r));
+        off += sizeof(r);
+    }
+    for (int64_t lsn : s.install_voided) {
+        std::memcpy(out.data() + off, &lsn, sizeof(lsn));
+        off += sizeof(lsn);
     }
     return out;
 }
@@ -4550,20 +4754,26 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     DurableHeader h{};
     std::memcpy(static_cast< DurableHeaderV3* >(&h), buf, sizeof(DurableHeaderV3));
     if (h.magic != k_durable_magic) return std::nullopt;
+    h.journal_floor = -1; // no install ever: the log store's floor alone, no read gate, nothing voided
+    h.read_gate = -1;
+    h.install_p = -1;
+    h.install_gate_floor = -1;
+    h.n_voided = 0;
+    h.n_pins = 0;
     size_t hsize;
     if (h.version == k_durable_version) {
-        if (len < sizeof(DurableHeader)) return std::nullopt;
-        std::memcpy(&h, buf, sizeof(h));
         hsize = sizeof(DurableHeader);
+    } else if (h.version == k_durable_version_v5) {
+        hsize = sizeof(DurableHeaderV5); // no snapshot install
     } else if (h.version == k_durable_version_v4) {
-        if (len < sizeof(DurableHeaderV4)) return std::nullopt;
-        std::memcpy(static_cast< DurableHeaderV4* >(&h), buf, sizeof(DurableHeaderV4));
         hsize = sizeof(DurableHeaderV4); // no logout
     } else if (h.version == k_durable_version_v3) {
         hsize = sizeof(DurableHeaderV3); // no fence, nothing aborted
     } else {
         return std::nullopt;
     }
+    if (len < hsize) return std::nullopt;
+    std::memcpy(&h, buf, hsize);
     // The pending records are of variable size: checked one by one below, and that they end the image exactly.
     if ((len - hsize) / sizeof(int64_t) < h.n_empty) return std::nullopt;
     CraftDurableState s{.term = h.term,
@@ -4573,7 +4783,11 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                         .sync_watermark = h.sync_watermark,
                         .fence_term = h.fence_term,
                         .aborted_upto = h.aborted_upto,
-                        .logged_out_term = h.logged_out_term};
+                        .logged_out_term = h.logged_out_term,
+                        .journal_floor = h.journal_floor,
+                        .read_gate = h.read_gate,
+                        .install_p = h.install_p,
+                        .install_gate_floor = h.install_gate_floor};
     int64_t prev = -1;
     for (uint32_t i = 0; i < h.n_empty; ++i) {
         int64_t lsn;
@@ -4594,27 +4808,57 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         s.logins.emplace_hint(s.logins.end(), r.term, r.rs_commit_lsn);
     }
     int64_t prev_idx = -1;
+    bool seen_held = false;
+    // A v6 record also counts its verdicts, and says whether it is held.
+    size_t const rsize = h.version == k_durable_version ? sizeof(PendingRecordV6) : sizeof(PendingRecord);
     for (uint32_t i = 0; i < h.n_pending; ++i) {
-        PendingRecord r;
-        if (len - off < sizeof(r)) return std::nullopt;
-        std::memcpy(&r, buf + off, sizeof(r));
-        off += sizeof(r);
+        PendingRecordV6 r{};
+        if (len - off < rsize) return std::nullopt;
+        std::memcpy(&r, buf + off, rsize);
+        off += rsize;
         auto const type = static_cast< CraftEntryType >(r.type);
         if (r.raft_idx <= prev_idx) return std::nullopt; // strictly ascending
         if (type != CraftEntryType::SyncRSCommitLSN && type != CraftEntryType::InternalLogin &&
             type != CraftEntryType::LoginAborted && type != CraftEntryType::InternalLogout)
             return std::nullopt;
         if ((len - off) / sizeof(int64_t) < r.n_free) return std::nullopt;
+        // A held entry is undecided, so it frees nothing yet; and it committed behind the barrier, after every entry
+        // decided before it: once one is held, the rest are.
+        if (r.held > 1 || (r.held && r.n_free != 0) || (seen_held && !r.held)) return std::nullopt;
+        seen_held = seen_held || r.held;
         CraftPendingEntry p{.raft_idx = r.raft_idx,
                             .type = type,
                             .rs_commit_lsn = r.rs_commit_lsn,
                             .client_token = r.client_token,
-                            .term = r.term};
+                            .term = r.term,
+                            .login_term = r.login_term,
+                            .held = r.held != 0};
         p.to_free.resize(r.n_free);
         std::memcpy(p.to_free.data(), buf + off, r.n_free * sizeof(int64_t));
         off += r.n_free * sizeof(int64_t);
+        if ((len - off) / sizeof(int64_t) < r.n_verdicts) return std::nullopt;
+        p.empty_slots.resize(r.n_verdicts);
+        std::memcpy(p.empty_slots.data(), buf + off, r.n_verdicts * sizeof(int64_t));
+        off += r.n_verdicts * sizeof(int64_t);
         s.pending.push_back(std::move(p));
         prev_idx = r.raft_idx;
+    }
+    if ((len - off) / sizeof(PinRecord) < h.n_pins) return std::nullopt;
+    for (uint32_t i = 0; i < h.n_pins; ++i) {
+        PinRecord r;
+        std::memcpy(&r, buf + off, sizeof(r));
+        off += sizeof(r);
+        s.retain_pins.push_back(CraftRetainPin{.raft_idx = r.raft_idx, .digest = r.digest, .w = r.w, .entry = r.entry});
+    }
+    if ((len - off) / sizeof(int64_t) < h.n_voided) return std::nullopt;
+    prev = -1;
+    for (uint32_t i = 0; i < h.n_voided; ++i) {
+        int64_t lsn;
+        std::memcpy(&lsn, buf + off, sizeof(lsn));
+        off += sizeof(lsn);
+        if (lsn <= prev) return std::nullopt; // strictly ascending, and not negative
+        s.install_voided.insert(s.install_voided.end(), lsn);
+        prev = lsn;
     }
     if (off != len) return std::nullopt;
     // A logout ends a committed session: the applied one, or a login in the history that hasn't applied yet.
@@ -4771,6 +5015,10 @@ async_status CraftReplDev::run_persist() {
             if (applying_) image.pending.push_back(*applying_);
             for (auto const& e : apply_queue_)
                 image.pending.push_back(e.as_pending());
+            // Committed behind the install barrier, after every queued entry: HomeStore's log replay skips what a
+            // checkpoint covers, so they go in the image, undecided.
+            for (auto const& h : install_held_)
+                image.pending.push_back(h.as_pending());
         }
         // An escaping exception would end the writer with persist_running_ still set: no persist would complete again.
         status r;
@@ -4793,6 +5041,7 @@ async_status CraftReplDev::run_persist() {
         bool frontier_persisted = false;
         if (r) {
             std::lock_guard lk{state_mu_};
+            std::erase_if(unvoided_unsaved_, [&image](int64_t l) { return !image.install_voided.contains(l); });
             if (image.durable_commit_lsn > persisted_durable_commit_) {
                 persisted_durable_commit_ = image.durable_commit_lsn;
                 frontier_persisted = true;
@@ -4846,8 +5095,34 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         missing_lsns_.clear(); // rebuild_overlay() marks every slot above commit_lsn that the journal doesn't hold
         replay_upto_ = std::max(*tail, d.durable_commit_lsn);
         last_checkpoint_lsn_ = d.durable_commit_lsn;
-        reclaimed_upto_ = journal_->reclaimed_upto();
+        reclaimed_upto_ = std::max(journal_->reclaimed_upto(), d.journal_floor);
         persisted_durable_commit_ = d.durable_commit_lsn;
+        read_gate_ = d.read_gate;
+        // A voided dLSN at or below the durable commit is one recovery doesn't read.
+        durable_.install_voided.erase(durable_.install_voided.begin(),
+                                      durable_.install_voided.upper_bound(d.durable_commit_lsn));
+        retain_pins_.clear();
+        for (auto const& pin : d.retain_pins)
+            retain_pins_[{pin.raft_idx, pin.digest}] =
+                RetainPinState{.w = pin.w, .since = std::chrono::steady_clock::now(), .entry = pin.entry};
+    }
+    if (d.read_gate == k_install_in_progress) {
+        // A snapshot install was in progress: the journal and the index are partly replaced, so the partition takes
+        // no op until the install (the snapshot nuraft sends again) completes.
+        installing_.store(true);
+        {
+            // The barrier as begin_snapshot_install() raised it: no pending entry may apply into the partly replaced
+            // index or journal (requeue_pending() starts nothing while paused), and no catch-up runs.
+            std::lock_guard al{apply_mu_};
+            apply_paused_ = true;
+            holding_for_install_ = true;
+        }
+        {
+            std::lock_guard lk{state_mu_};
+            catch_up_held_ = true;
+            install_barrier_durable_ = true; // read from the image
+        }
+        LOGW("restore_state: a snapshot install was in progress: the partition stays offline until it completes");
     }
     {
         std::lock_guard lk{apply_mu_};
@@ -4865,14 +5140,18 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
 // Without a state store nothing is persisted, so the persisted frontier stays -1 and nothing is ever reclaimed: the
 // journal is then the only copy.
 int64_t CraftReplDev::reclaim_floor_locked() const {
-    auto const floor = std::min(persisted_durable_commit_, state_.all_committed_lsn);
+    auto floor = std::min(persisted_durable_commit_, state_.all_committed_lsn);
+    for (auto const& [_, pin] : retain_pins_)
+        floor = std::min(floor, pin.w); // a snapshot receiver replays every slot above W from the journals
     return awaiting_free_.empty() ? floor : std::min(floor, *awaiting_free_.begin() - 1);
 }
 
 void CraftReplDev::request_reclaim() {
     {
         std::lock_guard lk{state_mu_};
-        if (reclaim_running_ || reclaim_unsupported_ || reclaim_stopped_ || reclaim_floor_locked() <= reclaimed_upto_)
+        prune_retain_pins_locked();
+        if (reclaim_running_ || reclaim_unsupported_ || reclaim_stopped_ || reclaim_floor_locked() <= reclaimed_upto_ ||
+            installing_.load())
             return;
         reclaim_running_ = true;
     }
@@ -4892,9 +5171,11 @@ async_status CraftReplDev::run_reclaim() {
             // A faulted partition's journal stays as the fault left it, a runner already going included.
             if (reclaim_stopped_ || faulted_.load(std::memory_order_acquire) || floor <= reclaimed_upto_) {
                 reclaim_running_ = false;
+                reclaim_target_ = reclaimed_upto_;
                 idle = std::exchange(reclaim_idle_, nullptr);
                 break;
             }
+            reclaim_target_ = floor;
         }
         // An escaping exception would end the runner with reclaim_running_ still set: no reclaim would run again.
         status r;
@@ -4912,6 +5193,7 @@ async_status CraftReplDev::run_reclaim() {
                 LOGE("journal reclaim to {} failed: {} -- tried again on the next trigger", floor, r.error().message());
             }
             reclaim_running_ = false;
+            reclaim_target_ = reclaimed_upto_;
             idle = std::exchange(reclaim_idle_, nullptr);
             ended = r;
             break;
@@ -5198,6 +5480,9 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
                 voided = true;
             } else {
                 missing_lsns_.erase(slot->lsn);
+                // Live over an install-voided record. Persisted with the next image; a restart before that only
+                // fetches it again.
+                if (durable_.install_voided.erase(slot->lsn) > 0) unvoided_unsaved_.insert(slot->lsn);
                 // Record a slot filled above the frontier the way write() does (C2a).
                 for (int64_t gap = state_.last_append_lsn + 1; gap < slot->lsn; ++gap)
                     if (!empty_lsns_.contains(gap)) missing_lsns_.insert(gap);
@@ -5381,7 +5666,8 @@ void CraftReplDev::request_catch_up(int64_t target) {
         catch_up_target_ = std::max(catch_up_target_, target);
         // An active runner takes the raised target before it stops, and a pending retry starts with it. A Sync doesn't
         // cut a backoff short, because Syncs keep committing while a peer is down.
-        if (catch_up_stopped_ || catch_up_running_ || catch_up_retry_at_ || faulted_.load(std::memory_order_acquire))
+        if (catch_up_stopped_ || catch_up_held_ || catch_up_running_ || catch_up_retry_at_ ||
+            faulted_.load(std::memory_order_acquire))
             return;
         // Nothing to fetch and no indexing a runner gave up on: nothing to do.
         if ((missing_lsns_.empty() || *missing_lsns_.begin() > catch_up_target_) && !catch_up_index_pending_) return;
@@ -5445,7 +5731,9 @@ void CraftReplDev::abandon_catch_up_run() {
 void CraftReplDev::retry_catch_up(std::chrono::steady_clock::time_point now) {
     {
         std::lock_guard lk{state_mu_};
-        if (catch_up_stopped_ || catch_up_running_ || !catch_up_retry_at_ || now < *catch_up_retry_at_) return;
+        if (catch_up_stopped_ || catch_up_held_ || catch_up_running_ || !catch_up_retry_at_ ||
+            now < *catch_up_retry_at_)
+            return;
         catch_up_retry_at_.reset();
         catch_up_running_ = true;
     }
@@ -5490,7 +5778,7 @@ async_status CraftReplDev::run_catch_up() {
             std::lock_guard lk{state_mu_};
             target = catch_up_target_;
             reclaimed_before = catch_up_reclaimed_below_;
-            bool const stop = catch_up_stopped_ || faulted_.load(std::memory_order_acquire);
+            bool const stop = catch_up_stopped_ || catch_up_held_ || faulted_.load(std::memory_order_acquire);
             bool below_floor = false;
             if (!stop) {
                 for (int64_t lsn : missing_lsns_) {
@@ -5562,7 +5850,8 @@ async_status CraftReplDev::run_catch_up() {
         }
 
         std::lock_guard lk{state_mu_};
-        if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) continue; // ends at the top
+        if (catch_up_stopped_ || catch_up_held_ || faulted_.load(std::memory_order_acquire))
+            continue; // ends at the top
         if (resolved > 0) {
             // Progress: go again straight away for whatever is left, with a fresh budget.
             catch_up_failed_passes_ = 0;
@@ -5628,7 +5917,7 @@ async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > range
                 // Checked before every request, because a stop must not wait for the rest of a large gap, and a
                 // faulted partition journals nothing more.
                 std::lock_guard lk{state_mu_};
-                if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
+                if (catch_up_stopped_ || catch_up_held_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
             }
             auto r = co_await peer_fetcher_->fetch_range(batch, max_bytes, peer_fetch_timeout_ms_);
             if (!r) {
@@ -5661,7 +5950,8 @@ async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > range
                     // Checked before each install, because a batch can be thousands of slots, each a journal write,
                     // and a stop must not wait for all of them. An install already started finishes.
                     std::lock_guard lk{state_mu_};
-                    if (catch_up_stopped_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
+                    if (catch_up_stopped_ || catch_up_held_ || faulted_.load(std::memory_order_acquire))
+                        co_return resolved;
                 }
                 // An install that throws faults the partition, rather than counting as a failed fetch to retry,
                 // because it may have stopped after submitting its journal write or publishing part of the slot's
@@ -5797,6 +6087,7 @@ async_result< bool > CraftReplDev::install_fetched_slot(JournalSlot& slot) {
             voided = empty_lsns_.contains(slot.lsn);
             if (!voided) {
                 missing_lsns_.erase(slot.lsn);
+                if (durable_.install_voided.erase(slot.lsn) > 0) unvoided_unsaved_.insert(slot.lsn); // as above
                 populate_overlay_from_slot(slot.lsn, slot, blkid);
             }
         }
@@ -5873,6 +6164,743 @@ async_status CraftReplDev::apply_internal_login(uint64_t client_token, uint64_t 
     client_commit_lsn_ = -1; // a new session starts with no confirmed prefix of its own
     LOGD("apply_internal_login client_token={} term={}", client_token, term);
     co_return ok();
+}
+
+// ─── snapshot (resync.md 4.9) ────────────────────────────────────────────────
+
+craft_snapshot::control_tuple CraftReplDev::capture_snapshot_tuple() {
+    craft_snapshot::control_tuple t;
+    std::lock_guard al{apply_mu_}; // lock order: apply_mu_ before state_mu_ (as enqueue_apply)
+    std::lock_guard sl{state_mu_};
+    t.session_term = state_.term;
+    t.client_token = state_.client_token;
+    // A login committed at or below L but not applied yet: its session is L's.
+    // The rule apply_internal_login() applies: only a strictly newer term replaces the session, and one a logout ended
+    // has no client.
+    auto const take_login = [this, &t](CraftEntryType type, uint64_t term, uint64_t token) {
+        if (type != CraftEntryType::InternalLogin || term <= t.session_term) return;
+        t.session_term = term;
+        t.client_token = logged_out_at_locked(term) ? 0 : token;
+    };
+    if (applying_) take_login(applying_->type, applying_->term, applying_->client_token);
+    for (auto const& e : apply_queue_)
+        take_login(e.type, e.term, e.client_token);
+    // aborted_upto and the logins change at commit, so they are L's. The fence also rises with a login's poll, ahead of
+    // its entry: one raised after L is for a login whose outcome follows L in the log, which the receiver applies, so
+    // carrying it only quiesces the old session's writes there as it does here (resync.md 4.6 I8).
+    t.fence_term = fence_term_;
+    t.aborted_upto = aborted_upto_;
+    t.logged_out_term = logged_out_term_;
+    t.logins.assign(login_rs_.begin(), login_rs_.end());
+    t.data_watermark = state_.commit_lsn;
+    t.sync_watermark = std::max(applied_sync_lsn_, state_.commit_lsn);
+    // Every verdict, those at or below W too: a receiver that missed the Syncs that made them answers a late write to
+    // one as EMPTY_SLOT, as this member does, and not as already written.
+    auto const upto = std::max(t.data_watermark, t.sync_watermark);
+    for (int64_t lsn : empty_lsns_)
+        if (lsn <= upto) t.empty_lsns.push_back(lsn);
+    std::sort(t.empty_lsns.begin(), t.empty_lsns.end());
+    return t;
+}
+
+namespace {
+// The real snapshot_source: the partition's own index and blocks. Its calls block on the device's coroutines, which
+// is safe off a reactor, where nuraft reads snapshot objects.
+class CraftReplDevSnapshotSource : public craft_snapshot::snapshot_source {
+public:
+    CraftReplDevSnapshotSource(shared< CraftReplDev > dev, uint64_t total_lbas) :
+            dev_{std::move(dev)}, total_lbas_{total_lbas} {}
+
+    uint32_t lba_size() const override { return dev_->lba_size(); }
+    uint64_t total_lbas() const override { return total_lbas_; }
+    int64_t last_append_lsn() const override { return dev_->snapshot_last_append_lsn(); }
+    std::optional< std::vector< craft_snapshot::index_entry > > read_index(lba_t start, lba_t end) override {
+        return dev_->snapshot_read_index(start, end);
+    }
+    bool read_blocks(homestore::blk_id const& blocks, uint8_t* buf) override {
+        return dev_->snapshot_read_blocks(blocks, buf);
+    }
+    uint64_t free_epoch() const override { return dev_->blocks_freed_epoch(); }
+
+private:
+    shared< CraftReplDev > dev_;
+    uint64_t total_lbas_;
+};
+} // namespace
+
+unique< craft_snapshot::snapshot_source > CraftReplDev::make_snapshot_source(shared< CraftReplDev > dev,
+                                                                             uint64_t total_lbas) {
+    return std::make_unique< CraftReplDevSnapshotSource >(std::move(dev), total_lbas);
+}
+
+int64_t CraftReplDev::snapshot_last_append_lsn() const {
+    std::lock_guard lk{state_mu_};
+    // A gate an install left unreached bounds data this replica holds above its tail (fuzzy regions), so a snapshot
+    // served from here bounds its receiver's reads by it too.
+    auto const gate = read_gate_ != k_install_in_progress ? read_gate_ : int64_t{-1};
+    return std::max(state_.last_append_lsn, gate);
+}
+
+std::optional< std::vector< craft_snapshot::index_entry > > CraftReplDev::snapshot_read_index(lba_t start, lba_t end) {
+    if (!indx_tbl_) return std::nullopt;
+    std::vector< craft_snapshot::index_entry > out;
+    if (start >= end) return out;
+    index_kv_list_t kvs;
+    if (auto r = indx_tbl_->read_from_index(start, end - 1, kvs); !r) { // the index range is inclusive
+        LOGW("snapshot: index read [{}, {}) failed: {}", start, end, r.error().message());
+        return std::nullopt;
+    }
+    out.reserve(kvs.size());
+    for (auto const& [k, v] : kvs)
+        out.push_back(craft_snapshot::index_entry{.lba = k.lba(), .blkid = v.blkid(), .csum = v.checksum()});
+    return out;
+}
+
+bool CraftReplDev::snapshot_read_blocks(homestore::blk_id const& blocks, uint8_t* buf) {
+    // HomeStore reads into an aligned buffer only; the reader's isn't.
+    auto const size = static_cast< uint32_t >(blocks.blk_count()) * lba_size_;
+    sisl::io_blob_safe aligned{size, 512};
+    sisl::sg_list sg;
+    sg.size = size;
+    sg.iovs.push_back(iovec{aligned.bytes(), size});
+    homestore::multi_blk_id const run{blocks.blk_num(), blocks.blk_count(), blocks.chunk_num()};
+    if (auto r = detail::sync_get(journal_->read_data(run, sg)); !r) {
+        LOGW("snapshot: block read {} failed: {}", run.to_string(), r.error().message());
+        return false;
+    }
+    std::memcpy(buf, aligned.cbytes(), size);
+    return true;
+}
+
+// ─── snapshot install, the receiver's side (resync.md 4.9) ──────────────────
+
+shared< void > CraftReplDev::admit_snapshot_read() {
+    active_ops_.fetch_add(1);
+    if (installing_.load()) {
+        active_ops_.fetch_sub(1);
+        return nullptr;
+    }
+    // The caller holds the device (the transfer's source does) for as long as it holds this.
+    return shared< void >(this, [](CraftReplDev* dev) { dev->active_ops_.fetch_sub(1); });
+}
+
+bool CraftReplDev::snapshot_drained() {
+    if (active_ops_.load() != 0) return false;
+    {
+        std::lock_guard lk{state_mu_};
+        if (catch_up_running_) return false; // ends at its next check, held by begin_snapshot_install()
+    }
+    {
+        std::lock_guard lk{apply_mu_};
+        if (apply_running_) return false;
+    }
+    if (commit_mu_.locked()) return false; // a commit run
+    std::lock_guard lk{state_mu_};
+    return !reclaim_running_ && checkpoints_running_ == 0;
+}
+
+void CraftReplDev::hold_new_replica_for_install() {
+    if (installing_.exchange(true)) return;
+    {
+        std::lock_guard lk{apply_mu_};
+        apply_paused_ = true;
+        holding_for_install_ = true;
+    }
+    std::lock_guard lk{state_mu_};
+    catch_up_held_ = true;
+    install_barrier_durable_ = false; // begin_snapshot_install() drains, then saves it
+    LOGI("snapshot install: barrier up on a new replica, saved when the install begins");
+}
+
+result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds timeout) {
+    if (installing_.exchange(true)) {
+        bool durable;
+        int64_t p;
+        {
+            std::lock_guard lk{state_mu_};
+            catch_up_held_ = true; // a restart found one in progress: no runner started since (see restore_state())
+            durable = install_barrier_durable_;
+            // Already up: a transfer restarted, or a restart found one in progress. P is the one saved with the
+            // barrier, because a restart trimmed the tail to the durable commit since.
+            p = durable_.install_p >= 0 ? durable_.install_p : state_.last_append_lsn;
+        }
+        // The barrier's save failed when it went up, or it went up in memory on a new replica
+        // (hold_new_replica_for_install()): nothing may be replaced or freed before it is durable. And not before what
+        // was admitted before it ends: on a new replica held at a restart, recover() may have started applies.
+        if (!durable) {
+            auto const deadline = std::chrono::steady_clock::now() + timeout;
+            while (!snapshot_drained()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    LOGW("snapshot install: the partition didn't drain within {}ms; barrier kept, not yet saved",
+                         timeout.count());
+                    return std::unexpected(make_error_condition(std::errc::timed_out));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            {
+                std::lock_guard lk{state_mu_};
+                if (durable_.read_gate != k_install_in_progress) {
+                    // A new replica's: nothing above its commit to void, and P is its tail now.
+                    durable_.read_gate = k_install_in_progress;
+                    durable_.install_p = p = state_.last_append_lsn;
+                }
+            }
+            if (auto r = detail::sync_get(persist_state()); !r) {
+                LOGE("snapshot install: persisting the barrier failed again: {}", r.error().message());
+                return std::unexpected(r.error());
+            }
+            std::lock_guard lk{state_mu_};
+            install_barrier_durable_ = true;
+        }
+        return p;
+    }
+    {
+        std::lock_guard lk{apply_mu_};
+        apply_paused_ = true; // nuraft delivers nothing during an install; what is queued waits
+        holding_for_install_ = true;
+    }
+    {
+        // The catch-up runner fills slots off the apply queue (request_catch_up()), so pausing the queue doesn't stop
+        // it: held, it starts no pass and installs no fetched slot into a journal the install is replacing.
+        std::lock_guard lk{state_mu_};
+        catch_up_held_ = true;
+    }
+    // Wait out what was admitted before the barrier: client and peer ops, the commit runner, the entry being applied
+    // (its catch-up included), a reclaim round and checkpoint rounds.
+    auto const deadline = std::chrono::steady_clock::now() + timeout;
+    auto const lower = [this](std::error_condition e) -> result< int64_t > {
+        {
+            std::lock_guard lk{apply_mu_};
+            apply_paused_ = false;
+        }
+        installing_.store(false);
+        release_install_held_commits(); // decided on the state the barrier kept
+        resume_apply_if_queued();
+        release_catch_up_hold(false);
+        return std::unexpected(e);
+    };
+    while (!snapshot_drained()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            LOGW("snapshot install: the partition didn't drain within {}ms; barrier lowered", timeout.count());
+            return lower(make_error_condition(std::errc::timed_out));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    // This member's own commits up to commit_lsn may be newer than its last checkpoint. Checkpointed now, the durable
+    // commit frontier moves to commit_lsn, so a restart from here on reads no journal record at or below it: the
+    // install may free the blocks of the index entries it replaces, which those records reference too.
+    if (auto r = checkpoint_for_install(); !r) {
+        LOGW("snapshot install: the checkpoint before the barrier failed; barrier lowered");
+        return lower(r.error());
+    }
+    int64_t p, own_commit;
+    {
+        std::lock_guard lk{state_mu_};
+        p = state_.last_append_lsn;
+        own_commit = state_.commit_lsn;
+        durable_.read_gate = k_install_in_progress;
+        durable_.install_p = p;
+        // A gate an earlier install left unreached stays: its regions may hold data up to it (read_gate_ holds the
+        // gate in force until this install completes; a restart reads the floor saved here).
+        if (read_gate_ >= 0 && read_gate_ != k_install_in_progress) {
+            durable_.install_gate_floor = std::max(durable_.install_gate_floor, read_gate_);
+        }
+        durable_.durable_commit_lsn = std::max(durable_.durable_commit_lsn, own_commit);
+        // Every record above it is dropped by the install (its blocks freed by truncate()), and a restart must not
+        // read one as live: voided before anything is freed. A missing slot has no record of its own here (one a
+        // login dropped is the login history's), so it is left out.
+        for (int64_t l = own_commit + 1; l <= p; ++l)
+            if (!missing_lsns_.contains(l)) durable_.install_voided.insert(l);
+    }
+    // Durable before any range is replaced or block freed: a restart from here on comes back behind the barrier.
+    if (auto r = detail::sync_get(persist_state()); !r) {
+        LOGE("snapshot install: persisting the barrier failed: {}", r.error().message());
+        return std::unexpected(r.error());
+    }
+    {
+        std::lock_guard lk{state_mu_};
+        install_barrier_durable_ = true;
+        persisted_durable_commit_ = std::max(persisted_durable_commit_, own_commit);
+        last_checkpoint_lsn_ = std::max(last_checkpoint_lsn_, own_commit);
+    }
+    LOGI("snapshot install: barrier up, P={}", p);
+    return p;
+}
+
+status CraftReplDev::install_snapshot_batch(craft_snapshot::region_batch const& b) {
+    if (!indx_tbl_) return std::unexpected(make_error_condition(std::errc::not_supported));
+    if (!installing_.load()) return std::unexpected(make_error_condition(std::errc::operation_not_permitted));
+    if (b.lba_size != lba_size_ || b.data.size() != b.lbas.size() * lba_size_) {
+        return std::unexpected(make_error_condition(std::errc::invalid_argument));
+    }
+    for (size_t i = 0; i < b.lbas.size(); ++i) {
+        if (crc16_t10dif(k_craft_crc16_seed, b.data.data() + i * lba_size_, lba_size_) != b.lbas[i].csum) {
+            LOGW("snapshot install: lba {} of region {} batch {} fails its checksum", b.lbas[i].lba, b.region, b.batch);
+            return std::unexpected(make_error_condition(volume_error::CRC_MISMATCH));
+        }
+    }
+    // The range becomes exactly the batch: its old mappings go first (a resend, a resume or a new leader replaces
+    // whatever an earlier attempt installed).
+    std::vector< homestore::blk_id > replaced;
+    if (b.end > b.start) {
+        if (auto r = indx_tbl_->delete_lba_range(b.start, b.end - 1, replaced); !r) {
+            return std::unexpected(make_error_condition(volume_error::INDEX_ERROR));
+        }
+    }
+    {
+        std::lock_guard lk{state_mu_};
+        snapshot_frees_.insert(snapshot_frees_.end(), replaced.begin(), replaced.end());
+    }
+    for (size_t i = 0; i < b.lbas.size();) {
+        size_t j = i + 1;
+        while (j < b.lbas.size() && b.lbas[j].lba == b.lbas[j - 1].lba + 1)
+            ++j;
+        auto const n = static_cast< uint32_t >(j - i);
+        sisl::io_blob_safe buf{n * lba_size_, 512}; // HomeStore writes from an aligned buffer only
+        std::memcpy(buf.bytes(), b.data.data() + i * lba_size_, static_cast< size_t >(n) * lba_size_);
+        sisl::sg_list sg{.size = static_cast< uint64_t >(n) * lba_size_, .iovs = {iovec{buf.bytes(), buf.size()}}};
+        auto bid = detail::sync_get(journal_->alloc_write_data(sg, static_cast< lba_count_t >(n)));
+        if (!bid) {
+            LOGW("snapshot install: writing lbas [{}, {}) failed: {}", b.lbas[i].lba, b.lbas[i].lba + n,
+                 bid.error().message());
+            return std::unexpected(bid.error());
+        }
+        if (auto r = journal_->commit_data(*bid, false); !r) return std::unexpected(r.error());
+        std::unordered_map< lba_t, BlockInfo > blocks;
+        lba_t lba = b.lbas[i].lba;
+        size_t k = i;
+        auto pieces = bid->iterate();
+        while (auto piece = pieces.next()) {
+            for (homestore::blk_count_t c = 0; c < piece->blk_count(); ++c, ++lba, ++k) {
+                homestore::blk_id const one{static_cast< homestore::blk_num_t >(piece->blk_num() + c), 1,
+                                            piece->chunk_num()};
+                blocks.emplace(lba, BlockInfo{one, homestore::blk_id{}, b.lbas[k].csum});
+            }
+        }
+        if (auto r = indx_tbl_->write_to_index(b.lbas[i].lba, b.lbas[i].lba + n - 1, blocks); !r) {
+            return std::unexpected(make_error_condition(volume_error::INDEX_ERROR));
+        }
+        i = j;
+    }
+    return ok();
+}
+
+void CraftReplDev::release_snapshot_frees() {
+    std::vector< homestore::blk_id > frees;
+    {
+        std::lock_guard lk{state_mu_};
+        frees.swap(snapshot_frees_);
+    }
+    for (auto const& blk : frees) {
+        homestore::multi_blk_id const m{blk.blk_num(), blk.blk_count(), blk.chunk_num()};
+        if (auto r = detail::sync_get(journal_->free_data(m)); !r)
+            LOGW("snapshot install: freeing replaced block {} failed (leaked): {}", blk.to_string(),
+                 r.error().message());
+    }
+}
+
+status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p,
+                                               bool control_only) {
+    if (!installing_.load()) return std::unexpected(make_error_condition(std::errc::operation_not_permitted));
+    auto const& t = meta.tuple;
+    int64_t own_commit;
+    {
+        std::lock_guard lk{state_mu_};
+        own_commit = state_.commit_lsn;
+    }
+    // The regions' index entries durable before the state says the volume is the snapshot's. This member's own
+    // commits were checkpointed when the barrier went up (begin_snapshot_install()), and nothing has changed since in a
+    // control-only install.
+    if (!control_only) {
+        if (auto r = checkpoint_for_install(); !r) {
+            LOGE("snapshot install: the checkpoint before completion failed");
+            return std::unexpected(r.error());
+        }
+    }
+    // Drop the whole journal. Above this member's own commit_lsn: truncate() frees those slots' blocks (nothing indexed
+    // them); their records were voided when the barrier went up. At or below: reclaimed after the state is durable,
+    // the blocks staying with whatever the index still maps.
+    if (auto r = detail::sync_get(truncate(own_commit)); !r) return std::unexpected(r.error());
+    if (!control_only) release_snapshot_frees();
+    int64_t commit, last_append, gate;
+    uint64_t term;
+    std::vector< intrusive< homestore::repl_req_ctx > > covered; // proposals of the queued entries the snapshot covers
+    // The image as the barrier saved it, restored if the completed one fails to save (below).
+    CraftDurableState barrier_image;
+    {
+        std::lock_guard al{apply_mu_};
+        std::lock_guard sl{state_mu_};
+        barrier_image = durable_;
+        commit = control_only ? own_commit : t.data_watermark;
+        // Never below a gate already in force: one an earlier install left unreached (the floor, saved with the
+        // barrier), or this one's own from a completion whose save failed and is being retried.
+        gate = std::max({control_only ? p : std::max(w_hi, p), durable_.install_gate_floor,
+                         read_gate_ != k_install_in_progress ? read_gate_ : int64_t{-1}});
+        // A full install's tail stops at S, not at the read gate: catch-up fetches a slot only below a committed Sync's
+        // watermark, because a login can't drop one there (the runner relies on it). (S, W_hi] isn't certified anywhere
+        // yet; the Sync or login that certifies it marks it missing then, and reads here stay refused until commit_lsn
+        // reaches the gate. A control-only install's too: its own slots above S (up to P) were acked here but aren't
+        // certified, so they stay out of catch-up, and P stays the read gate.
+        // This member's own committed Sync watermark counts too, whether or not its Sync is still queued: a Sync that
+        // applied here certified its range, and catch-up may only fetch below a committed watermark.
+        last_append = std::max({commit, t.sync_watermark, applied_sync_lsn_});
+        // The Empty verdicts: all of this member's, and the shipped ones (the donor's up to its S). Committed verdicts
+        // are final on every member, so the union is right, and one of this member's above the new commit_lsn is kept
+        // whether its Sync is queued or has applied: dropped, a late write to that slot would be taken.
+        empty_lsns_.insert(t.empty_lsns.begin(), t.empty_lsns.end());
+        state_.commit_lsn = commit;
+        indexing_lsn_ = commit;
+        state_.last_append_lsn = last_append;
+        missing_lsns_.clear();
+        for (int64_t l = commit + 1; l <= last_append; ++l)
+            if (!empty_lsns_.contains(l)) missing_lsns_.insert(l);
+        applied_sync_lsn_ = std::max(applied_sync_lsn_, t.sync_watermark);
+        // Control state: merged, not adopted.
+        if (t.session_term > state_.term) {
+            state_.term = t.session_term;
+            state_.client_token = t.client_token;
+        }
+        // The logins and aborts the snapshot covers are ones this member never committed: their commit-time effects
+        // are taken from the tuple. Committed logins agree across members, so the union keeps login_rs_ ascending.
+        for (auto const& [login_term, watermark] : t.logins) {
+            login_rs_.emplace(login_term, watermark);
+            durable_.logins.emplace(login_term, watermark);
+        }
+        login_fence_term_ =
+            std::max({login_fence_term_, state_.term, login_rs_.empty() ? uint64_t{0} : login_rs_.rbegin()->first});
+        aborted_upto_ = std::max(aborted_upto_, t.aborted_upto);
+        // A logout the snapshot covers: without it this member would admit the logged-out client again.
+        logged_out_term_ = std::max(logged_out_term_, t.logged_out_term);
+        // The donor's fence is for a login whose outcome follows L in the log, which this member applies; its own is
+        // kept, because a login that polled it may not have ended yet, and only a committed outcome lifts a fence.
+        fence_term_ = std::max({fence_term_, t.fence_term, state_.term});
+        durable_.fence_term = fence_term_;
+        durable_.aborted_upto = aborted_upto_;
+        durable_.logged_out_term = logged_out_term_;
+        reclaimed_upto_ = std::max(reclaimed_upto_, commit); // a fetch at or below gets reclaimed_below
+        read_gate_ = gate;
+        last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, last_append);
+        last_checkpoint_lsn_ = commit;
+        persisted_durable_commit_ = commit;
+        replay_upto_ = std::max(replay_upto_, commit);
+        durable_.term = state_.term;
+        durable_.client_token = state_.client_token;
+        durable_.durable_commit_lsn = commit;
+        durable_.sync_watermark = std::max(durable_.sync_watermark, t.sync_watermark);
+        durable_.empty_lsns = empty_lsns_;
+        durable_.last_applied_raft_idx = std::max(durable_.last_applied_raft_idx, meta.raft_idx);
+        durable_.journal_floor = commit;
+        durable_.read_gate = gate;
+        durable_.install_p = -1;
+        durable_.install_gate_floor = -1;
+        // The voided records at or below the new commit_lsn are ones recovery no longer reads; those above stay voided
+        // until a write or fill replaces them.
+        durable_.install_voided.erase(durable_.install_voided.begin(), durable_.install_voided.upper_bound(commit));
+        // The RAFT entries at or below L are the snapshot's: applying a queued one again would replay it twice.
+        restored_raft_idx_ = std::max(restored_raft_idx_, meta.raft_idx);
+        // Their effects are the snapshot's, so their proposals are done. The slots they free (a Sync's voided ones, a
+        // login's dropped ones, chosen at their commit) are freed below, once the image no longer holds the entries:
+        // truncate() skipped them, since they are Empty or above the truncated tail already. Kept on the device until
+        // then, because a completion whose save fails is retried and finds the queue without them.
+        std::erase_if(apply_queue_, [this, &meta, &covered](PendingApply& e) {
+            if (e.lsn > meta.raft_idx) return false;
+            install_covered_frees_.insert(install_covered_frees_.end(), e.to_free.begin(), e.to_free.end());
+            covered.push_back(std::move(e.ctx));
+            return true;
+        });
+        // The queued entries left are above L, committed since the barrier went up or the restart that found it. A
+        // Sync's commit-time effects (its verdicts, the slots it spans marked missing, the tail it raises) were made
+        // on the state replaced above, so they are made again on the snapshot's, in log order, as its commit made
+        // them: else its apply would advance commit_lsn over slots nothing marks missing, and a late write to a slot
+        // it voided would be taken. Its frees stay its apply's. A login's (its truncation, its fence and history)
+        // survive: the history is merged, and its watermark is at or above S.
+        for (auto const& e : apply_queue_) {
+            if (e.type != CraftEntryType::SyncRSCommitLSN) continue;
+            for (int64_t l : e.empty_slots)
+                missing_lsns_.erase(l);
+            empty_lsns_.insert(e.empty_slots.begin(), e.empty_slots.end());
+            durable_.empty_lsns.insert(e.empty_slots.begin(), e.empty_slots.end());
+            for (int64_t l = last_append + 1; l <= e.rs_commit_lsn; ++l)
+                if (!empty_lsns_.contains(l)) missing_lsns_.insert(l);
+            last_append = std::max(last_append, e.rs_commit_lsn);
+            applied_sync_lsn_ = std::max(applied_sync_lsn_, e.rs_commit_lsn);
+            durable_.sync_watermark = std::max(durable_.sync_watermark, e.rs_commit_lsn);
+        }
+        state_.last_append_lsn = last_append;
+        term = state_.term;
+    }
+    for (auto const& ctx : covered)
+        complete_proposal(ctx, ok());
+    // A login() waiting for its term to apply may find the snapshot installed it.
+    wake_login_waiters();
+    {
+        std::lock_guard lk{overlay_mu_};
+        overlay_.clear();
+        overlay_extent_.clear();
+    }
+    if (auto r = detail::sync_get(persist_state()); !r) {
+        // The barrier stays up, and so does its image: the install sentinel, P and the voided records, with this
+        // attempt's gate as the floor. Left completed in memory, any later save (a region's checkpoint in a
+        // replacement transfer) would write a finite gate and no P under a partly replaced index, and a crash would
+        // restore it without the barrier. Saved again before a replacement transfer replaces or frees anything
+        // (begin_snapshot_install()), and a retried completion recomputes the rest.
+        {
+            std::lock_guard lk{state_mu_};
+            auto const floor = std::max(barrier_image.install_gate_floor, gate);
+            durable_ = std::move(barrier_image);
+            durable_.install_gate_floor = floor;
+            install_barrier_durable_ = false;
+        }
+        LOGE("snapshot install: persisting the completed state failed: {}; the barrier stays", r.error().message());
+        return std::unexpected(r.error());
+    }
+    std::vector< int64_t > covered_frees;
+    {
+        std::lock_guard lk{state_mu_};
+        covered_frees.swap(install_covered_frees_);
+    }
+    // After the persist, as finish_sync_rs_commit_lsn() frees after its verdicts are durable: the image no longer
+    // holds the covered entries, so a restart can't apply one again and free the same blocks twice. A crash before
+    // these frees leaks them.
+    for (int64_t lsn : covered_frees) {
+        if (auto r = detail::sync_get(journal_->free_slot(lsn)); !r)
+            LOGE("snapshot install: free_slot failed lsn={}: {} -- blocks may leak", lsn, r.error().message());
+    }
+    {
+        std::lock_guard lk{state_mu_};
+        for (int64_t lsn : covered_frees)
+            if (auto it = awaiting_free_.find(lsn); it != awaiting_free_.end()) awaiting_free_.erase(it);
+    }
+    // The journal prefix up to this member's own commit, after the frees above read their records. The image's floor
+    // already says it is gone: a failure only leaves records nothing reads, until the next reclaim passes them.
+    if (auto r = detail::sync_get(journal_->reclaim_upto(own_commit));
+        !r && r.error() != std::errc::operation_not_supported) {
+        LOGW("snapshot install: reclaiming the journal to {} failed: {}", own_commit, r.error().message());
+    }
+    // The entries committed during the install, decided now on the snapshot's control state, in log order, ahead of
+    // any that commits from here on. Queued, not yet applied: the pause holds until below.
+    release_install_held_commits();
+    {
+        std::lock_guard lk{apply_mu_};
+        apply_paused_ = false;
+    }
+    {
+        std::lock_guard lk{state_mu_};
+        install_barrier_durable_ = false;
+    }
+    installing_.store(false);
+    resume_apply_if_queued();
+    release_catch_up_hold(true);
+    LOGI("snapshot install complete at raft lsn {}: {} commit_lsn={} last_append_lsn={} read gate={} term={}",
+         meta.raft_idx, control_only ? "control only," : "data and control,", commit, last_append, gate, term);
+    return ok();
+}
+
+void CraftReplDev::release_install_held_commits() {
+    for (;;) {
+        InstallHeldCommit h;
+        {
+            std::lock_guard lk{apply_mu_};
+            if (install_held_.empty()) {
+                holding_for_install_ = false;
+                return;
+            }
+            h = install_held_.front(); // a copy: it stays on the list until enqueue_apply() decides it
+        }
+        // Outside the lock, as nuraft delivers them; one that commits meanwhile is held behind it, in log order.
+        enqueue_apply(std::move(h.entry), h.empty_slots, true /* replay */);
+    }
+}
+
+void CraftReplDev::release_catch_up_hold(bool installed) {
+    int64_t target;
+    bool retry_due;
+    {
+        std::lock_guard lk{state_mu_};
+        catch_up_held_ = false;
+        if (installed) {
+            // The journal and commit_lsn are the snapshot's: a budget spent, or an index failure, on the old ones no
+            // longer applies. Slots above the snapshot's data watermark up to its sync watermark are missing now, and
+            // reads wait for commit_lsn to reach the read gate, so catch-up starts now rather than at the next Sync.
+            catch_up_index_pending_ = false;
+            catch_up_failed_passes_ = 0;
+            catch_up_backoff_ = k_catch_up_min_backoff;
+            catch_up_reclaimed_below_ = -1;
+            catch_up_target_ = std::max(catch_up_target_, state_.last_append_lsn);
+        }
+        target = catch_up_target_;
+        retry_due = catch_up_retry_at_.has_value(); // the sweep starts it (retry_catch_up())
+    }
+    if (!retry_due) request_catch_up(target);
+}
+
+status CraftReplDev::checkpoint_for_install() {
+    if (checkpoint_trigger_) {
+        auto const cp = detail::sync_get(checkpoint_trigger_(true /* force */));
+        if (!cp || !*cp) return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+        return ok();
+    }
+    if (!indx_tbl_) return ok(); // no index: nothing to make durable (a test backend)
+    if (!detail::sync_get(homestore::cp_mgr().trigger_cp_flush(true)))
+        return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    return ok();
+}
+
+void CraftReplDev::resume_apply_if_queued() {
+    bool start;
+    {
+        std::lock_guard lk{apply_mu_};
+        start = !apply_queue_.empty() && !apply_paused_ && !apply_stopped_ && !std::exchange(apply_running_, true);
+    }
+    if (start) detail::detach(drain_apply());
+}
+
+// ─── RetainFrom (resync.md 4.8) ──────────────────────────────────────────────
+
+void CraftReplDev::sync_durable_pins_locked() {
+    durable_.retain_pins.clear();
+    for (auto const& [key, pin] : retain_pins_)
+        durable_.retain_pins.push_back(
+            CraftRetainPin{.raft_idx = key.first, .digest = key.second, .w = pin.w, .entry = pin.entry});
+}
+
+void CraftReplDev::pin_retain(int64_t raft_idx, uint32_t digest, int64_t w, int64_t entry) {
+    std::lock_guard lk{state_mu_};
+    auto const now = std::chrono::steady_clock::now();
+    auto const [it, added] =
+        retain_pins_.try_emplace({raft_idx, digest}, RetainPinState{.w = w, .since = now, .entry = entry});
+    if (!added) {
+        // A newer round's pin of the same snapshot: it takes the pin over, and its age starts again.
+        if (entry <= it->second.entry) return;
+        it->second.entry = entry;
+        it->second.since = now;
+        sync_durable_pins_locked();
+        return;
+    }
+    sync_durable_pins_locked();
+    LOGI("retain: pinned W={} for the snapshot at raft lsn {} (journal reclaimed up to {})", w, raft_idx,
+         reclaimed_upto_);
+}
+
+void CraftReplDev::unpin_retain(int64_t raft_idx, uint32_t digest, int64_t entry) {
+    std::lock_guard lk{state_mu_};
+    auto const it = retain_pins_.find({raft_idx, digest});
+    if (it == retain_pins_.end() || (entry >= 0 && it->second.entry != entry)) return; // another round's
+    retain_pins_.erase(it);
+    sync_durable_pins_locked();
+    LOGI("retain: dropped the pin of the snapshot at raft lsn {} (its RetainFrom rolled back)", raft_idx);
+}
+
+void CraftReplDev::release_retain(int64_t raft_idx, uint32_t digest, int64_t at) {
+    std::lock_guard lk{state_mu_};
+    auto const it = retain_pins_.find({raft_idx, digest});
+    // A pin taken by a RetainFrom after this release in the log is a newer round's, which reached this member first.
+    if (it == retain_pins_.end() || it->second.entry > at) return;
+    retain_pins_.erase(it);
+    sync_durable_pins_locked();
+    LOGI("retain: released the pin of the snapshot at raft lsn {}", raft_idx);
+}
+
+bool CraftReplDev::holds_retain_pin(int64_t raft_idx, uint32_t digest) {
+    std::lock_guard lk{state_mu_};
+    prune_retain_pins_locked();
+    return retain_pins_.contains({raft_idx, digest});
+}
+
+std::vector< CraftRetainPin > CraftReplDev::retain_pins() const {
+    std::lock_guard lk{state_mu_};
+    std::vector< CraftRetainPin > out;
+    for (auto const& [key, pin] : retain_pins_)
+        out.push_back(CraftRetainPin{.raft_idx = key.first, .digest = key.second, .w = pin.w, .entry = pin.entry});
+    return out;
+}
+
+void CraftReplDev::prune_retain_pins_locked() {
+    if (retain_pins_.empty()) return;
+    auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
+    auto const max_slots = static_cast< int64_t >(HB_DYNAMIC_CONFIG(craft_retain_max_slots));
+    auto const now = std::chrono::steady_clock::now();
+    bool changed = false;
+    for (auto it = retain_pins_.begin(); it != retain_pins_.end();) {
+        auto const& pin = it->second;
+        char const* why = nullptr;
+        if (timeout.count() > 0 && now - pin.since > timeout) {
+            why = "it is older than craft_retain_timeout_s";
+        } else if (max_slots > 0 && state_.last_append_lsn - pin.w > max_slots) {
+            why = "it holds more than craft_retain_max_slots journal slots";
+        }
+        if (!why) {
+            ++it;
+            continue;
+        }
+        LOGW("retain: dropped the pin W={} of the snapshot at raft lsn {}: {}; that transfer may not complete", pin.w,
+             it->first.first, why);
+        it = retain_pins_.erase(it);
+        changed = true;
+    }
+    if (changed) sync_durable_pins_locked();
+}
+
+async_status CraftReplDev::propose_retain(int64_t raft_idx, uint32_t digest, int64_t w) {
+    if (!raft_proposer_) co_return std::unexpected(make_error_condition(std::errc::not_supported));
+    CraftEntryHeader hdr{CraftEntryType::RetainFrom};
+    auto key = serialize_retain_from(raft_idx, digest, w);
+    co_return co_await raft_proposer_->propose(sisl::blob{reinterpret_cast< uint8_t* >(&hdr), sizeof(hdr)},
+                                               sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
+}
+
+async_status CraftReplDev::propose_release_retain(int64_t raft_idx, uint32_t digest) {
+    if (!raft_proposer_) co_return std::unexpected(make_error_condition(std::errc::not_supported));
+    CraftEntryHeader hdr{CraftEntryType::ReleaseRetain};
+    auto key = serialize_release_retain(raft_idx, digest);
+    co_return co_await raft_proposer_->propose(sisl::blob{reinterpret_cast< uint8_t* >(&hdr), sizeof(hdr)},
+                                               sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
+}
+
+async_result< std::vector< QuorumLsnResponse > > CraftReplDev::poll_members(uint32_t timeout_ms) {
+    if (!peer_fetcher_) co_return std::vector< QuorumLsnResponse >{};
+    uint64_t term;
+    {
+        std::lock_guard lk{state_mu_};
+        term = state_.term;
+    }
+    co_return co_await peer_fetcher_->poll_quorum_lsns(term, false /* not a login: no fence */, timeout_ms);
+}
+
+async_result< bool > CraftReplDev::sources_hold_above(int64_t w, std::vector< craft::peer_id_t > const& sources,
+                                                      uint32_t timeout_ms) {
+    {
+        std::lock_guard lk{state_mu_};
+        // The running reclaim's floor counts: the pin taken since doesn't stop it.
+        if (std::max(reclaimed_upto_, reclaim_target_) > w) co_return false;
+    }
+    // Not failed closed without slot fetching (no fetcher, or one that only polls, as the production one does until
+    // S9), because the receiver then fetches nothing above W from any source either: what a source reclaimed can't be
+    // missed, and the receiver's read gate stays shut until its commit reaches W_hi. Refusing would instead leave a
+    // member behind the RAFT compaction with no way to catch up its log. The sources are checked once slots can be
+    // fetched, before the receiver can fetch from them.
+    auto const unchecked = [&] {
+        LOGW("retain: no slot fetching here: {} journal source(s) not checked against W={}; the receiver fetches "
+             "nothing above it until it is wired",
+             sources.size(), w);
+        return true;
+    };
+    if (!peer_fetcher_) co_return unchecked();
+    // Each source must answer a fetch of w + 1: fetch_data refuses a slot reclaimed, or being reclaimed, outright, an
+    // Empty one too, so any answer shows the source's journal floor is at or below w and no reclaim past w runs there.
+    // A fetch may return without a slow member: asked again, up to three times, before its silence fails the check.
+    std::set< craft::peer_id_t > missing{sources.begin(), sources.end()};
+    for (int attempt = 0; attempt < 3 && !missing.empty(); ++attempt) {
+        auto fetched = co_await peer_fetcher_->fetch_from_quorum({w + 1}, timeout_ms);
+        if (!fetched && fetched.error() == std::errc::not_supported) co_return unchecked();
+        if (!fetched) co_return std::unexpected(fetched.error());
+        for (auto const& f : *fetched)
+            missing.erase(f.member);
+    }
+    for (auto const& m : missing)
+        LOGW("retain: source {} shows no slot {}: it reclaimed past W, or didn't answer", boost::uuids::to_string(m),
+             w + 1);
+    co_return missing.empty();
 }
 
 } // namespace homeblocks

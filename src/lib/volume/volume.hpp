@@ -14,6 +14,8 @@
  *
  *********************************************************************************/
 #pragma once
+#include <functional>
+#include <map>
 
 #include "hb_internal.hpp"
 #include <sisl/utility/obj_life_counter.hpp>
@@ -218,9 +220,10 @@ public:
     // `my_id` is this member's id in the group, which proposes through it.
     static volume_handle make_craft_volume(volume_info&& info, shared< VolumeChunkSelector > volume_chunk_sel,
                                            shared< VolumeChunkSelector > index_chunk_sel, bool dynamic_chunk_alloc,
-                                           VolIdxTablePtr orphan_idx, peer_id_t const& my_id) {
+                                           VolIdxTablePtr orphan_idx, peer_id_t const& my_id,
+                                           std::function< void(CraftReplDev&) > const& before_serving = {}) {
         auto vol = std::make_shared< volume >(std::move(info), volume_chunk_sel, index_chunk_sel);
-        return vol->init_craft(dynamic_chunk_alloc, std::move(orphan_idx), my_id) ? vol : nullptr;
+        return vol->init_craft(dynamic_chunk_alloc, std::move(orphan_idx), my_id, before_serving) ? vol : nullptr;
     }
 
     VolIdxTablePtr indx_table() const { return indx_tbl_; }
@@ -264,15 +267,28 @@ public:
     // CRAFT recovery: makes the CraftReplDev on the replayed journal, the state record and the index table installed at
     // load, recovers it, hands it the entries held meanwhile in log order, then publishes it. Returns recover()'s
     // outcome; on a failure the device is published faulted. `my_id`: as in make_craft_volume().
-    async_status reattach_craft_dev(shared< homestore::home_log_store > journal, peer_id_t my_id);
+    // before_publish runs on the device before it recovers, and again under the lock that publishes it, so a check
+    // against a record loaded meanwhile (HomeBlocksImpl::hold_pending_snapshot_install()) sees either the device or
+    // the record.
+    async_status reattach_craft_dev(shared< homestore::home_log_store > journal, peer_id_t my_id,
+                                    std::function< void(CraftReplDev&) > const& before_publish = {});
     // CRAFT recovery: the device expected since the load won't come, as the journal never replayed (its log store is
     // missing): the partition is faulted for good, its state record marked so, and what is held for it dropped.
     void fault_unreplayed_craft();
     // CRAFT: an entry the volume's RAFT group committed, for its CraftReplDev: handed to it, or held until it is
     // published while one is expected. False if this volume won't have one (being destroyed, or never reattached).
+    // A RetainFrom's pin at its pre-commit, and its rollback. A device being reattached takes them as it's published:
+    // the leader counts this member's replicated index past the entry as the pin held.
+    // `entry`: the RetainFrom's log index (CraftReplDev::pin_retain()).
+    void pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w, int64_t entry);
+    void unpin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t entry);
     bool deliver_craft_entry(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                              std::vector< homestore::multi_blk_id > const& blkids,
                              cintrusive< homestore::repl_req_ctx >& ctx);
+    // Tests: takes the published device back, as a reattach finds it (expected, unpublished), and publishes it again
+    // through the reattach's delivery of what was held meanwhile.
+    shared< CraftReplDev > unpublish_craft_dev_for_test();
+    void publish_craft_dev_for_test(shared< CraftReplDev > const& dev) { (void)publish_craft_dev(dev, true, {}); }
 
     volume_info_ptr info() const { return vol_info_; }
 
@@ -333,8 +349,14 @@ private:
     // destroyed automatically; if success, the repl dev will be stored in the volume object;
     //
     bool init(bool is_recovery);
-    bool init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id);
+    // before_serving runs on the new device before the group's peers can poll it.
+    bool init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id,
+                    std::function< void(CraftReplDev&) > const& before_serving);
     shared< CraftReplDev > make_craft_dev(shared< homestore::home_log_store > journal, peer_id_t const& my_id);
+    // Hands `dev` what was held for it, in order, and publishes it once nothing more is: the entries committed during
+    // the delivery are held too, until then. Returns how many commits it delivered.
+    size_t publish_craft_dev(shared< CraftReplDev > const& dev, bool recovered,
+                             std::function< void(CraftReplDev&) > const& before_publish);
     // Called once craft_dev_ is published: a poll reads it unlocked, as every CRAFT op does.
     void serve_craft_peers();
 
@@ -365,12 +387,30 @@ private:
     superblk< craft_state_sb_t > craft_state_sb_{craft_state_meta_name};
     // CRAFT: the committed entries held for the device expected since the load, in log order. Publishing the device,
     // or giving it up, clears them. Guarded by craft_hold_mu_, which also orders craft_dev_'s changes against them.
+    // RetainFrom pins taken at pre-commit (and their rollbacks) are held in the same queue as the commits, because
+    // their order matters: a ReleaseRetain committed before a new pin of the same snapshot must not release it, nor a
+    // pin come back after the ReleaseRetain that followed it.
     struct held_craft_entry {
-        int64_t lsn;
+        enum class kind : uint8_t { commit, pin, unpin };
+        kind what{kind::commit};
+        int64_t lsn{-1}; // commit: the entry's lsn; pin, unpin: the snapshot's raft index
         std::vector< uint8_t > header;
         std::vector< uint8_t > key;
         cintrusive< homestore::repl_req_ctx > ctx;
+        uint32_t digest{0}; // pin, unpin
+        int64_t w{-1};      // pin
+        int64_t entry{-1};  // pin, unpin: the RetainFrom's log index
     };
+    static held_craft_entry held_pin(held_craft_entry::kind what, int64_t raft_idx, uint32_t digest, int64_t w,
+                                     int64_t entry) {
+        held_craft_entry e;
+        e.what = what;
+        e.lsn = raft_idx;
+        e.digest = digest;
+        e.w = w;
+        e.entry = entry;
+        return e;
+    }
     mutable std::mutex craft_hold_mu_;
     std::vector< held_craft_entry > craft_held_;
     bool craft_dev_expected_{false};

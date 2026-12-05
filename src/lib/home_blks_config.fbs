@@ -72,6 +72,20 @@ table HomeBlksSettings{
     // within this many milliseconds of its last hand-off: two such members would hand it to each other at once,
     // forever, while the member with the replica doesn't answer. It retries once the time is over.
     craft_leadership_handoff_backoff_ms: uint32 = 10000;
+
+    // CRAFT snapshot (docs/craft/resync.md 4.9): the data one object carries at most (a batch holds at least one LBA),
+    // and the size of a region, the unit a receiver resumes from after a restart. A region must fit in 32767 batches.
+    craft_snapshot_batch_mb: uint32 = 16;
+    // Whether a leader serves snapshots at all. Off, a member behind the log compaction stays behind until a partition
+    // move replaces it. Off by default until every member of a group runs a version that installs snapshots: one that
+    // doesn't (6.0.44 and older) stops its process when sent one, so a rolling upgrade turns it on once it is done.
+    craft_snapshot_enabled: bool = false;
+    craft_snapshot_region_mb: uint32 = 1024;
+    // RetainFrom (resync.md 4.8): a pin a snapshot transfer holds on every member's journal is dropped by the member
+    // once older than this many seconds, or once it keeps more than this many journal slots, so journal space is never
+    // traded for a transfer (that transfer may then fail and start over). 0 = no limit.
+    craft_retain_timeout_s: uint32 = 3600;
+    craft_retain_max_slots: uint64 = 10000000;
 }
 
 root_type HomeBlksSettings;

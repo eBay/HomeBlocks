@@ -18,7 +18,9 @@
 // guards, the range of CRAFT IO, the journal reattach at restart, the rollback of a failed create, and a replica's
 // teardown when its group is destroyed. test_craft_volume_multi covers a group with several members.
 
+#include <algorithm>
 #include <csignal>
+#include <map>
 #include <filesystem>
 #include <future>
 #include <limits>
@@ -43,6 +45,9 @@
 #include "craft/craft_repl_dev.hpp" // CraftPeerFetcher, CraftRaftProposer: the login tests' stand-ins
 #include "craft/craft_peer_transport.hpp"
 #include <craft/peer.hpp>
+#include "craft/craft_raft_entries.hpp"
+#include "craft/craft_snapshot.hpp"
+#include "craft/craft_snapshot_reader.hpp"
 
 SISL_LOGGING_INIT(HOMEBLOCKS_LOG_MODS)
 SISL_OPTION_GROUP(test_craft_volume_setup,
@@ -536,6 +541,54 @@ TEST_F(CraftVolumeTest, InitWaitsForTheReattach) {
 }
 #endif
 
+// While the device is being reattached, a RetainFrom's pin (taken at its pre-commit) and the commits held with it reach
+// the device in the order they came. A ReleaseRetain committed before a new pin of the same snapshot leaves that pin;
+// one committed after the pin releases it.
+TEST_F(CraftVolumeTest, HeldPinsAndCommitsReachTheDeviceInOrder) {
+    auto info = craft_vol_info("craft_vol_held_pins");
+    auto const id = info.id;
+    ASSERT_TRUE(create(std::move(info)));
+    auto vol = hb()->get_volume(id);
+    ASSERT_TRUE(vol);
+    CraftEntryHeader const h{CraftEntryType::ReleaseRetain};
+    auto const* hp = reinterpret_cast< uint8_t const* >(&h);
+    std::vector< uint8_t > const header(hp, hp + sizeof(h));
+    auto const key = serialize_release_retain(100, 7);
+    int64_t lsn = 1'000'000; // past anything the group committed: applied, not skipped as a replay
+    auto const release = [&] {
+        cintrusive< homestore::repl_req_ctx > ctx{};
+        return (*vol)->deliver_craft_entry(++lsn, sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
+                                           sisl::blob{key.data(), static_cast< uint32_t >(key.size())}, {}, ctx);
+    };
+
+    // The release first, then a newer round's pin (its RetainFrom after the release in the log): the pin stays.
+    auto dev = (*vol)->unpublish_craft_dev_for_test();
+    ASSERT_NE(dev, nullptr);
+    ASSERT_TRUE(release());
+    (*vol)->pin_craft_retain(100, 7, -1, lsn + 10);
+    EXPECT_TRUE(dev->retain_pins().empty()) << "held, not applied, until published";
+    (*vol)->publish_craft_dev_for_test(dev);
+    ASSERT_EQ(dev->retain_pins().size(), 1u) << "an earlier release took a pin that came after it";
+    EXPECT_EQ(dev->retain_pins().front(), (CraftRetainPin{.raft_idx = 100, .digest = 7, .w = -1, .entry = lsn + 10}));
+
+    // The pin first, then the release: it goes.
+    dev->unpin_retain(100, 7);
+    dev = (*vol)->unpublish_craft_dev_for_test();
+    ASSERT_NE(dev, nullptr);
+    (*vol)->pin_craft_retain(100, 7, -1, ++lsn);
+    ASSERT_TRUE(release()); // after it in the log
+    (*vol)->publish_craft_dev_for_test(dev);
+    EXPECT_TRUE(dev->retain_pins().empty()) << "a released pin came back";
+
+    // A pin rolled back while held goes too.
+    dev = (*vol)->unpublish_craft_dev_for_test();
+    (*vol)->pin_craft_retain(101, 8, -1, lsn + 20);
+    (*vol)->unpin_craft_retain(101, 8, lsn + 20);
+    (*vol)->publish_craft_dev_for_test(dev);
+    EXPECT_TRUE(dev->retain_pins().empty()) << "a rolled back pin was held";
+    remove(id);
+}
+
 // A partition's session is in its durable state record, persisted before the login takes effect: a restart restores it,
 // and so does the next one.
 TEST_F(CraftVolumeTest, SessionSurvivesRestarts) {
@@ -720,6 +773,242 @@ TEST_F(CraftVolumeTest, AShutdownCheckpointsThePartitionsTogether) {
     for (auto const& id : ids) {
         remove(id);
     }
+}
+
+// The donor's side of a snapshot (resync.md 4.9) on a real partition: the tuple captured at L is the committed state,
+// and a whole transfer through the device's own index and blocks carries exactly the slots up to W, each with its data.
+// The record a snapshot leaves survives a restart.
+TEST_F(CraftVolumeTest, SnapshotCarriesTheCommittedVolume) {
+    auto info = craft_vol_info("craft_vol_snapshot");
+    auto const id = info.id;
+    auto const size_bytes = info.size_bytes;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    commit_login(*vol, 42 /* client_token */, 7 /* term */, 1000 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; }));
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    for (int64_t dlsn = 0; dlsn < 6; ++dlsn) {
+        auto const w = write_slot(*vol, hdr, dlsn);
+        ASSERT_TRUE(w) << w.error().message();
+    }
+    commit_sync(*vol, 3 /* rs_commit_lsn */, 42 /* client_token */, 7 /* term */, 1001 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() == 3; }));
+
+    auto const dev = (*vol)->craft_dev_ref();
+    auto const tuple = dev->capture_snapshot_tuple();
+    EXPECT_EQ(tuple.session_term, 7u);
+    EXPECT_EQ(tuple.client_token, 42u);
+    EXPECT_EQ(tuple.data_watermark, 3);
+    EXPECT_GE(tuple.sync_watermark, 3);
+    EXPECT_TRUE(tuple.empty_lsns.empty());
+    ASSERT_EQ(tuple.logins.size(), 1u) << "the login, which a receiver needs to tell the slots it dropped";
+    EXPECT_EQ(tuple.logins[0].first, 7u);
+
+    using namespace homeblocks::craft_snapshot;
+    snapshot_meta meta{.raft_idx = 1001, .digest = tuple_digest(tuple), .tuple = tuple, .lba_size = k_page};
+    meta.total_lbas = size_bytes / k_page;
+    meta.region_lbas = meta.total_lbas / 4;
+    meta.region_count = region_count(meta.total_lbas, meta.region_lbas);
+    auto source = CraftReplDev::make_snapshot_source(dev, meta.total_lbas);
+    snapshot_reader rd{meta, *source, 2 * k_page /* two LBAs a batch */, 0x8005};
+
+    std::map< lba_t, std::vector< uint8_t > > carried;
+    uint64_t next = *obj_id{}.pack();
+    size_t objects = 0;
+    bool trailer = false;
+    while (objects < 100) {
+        auto const r = rd.serve(next);
+        if (r.st == snapshot_reader::status::last) break;
+        ASSERT_EQ(r.st, snapshot_reader::status::ok) << "object " << std::hex << next;
+        auto const obj = decode(r.blob.data(), r.blob.size());
+        ASSERT_TRUE(obj);
+        ++objects;
+        if (std::holds_alternative< snapshot_meta >(*obj)) {
+            EXPECT_EQ(std::get< snapshot_meta >(*obj), meta);
+            next = *obj_id{.region = 1, .batch = 1}.pack();
+        } else if (std::holds_alternative< region_batch >(*obj)) {
+            auto const& b = std::get< region_batch >(*obj);
+            EXPECT_LE(b.lbas.size(), 2u);
+            for (size_t i = 0; i < b.lbas.size(); ++i)
+                carried[b.lbas[i].lba] =
+                    std::vector< uint8_t >(b.data.begin() + i * k_page, b.data.begin() + (i + 1) * k_page);
+            next = !b.last_in_region           ? *obj_id{.region = b.region, .batch = b.batch + 1}.pack()
+                : b.region < meta.region_count ? *obj_id{.region = b.region + 1, .batch = 1}.pack()
+                                               : *obj_id{.region = meta.region_count + 1}.pack();
+        } else {
+            EXPECT_EQ(std::get< snapshot_trailer >(*obj).w_hi, 5) << "the member's last_append_lsn";
+            trailer = true;
+            next = LAST_OBJ_ID;
+        }
+    }
+    EXPECT_TRUE(trailer);
+    ASSERT_EQ(carried.size(), 4u) << "the slots up to W are indexed; 4 and 5 aren't committed yet";
+    for (lba_t lba = 0; lba < 4; ++lba) {
+        EXPECT_TRUE(std::all_of(carried[lba].begin(), carried[lba].end(),
+                                [lba](uint8_t b) { return b == 'a' + static_cast< int >(lba); }))
+            << "lba " << lba;
+    }
+
+    // A real snapshot of the group: HomeStore calls create_snapshot(), which keeps its record, and it survives a
+    // restart (nuraft reads it back through last_snapshot() while the group recovers).
+    source.reset();
+    auto const raft = group(id);
+    ASSERT_TRUE(raft);
+    raft->trigger_snapshot_creation(raft->get_last_commit_lsn(), true /* wait_for_commit */);
+    auto impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
+    auto const before = impl->craft_snapshot(id);
+    ASSERT_TRUE(before) << "create_snapshot keeps a record";
+    auto const decoded = decode(before->meta.data(), before->meta.size());
+    ASSERT_TRUE(decoded && std::holds_alternative< snapshot_meta >(*decoded));
+    auto const& kept = std::get< snapshot_meta >(*decoded);
+    EXPECT_EQ(kept.raft_idx, before->lsn);
+    EXPECT_EQ(kept.tuple, tuple) << "the tuple captured at L";
+    EXPECT_EQ(kept.total_lbas, size_bytes / k_page);
+    EXPECT_GT(before->ctx.size(), 0u);
+    g_helper->restart();
+    impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
+    auto const after = impl->craft_snapshot(id);
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after->lsn, before->lsn);
+    EXPECT_EQ(after->meta, before->meta);
+    ASSERT_EQ(after->ctx.size(), before->ctx.size());
+    EXPECT_EQ(std::memcmp(after->ctx.cbytes(), before->ctx.cbytes(), before->ctx.size()), 0);
+    remove(id);
+    EXPECT_FALSE(impl->craft_snapshot(id)) << "removed with its group";
+}
+
+// The receiver's side of a snapshot (resync.md 4.9) on real partitions: a donor volume's snapshot, served by its
+// reader, installed into a fresh volume through the install barrier. The receiver ends with the donor's committed
+// data and session; IO is refused while the barrier is up, and a restart in the middle of an install comes back behind
+// it.
+TEST_F(CraftVolumeTest, ASnapshotInstallsIntoAnotherPartition) {
+    using namespace homeblocks::craft_snapshot;
+    auto donor_info = craft_vol_info("craft_vol_snap_donor");
+    auto const donor_id = donor_info.id;
+    auto const size_bytes = donor_info.size_bytes;
+    auto donor = create(std::move(donor_info));
+    ASSERT_TRUE(donor);
+    commit_login(*donor, 42 /* client_token */, 7 /* term */, 1000 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&donor] { return (*donor)->craft_dev()->term() == 7; }));
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    for (int64_t dlsn = 0; dlsn < 6; ++dlsn) {
+        auto const w = write_slot(*donor, hdr, dlsn);
+        ASSERT_TRUE(w) << w.error().message();
+    }
+    commit_sync(*donor, 3 /* rs_commit_lsn */, 42 /* client_token */, 7 /* term */, 1001 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&donor] { return (*donor)->craft_dev()->commit_lsn() == 3; }));
+
+    auto const donor_dev = (*donor)->craft_dev_ref();
+    snapshot_meta meta{.raft_idx = 1001, .tuple = donor_dev->capture_snapshot_tuple(), .lba_size = k_page};
+    meta.digest = tuple_digest(meta.tuple);
+    meta.total_lbas = size_bytes / k_page;
+    meta.region_lbas = meta.total_lbas / 2;
+    meta.region_count = region_count(meta.total_lbas, meta.region_lbas);
+
+    auto recv_info = craft_vol_info("craft_vol_snap_receiver");
+    auto const recv_id = recv_info.id;
+    auto receiver = create(std::move(recv_info));
+    ASSERT_TRUE(receiver);
+    auto const dev = (*receiver)->craft_dev_ref();
+
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    ASSERT_TRUE(p) << p.error().message();
+    EXPECT_TRUE(dev->snapshot_installing());
+    EXPECT_FALSE(write_slot(*receiver, craft::client_hdr{0, -1, -1}, 0)) << "the barrier admits no write";
+
+    auto source = CraftReplDev::make_snapshot_source(donor_dev, meta.total_lbas);
+    snapshot_reader rd{meta, *source, 2 * k_page, 0x8005};
+    int64_t w_hi = -1;
+    uint64_t next = *obj_id{.region = 1, .batch = 1}.pack();
+    for (int i = 0; i < 100 && next != LAST_OBJ_ID; ++i) {
+        auto const r = rd.serve(next);
+        ASSERT_EQ(r.st, snapshot_reader::status::ok);
+        auto const obj = decode(r.blob.data(), r.blob.size());
+        ASSERT_TRUE(obj);
+        if (std::holds_alternative< region_batch >(*obj)) {
+            auto const& b = std::get< region_batch >(*obj);
+            auto const st = dev->install_snapshot_batch(b);
+            ASSERT_TRUE(st) << st.error().message();
+            if (b.last_in_region) dev->release_snapshot_frees();
+            next = !b.last_in_region           ? *obj_id{.region = b.region, .batch = b.batch + 1}.pack()
+                : b.region < meta.region_count ? *obj_id{.region = b.region + 1, .batch = 1}.pack()
+                                               : *obj_id{.region = meta.region_count + 1}.pack();
+        } else {
+            w_hi = std::get< snapshot_trailer >(*obj).w_hi;
+            next = LAST_OBJ_ID;
+        }
+    }
+    EXPECT_EQ(w_hi, 5);
+    // Completed against W_hi = W, so the gate is the committed prefix itself and the data reads back at once; the
+    // trailer's real W_hi (5) gates reads until slots 4 and 5 are fetched and committed.
+    auto const st = dev->complete_snapshot_install(meta, meta.tuple.data_watermark, *p, false /* control_only */);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_FALSE(dev->snapshot_installing());
+    EXPECT_EQ(dev->commit_lsn(), 3);
+    EXPECT_EQ(dev->last_append_lsn(), std::max< int64_t >(3, meta.tuple.sync_watermark));
+    EXPECT_EQ(dev->term(), 7u) << "the donor's session, merged";
+    EXPECT_EQ(dev->read_gate(), 3);
+    for (int64_t dlsn = 0; dlsn < 4; ++dlsn) {
+        EXPECT_TRUE(reads_back(*receiver, hdr, 3 /* read_lsn */, dlsn)) << "slot " << dlsn;
+    }
+
+    // A restart in the middle of an install comes back behind the barrier.
+    ASSERT_TRUE(dev->begin_snapshot_install(std::chrono::seconds(10)));
+    g_helper->restart();
+    auto again = hb()->get_volume(recv_id);
+    ASSERT_TRUE(again);
+    ASSERT_TRUE(wait_until([&again] { return (*again)->craft_dev() != nullptr; }));
+    EXPECT_TRUE((*again)->craft_dev()->snapshot_installing()) << "offline until the install completes";
+    EXPECT_FALSE(reads_back(*again, hdr, 3, 0));
+    remove(recv_id);
+    remove(donor_id);
+}
+
+// A snapshot whose W is below the receiver's own commit_lsn installs control only (resync.md 4.9, requirement 4): the
+// receiver keeps its certified data and commit_lsn, merges the newer session, drops its journal above the commit and
+// gates reads up to its own pre-install last_append_lsn P.
+TEST_F(CraftVolumeTest, AnOlderSnapshotInstallsControlOnly) {
+    using namespace homeblocks::craft_snapshot;
+    auto info = craft_vol_info("craft_vol_snap_control_only");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    commit_login(*vol, 42 /* client_token */, 7 /* term */, 1000 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; }));
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    for (int64_t dlsn = 0; dlsn < 6; ++dlsn) {
+        auto const w = write_slot(*vol, hdr, dlsn);
+        ASSERT_TRUE(w) << w.error().message();
+    }
+    commit_sync(*vol, 3 /* rs_commit_lsn */, 42 /* client_token */, 7 /* term */, 1001 /* raft_lsn */);
+    ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() == 3; }));
+    auto const dev = (*vol)->craft_dev_ref();
+
+    // A donor whose data trails this member's: W = 1, with a newer session, an aborted login before it, and a login
+    // poll's fence above it.
+    snapshot_meta meta{.raft_idx = 2000, .lba_size = k_page};
+    meta.tuple = control_tuple{.session_term = 9,
+                               .client_token = 77,
+                               .fence_term = 10,
+                               .aborted_upto = 8,
+                               .data_watermark = 1,
+                               .sync_watermark = 1,
+                               .logins = {{7, -1}, {9, 1}}};
+    meta.digest = tuple_digest(meta.tuple);
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    ASSERT_TRUE(p);
+    EXPECT_EQ(*p, 5);
+    auto const st = dev->complete_snapshot_install(meta, -1, *p, true /* control_only */);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev->commit_lsn(), 3) << "certified data is never rolled back";
+    EXPECT_EQ(dev->last_append_lsn(), 3) << "slots 4 and 5 aren't certified: not fetched";
+    EXPECT_EQ(dev->term(), 9u) << "the newer session, merged";
+    EXPECT_EQ(dev->aborted_upto(), 8u) << "the abort the snapshot covers is final here too";
+    EXPECT_EQ(dev->fence_term(), 10u) << "the unfinished login's fence: its outcome follows L in the log";
+    EXPECT_EQ(dev->read_gate(), 5) << "gated up to P: slots 4 and 5 were acked here and dropped";
+    craft::client_hdr const hdr9{9, -1, -1};
+    EXPECT_FALSE(reads_back(*vol, hdr9, 3, 0)) << "not readable until commit_lsn reaches the gate";
+    remove(id);
 }
 
 // The device proposes through its own RAFT group, and again after a restart: a resolution the client asks for commits a
@@ -1055,7 +1344,177 @@ TEST_F(CraftVolumeTest, TheGroupsSnapshotSurvivesARestart) {
     EXPECT_EQ(restored->get_lsn(), lsn);
 
     remove(id);
-    EXPECT_EQ(std::dynamic_pointer_cast< HomeBlocksImpl >(g_helper->inst())->craft_snapshot(id).size(), 0u);
+    EXPECT_FALSE(std::dynamic_pointer_cast< HomeBlocksImpl >(g_helper->inst())->craft_snapshot(id));
+}
+
+// A receive record found at a restart (HomeBlocksImpl::on_init_complete()), on a real partition whose group has a
+// snapshot at L. Each case saves the record a receiver would have left, restarts, and checks what comes back.
+class CraftSnapshotReceiveRestartTest : public CraftVolumeTest {
+public:
+    HomeBlocksImpl* impl() { return std::dynamic_pointer_cast< HomeBlocksImpl >(g_helper->inst()).get(); }
+
+    // A partition with a session (term 7) and a group snapshot taken after it; returns the snapshot's lsn.
+    int64_t partition_with_a_snapshot(volume_id_t const& id) {
+        EXPECT_TRUE(wait_until([&id] {
+            auto const rd = group(id);
+            return rd && rd->is_leader();
+        }));
+        auto const login = propose_login(id, 42 /* client_token */, 7 /* term */);
+        EXPECT_TRUE(login) << login.error().message();
+        auto const rd = group(id);
+        rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
+        EXPECT_TRUE(wait_until([&rd] { return rd->get_listener()->last_snapshot() != nullptr; }));
+        return rd->get_listener()->last_snapshot()->get_lsn();
+    }
+
+    // The record a control-only install at `l` leaves once every object is in, with this replica's own tuple.
+    HomeBlocksImpl::craft_snapshot_receive received(volume_id_t const& id, CraftReplDev& dev, int64_t l, int64_t p) {
+        using namespace homeblocks::craft_snapshot;
+        snapshot_meta meta{.raft_idx = l, .tuple = dev.capture_snapshot_tuple(), .lba_size = k_page};
+        meta.digest = tuple_digest(meta.tuple);
+        HomeBlocksImpl::craft_snapshot_receive rec;
+        rec.meta = encode(meta);
+        rec.hdr.group_id = id;
+        rec.hdr.raft_idx = l;
+        rec.hdr.p = p;
+        rec.hdr.next_region = 1;
+        rec.hdr.control_only = 1;
+        rec.hdr.meta_len = static_cast< uint32_t >(rec.meta.size());
+        return rec;
+    }
+
+    volume_handle restarted(volume_id_t const& id) {
+        g_helper->restart();
+        auto vol = hb()->get_volume(id);
+        EXPECT_TRUE(vol);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev() != nullptr; }));
+        return *vol;
+    }
+};
+
+// Every object received and the snapshot's context saved, but the install not completed: nuraft won't send that
+// snapshot again, so the restart completes it behind its barrier, then removes the record.
+TEST_F(CraftSnapshotReceiveRestartTest, AReceivedInstallCompletesAfterTheRestart) {
+    auto info = craft_vol_info("craft_vol_recv_complete");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const l = partition_with_a_snapshot(id);
+    auto const dev = (*vol)->craft_dev_ref();
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    ASSERT_TRUE(p) << p.error().message();
+    impl()->save_craft_snapshot_receive(received(id, *dev, l, *p));
+
+    auto const again = restarted(id);
+    ASSERT_TRUE(wait_until([&] { return !impl()->has_craft_snapshot_receive(id); })) << "the record stays";
+    EXPECT_FALSE(again->craft_dev()->snapshot_installing()) << "completed behind its barrier";
+    EXPECT_EQ(again->craft_dev()->term(), 7u);
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    auto const w = write_slot(again, hdr, 0);
+    EXPECT_TRUE(w) << w.error().message();
+    remove(id);
+}
+
+// A full install whose regions are all in but whose trailer isn't: the restart doesn't complete it, though nuraft
+// has the snapshot, because the trailer's W_hi bounds the fuzzy regions (without it the read gate would open below
+// them). Once the trailer is recorded, the next restart completes it.
+TEST_F(CraftSnapshotReceiveRestartTest, AFullInstallWithoutItsTrailerIsNotCompletedAtTheRestart) {
+    auto info = craft_vol_info("craft_vol_recv_no_trailer");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const l = partition_with_a_snapshot(id);
+    auto const dev = (*vol)->craft_dev_ref();
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    ASSERT_TRUE(p) << p.error().message();
+    auto rec = received(id, *dev, l, *p);
+    rec.hdr.control_only = 0; // no regions (total_lbas 0): next_region 1 is past the last
+    ASSERT_EQ(rec.hdr.w_hi, homeblocks::craft_snapshot::snapshot_receive_sb_t::k_no_trailer);
+    impl()->save_craft_snapshot_receive(rec);
+
+    auto again = restarted(id);
+    std::this_thread::sleep_for(std::chrono::seconds(2)); // the worker's first passes, had it any
+    EXPECT_TRUE(impl()->has_craft_snapshot_receive(id));
+    EXPECT_TRUE(again->craft_dev()->snapshot_installing()) << "completed without its trailer";
+
+    rec.hdr.w_hi = *p;
+    impl()->save_craft_snapshot_receive(rec);
+    again = restarted(id);
+    ASSERT_TRUE(wait_until([&] { return !impl()->has_craft_snapshot_receive(id); })) << "the record stays";
+    EXPECT_FALSE(again->craft_dev()->snapshot_installing());
+    remove(id);
+}
+
+// A record whose completion was durable before the restart (apply_snapshot() never came): removed, nothing redone.
+TEST_F(CraftSnapshotReceiveRestartTest, ACompletedRecordIsRemovedAtTheRestart) {
+    auto info = craft_vol_info("craft_vol_recv_completed");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const l = partition_with_a_snapshot(id);
+    auto rec = received(id, *(*vol)->craft_dev(), l, -1);
+    rec.hdr.completed = 1;
+    impl()->save_craft_snapshot_receive(rec);
+
+    auto const again = restarted(id);
+    ASSERT_TRUE(wait_until([&] { return !impl()->has_craft_snapshot_receive(id); })) << "the record stays";
+    EXPECT_FALSE(again->craft_dev()->snapshot_installing());
+    remove(id);
+}
+
+// A transfer whose context wasn't saved (the group's snapshot is older than its L) isn't completed at the restart:
+// nuraft sends that snapshot again, and the receiver resumes it. Meanwhile the replica stays behind its barrier and
+// refuses I/O. A completion attempt with a record other than the one saved (a newer transfer's) leaves it alone.
+TEST_F(CraftSnapshotReceiveRestartTest, AnInstallNuraftSendsAgainStaysBehindItsBarrier) {
+    auto info = craft_vol_info("craft_vol_recv_resume");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const l = partition_with_a_snapshot(id);
+    auto const dev = (*vol)->craft_dev_ref();
+    auto const p = dev->begin_snapshot_install(std::chrono::seconds(10));
+    ASSERT_TRUE(p) << p.error().message();
+    auto const rec = received(id, *dev, l + 1000, *p); // a snapshot past the one the group saved
+    impl()->save_craft_snapshot_receive(rec);
+
+    auto const again = restarted(id);
+    std::this_thread::sleep_for(std::chrono::seconds(2)); // the worker's first passes, had it any
+    EXPECT_TRUE(impl()->has_craft_snapshot_receive(id));
+    EXPECT_TRUE(again->craft_dev()->snapshot_installing());
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    EXPECT_FALSE(write_slot(again, hdr, 0)) << "the barrier admits no write";
+
+    // Another transfer's record, as one that replaced it would be: not this completion's.
+    auto other = rec;
+    other.hdr.p = rec.hdr.p + 1;
+    auto obj = homeblocks::craft_snapshot::decode(rec.meta.data(), rec.meta.size());
+    ASSERT_TRUE(obj);
+    auto const meta = std::get< homeblocks::craft_snapshot::snapshot_meta >(*obj);
+    EXPECT_TRUE(impl()->finish_received_snapshot_install(id, other, meta)) << "done with: left to the listener";
+    EXPECT_TRUE(again->craft_dev()->snapshot_installing());
+    EXPECT_TRUE(impl()->has_craft_snapshot_receive(id));
+    remove(id);
+}
+
+// A replica created for an install whose barrier wasn't saved yet (k_volume_pending) is empty: the restart holds it
+// behind the barrier before it's published, so a client never takes it for the volume.
+TEST_F(CraftSnapshotReceiveRestartTest, AReplicaCreatedForAnInstallComesBackHeld) {
+    auto info = craft_vol_info("craft_vol_recv_pending");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const l = partition_with_a_snapshot(id);
+    auto rec = received(id, *(*vol)->craft_dev(), l + 1000, -1);
+    rec.hdr.next_region = homeblocks::craft_snapshot::snapshot_receive_sb_t::k_volume_pending;
+    rec.hdr.control_only = 0;
+    impl()->save_craft_snapshot_receive(rec);
+
+    auto const again = restarted(id);
+    EXPECT_TRUE(again->craft_dev()->snapshot_installing()) << "published without its barrier";
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    EXPECT_FALSE(write_slot(again, hdr, 0)) << "the barrier admits no write";
+    EXPECT_TRUE(impl()->has_craft_snapshot_receive(id));
+    remove(id);
 }
 
 // After the partition's delete commits, its replica stays until HomeStore's reaper runs on_destroy (a minute in

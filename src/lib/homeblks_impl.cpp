@@ -529,6 +529,15 @@ void HomeBlocksImpl::on_init_complete() {
         },
         nullptr /*recovery_comp_cb*/, true /* do_crc */);
     homestore::hs()->meta_service().read_sub_sb(craft_snapshot_meta_name);
+    // And the transfers this member was installing, which their groups' listeners resume: the snapshot nuraft sends
+    // again continues after the cursor if it is the same transfer.
+    homestore::hs()->meta_service().register_handler(
+        craft_snapshot::snapshot_receive_meta_name,
+        [this](homestore::meta_blk* mblk, sisl::byte_view buf, size_t size) {
+            on_craft_snapshot_receive_meta_blk_found(std::move(buf), reinterpret_cast< void* >(mblk));
+        },
+        nullptr /*recovery_comp_cb*/, true /* do_crc */);
+    homestore::hs()->meta_service().read_sub_sb(craft_snapshot::snapshot_receive_meta_name);
     {
         std::lock_guard lk{craft_snapshot_mu_};
         std::erase_if(craft_snapshot_sbs_, [](auto& entry) {
@@ -537,7 +546,31 @@ void HomeBlocksImpl::on_init_complete() {
             entry.second.destroy();
             return true;
         });
+        std::erase_if(craft_snapshot_recv_sbs_, [](auto& entry) {
+            if (homestore::hs()->repl_service().get_repl_dev(entry.first)) { return false; }
+            LOGI("CRAFT snapshot receive record of group {}, which is gone: removed",
+                 boost::uuids::to_string(entry.first));
+            entry.second.destroy();
+            return true;
+        });
     }
+    // A replica created for an install whose barrier wasn't saved: one already reattached is held now, the others as
+    // they are published, which checks these records under the lock that publishes them.
+    {
+        std::vector< volume_id_t > pending;
+        {
+            std::lock_guard lk{craft_snapshot_mu_};
+            for (auto& [group, sb] : craft_snapshot_recv_sbs_)
+                if (sb->next_region == craft_snapshot::snapshot_receive_sb_t::k_volume_pending)
+                    pending.push_back(group);
+        }
+        for (auto const& group : pending) {
+            if (auto const vol = get_volume(group)) {
+                if (auto const dev = (*vol)->craft_dev_ref()) hold_pending_snapshot_install(group, *dev);
+            }
+        }
+    }
+    finish_received_snapshot_installs();
 
     // CRAFT groups' exposures, before the groups replay their logs onto them; a gone group's goes, as its snapshot's.
     homestore::hs()->meta_service().register_handler(
@@ -690,7 +723,9 @@ sisl::async::task< void > HomeBlocksImpl::reattach_craft_volume(volume_handle vo
     // than release the count, which would let a checkpoint cover them. Its restart recovers the partition again.
     status r;
     try {
-        r = co_await vol->reattach_craft_dev(std::move(journal), our_uuid());
+        r = co_await vol->reattach_craft_dev(std::move(journal), our_uuid(), [this, id = vol->id()](CraftReplDev& dev) {
+            hold_pending_snapshot_install(id, dev);
+        });
     } catch (std::exception const& e) {
         RELEASE_ASSERT(false, "CRAFT volume {}: its reattach threw: {}", vol->id_str(), e.what());
     } catch (...) { RELEASE_ASSERT(false, "CRAFT volume {}: its reattach threw", vol->id_str()); }

@@ -172,7 +172,8 @@ bool volume::init(bool is_recovery) {
     return true;
 }
 
-bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id) {
+bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id,
+                        std::function< void(CraftReplDev&) > const& before_serving) {
 #ifdef _PRERELEASE
     if (iomgr_flip::instance()->test_flip("craft_create_volume_init_error")) {
         LOGI("vol={}: flip craft_create_volume_init_error set, local create fails", id_str());
@@ -233,6 +234,9 @@ bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, pee
     state_change(volume_state::ONLINE);
 
     craft_dev_ = make_craft_dev(std::move(journal), my_id); // a new partition: nothing to recover
+    // Before the peers can poll it: a replica created for a snapshot install is held behind its barrier first, so a
+    // login's quorum never counts the empty replica.
+    if (before_serving) before_serving(*craft_dev_);
     serve_craft_peers();
     LOGI("Created CRAFT volume: {} uuid: {} ordinal: {} size: {} pdev: {} num_chunks: {} journal: {}/{}",
          vol_info_->name, id_str(), ordinal(), vol_info_->size_bytes, pdev_id, chunk_ids.size(), logdev_id,
@@ -258,7 +262,8 @@ void volume::reopen_craft_journal(std::function< void(shared< homestore::home_lo
         });
 }
 
-async_status volume::reattach_craft_dev(shared< homestore::home_log_store > journal, peer_id_t my_id) {
+async_status volume::reattach_craft_dev(shared< homestore::home_log_store > journal, peer_id_t my_id,
+                                        std::function< void(CraftReplDev&) > const& before_publish) {
     // Counted in flight until the device is published: the volume's destroy, which removes the journal and the state
     // record the recovery reads, waits for it, or is seen here (as by a CRAFT op, see craft_api.cpp).
     vol_io_guard const guard{shared_from_this()};
@@ -269,31 +274,88 @@ async_status volume::reattach_craft_dev(shared< homestore::home_log_store > jour
     auto dev = make_craft_dev(std::move(journal), my_id);
     // Nothing reaches the device before it recovered. A recovery that fails faults the partition (logged), which then
     // refuses client I/O and peer fetches.
+    // Held before recover() requeues the pending entries (a replica created for an install), and checked again where
+    // it's published, for a record loaded meanwhile.
+    if (before_publish) before_publish(*dev);
     auto const recovered = co_await dev->recover();
+    auto const delivered = publish_craft_dev(dev, recovered.has_value(), before_publish);
+    serve_craft_peers();
+    LOGI("CRAFT volume: {} uuid: {} reattached to its journal, {} entr(ies) held meanwhile", vol_info_->name, id_str(),
+         delivered);
+    co_return recovered;
+}
+
+size_t volume::publish_craft_dev(shared< CraftReplDev > const& dev, bool recovered,
+                                 std::function< void(CraftReplDev&) > const& before_publish) {
+    size_t delivered = 0;
     // Then the entries committed meanwhile, in log order and outside the lock, ahead of any that commits from now on:
     // those wait in the hold until it is empty and the device published.
-    size_t delivered = 0;
     for (;;) {
         std::vector< held_craft_entry > held;
         {
             std::lock_guard lk{craft_hold_mu_};
             if (craft_held_.empty()) {
+                if (recovered && before_publish) before_publish(*dev);
                 craft_dev_expected_ = false;
                 craft_dev_ = dev;
                 break;
             }
             held.swap(craft_held_);
         }
+        // In the order they were held: a pin taken at its entry's pre-commit comes ahead of the commits held after it
+        // (a ReleaseRetain's among them), and a rollback or a release after it.
         for (auto& e : held) {
-            dev->raft_listener().on_commit(e.lsn, sisl::blob{e.header.data(), static_cast< uint32_t >(e.header.size())},
-                                           sisl::blob{e.key.data(), static_cast< uint32_t >(e.key.size())}, {}, e.ctx);
+            switch (e.what) {
+            case held_craft_entry::kind::pin:
+                dev->pin_retain(e.lsn, e.digest, e.w, e.entry);
+                break;
+            case held_craft_entry::kind::unpin:
+                dev->unpin_retain(e.lsn, e.digest, e.entry);
+                break;
+            case held_craft_entry::kind::commit:
+                dev->raft_listener().on_commit(
+                    e.lsn, sisl::blob{e.header.data(), static_cast< uint32_t >(e.header.size())},
+                    sisl::blob{e.key.data(), static_cast< uint32_t >(e.key.size())}, {}, e.ctx);
+                ++delivered;
+                break;
+            }
         }
-        delivered += held.size();
     }
-    serve_craft_peers();
-    LOGI("CRAFT volume: {} uuid: {} reattached to its journal, {} entr(ies) held meanwhile", vol_info_->name, id_str(),
-         delivered);
-    co_return recovered;
+    return delivered;
+}
+
+shared< CraftReplDev > volume::unpublish_craft_dev_for_test() {
+    std::lock_guard lk{craft_hold_mu_};
+    craft_dev_expected_ = true;
+    return std::exchange(craft_dev_, nullptr);
+}
+
+void volume::pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w, int64_t entry) {
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            if (craft_dev_expected_ && !is_destroying())
+                craft_held_.push_back(held_pin(held_craft_entry::kind::pin, raft_idx, digest, w, entry));
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->pin_retain(raft_idx, digest, w, entry);
+}
+
+void volume::unpin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t entry) {
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            if (craft_dev_expected_ && !is_destroying())
+                craft_held_.push_back(held_pin(held_craft_entry::kind::unpin, raft_idx, digest, -1, entry));
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->unpin_retain(raft_idx, digest, entry);
 }
 
 void volume::fault_unreplayed_craft() {
@@ -317,10 +379,11 @@ bool volume::deliver_craft_entry(int64_t lsn, sisl::blob const& header, sisl::bl
         if (craft_dev_) {
             dev = craft_dev_;
         } else if (craft_dev_expected_ && !is_destroying()) {
-            craft_held_.push_back({lsn,
-                                   {header.cbytes(), header.cbytes() + header.size()},
-                                   {key.cbytes(), key.cbytes() + key.size()},
-                                   ctx});
+            craft_held_.push_back({.what = held_craft_entry::kind::commit,
+                                   .lsn = lsn,
+                                   .header = {header.cbytes(), header.cbytes() + header.size()},
+                                   .key = {key.cbytes(), key.cbytes() + key.size()},
+                                   .ctx = ctx});
             return true;
         } else {
             return false;
