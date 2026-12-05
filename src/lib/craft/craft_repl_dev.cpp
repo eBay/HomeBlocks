@@ -2944,12 +2944,9 @@ async_result< craft::read_result > CraftReplDev::read_impl(int64_t read_lsn, uin
              max_io_len);
         co_return std::unexpected(make_error_condition(std::errc::invalid_argument));
     }
-    // Unlike commit_lsn/all_committed_lsn on the write path, read_lsn has no "-1 means unset"
-    // convention -- it is always a horizon the caller must have a real value for. A negative value
-    // here would silently make every overlay entry's `it->second.lsn <= read_lsn` clamp check false
-    // (since no real lsn is negative), serving a read that looks committed-only rather than the
-    // explicit rejection a malformed request deserves.
-    if (read_lsn < 0) {
+    // read_lsn=-1 means nothing is committed yet: the horizon check below rejects it as HORIZON_STALE
+    // once the index holds anything, so it only ever serves zeros for a never-committed volume.
+    if (read_lsn < -1) {
         LOGW("read rejected: negative read_lsn={}", read_lsn);
         co_return std::unexpected(make_error_condition(std::errc::invalid_argument));
     }
