@@ -3977,6 +3977,12 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
     bool fault_pending = false;
     {
         std::lock_guard lk{apply_mu_};
+        if (replay) {
+            // Off the held list in the section that decides it, so an image taken meanwhile holds it held or decided.
+            // Not at its front: stop_apply() dropped the list and answered its proposer already.
+            if (install_held_.empty() || install_held_.front().entry.lsn != entry.lsn) return;
+            install_held_.pop_front();
+        }
         if (apply_stopped_) {
             rejected = std::make_error_condition(std::errc::operation_canceled);
         } else if (faulted_.load(std::memory_order_acquire)) {
@@ -3984,13 +3990,14 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
             // journal stay as the fault left them, for whoever recovers it by hand. Entries held while a recovery that
             // failed ran end here too.
             rejected = make_error_condition(volume_error::INTERNAL_ERROR);
+        } else if (!replay && entry.lsn <= restored_raft_idx_) {
+            // Applied before the restart, and its effects restored from the image: applying it again could e.g. free
+            // the blocks of a slot it voided a second time. Or held when the image was taken, and held (or decided)
+            // again from it: the log replay delivering it once more must not hold it twice. Checked before the hold.
+            applied_before_restart = restored_raft_idx_;
         } else if (holding_for_install_ && !replay) {
             install_held_.push_back(InstallHeldCommit{.entry = std::move(entry), .empty_slots = empty_slots});
             return;
-        } else if (entry.lsn <= restored_raft_idx_) {
-            // Applied before the restart, and its effects restored from the image: applying it again could e.g. free
-            // the blocks of a slot it voided a second time.
-            applied_before_restart = restored_raft_idx_;
         } else {
             // Fences take effect at commit; only I/O waits for the queue. Both session rules below are decided here,
             // in log order, so every replica decides them the same way.
@@ -4541,10 +4548,32 @@ async_status CraftReplDev::recover() {
 // fence) are in the image too: it applies as is.
 void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
     bool start = false;
+    bool decide_held = false;
     {
         std::lock_guard lk{apply_mu_};
         for (auto const& p : pending) {
             if (p.raft_idx <= restored_raft_idx_) continue; // applied before the restart
+            if (p.held) {
+                // Committed behind an install barrier, undecided: held again, behind the barrier the image restored
+                // (decided when the install completes), or decided below, on the restored state, if the install had
+                // completed. The log replay delivering it again skips it (restored_raft_idx_).
+                restored_raft_idx_ = p.raft_idx;
+                if (std::any_of(install_held_.begin(), install_held_.end(),
+                                [&p](auto const& h) { return h.entry.lsn == p.raft_idx; }))
+                    continue; // held already
+                install_held_.push_back(InstallHeldCommit{.entry = PendingApply{.lsn = p.raft_idx,
+                                                                                .type = p.type,
+                                                                                .rs_commit_lsn = p.rs_commit_lsn,
+                                                                                .client_token = p.client_token,
+                                                                                .term = p.term,
+                                                                                .login_term = p.login_term},
+                                                          .empty_slots = p.empty_slots});
+                if (!holding_for_install_) {
+                    holding_for_install_ = true;
+                    decide_held = true;
+                }
+                continue;
+            }
             {
                 std::lock_guard sl{state_mu_};
                 if (p.type == CraftEntryType::InternalLogin) login_fence_term_ = std::max(login_fence_term_, p.term);
@@ -4559,12 +4588,14 @@ void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
                                                 .client_token = p.client_token,
                                                 .to_free = p.to_free,
                                                 .term = p.term,
+                                                .login_term = p.login_term,
                                                 .empty_slots = p.empty_slots});
             restored_raft_idx_ = p.raft_idx; // the log replay delivers it too
         }
         start = !apply_queue_.empty() && !apply_paused_ && !std::exchange(apply_running_, true);
     }
     if (start) detail::detach(drain_apply());
+    if (decide_held) release_install_held_commits();
 }
 
 // ─── durable partition state (S8 / SDSTOR-22745) ─────────────────────────────
@@ -4631,9 +4662,12 @@ struct PendingRecord { // followed by n_free int64_t: CraftPendingEntry::to_free
     uint64_t term;
     uint32_t n_free;
 };
-// v6: followed by n_free int64_t, then n_verdicts int64_t: CraftPendingEntry::empty_slots.
+// v6: followed by n_free int64_t, then n_verdicts int64_t: CraftPendingEntry::empty_slots. login_term and held
+// (CraftPendingEntry) were added to v6 before any release wrote it, so v6 has one record layout.
 struct PendingRecordV6 : PendingRecord {
     uint32_t n_verdicts;
+    uint64_t login_term;
+    uint8_t held;
 };
 #pragma pack(pop)
 } // namespace
@@ -4692,6 +4726,8 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
                                                          .term = p.term,
                                                          .n_free = static_cast< uint32_t >(p.to_free.size())};
         r.n_verdicts = static_cast< uint32_t >(p.empty_slots.size());
+        r.login_term = p.login_term;
+        r.held = p.held ? 1 : 0;
         std::memcpy(out.data() + off, &r, sizeof(r));
         off += sizeof(r);
         for (auto const* v : {&p.to_free, &p.empty_slots}) {
@@ -4772,7 +4808,8 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         s.logins.emplace_hint(s.logins.end(), r.term, r.rs_commit_lsn);
     }
     int64_t prev_idx = -1;
-    // A v6 record also counts its verdicts.
+    bool seen_held = false;
+    // A v6 record also counts its verdicts, and says whether it is held.
     size_t const rsize = h.version == k_durable_version ? sizeof(PendingRecordV6) : sizeof(PendingRecord);
     for (uint32_t i = 0; i < h.n_pending; ++i) {
         PendingRecordV6 r{};
@@ -4785,11 +4822,17 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
             type != CraftEntryType::LoginAborted && type != CraftEntryType::InternalLogout)
             return std::nullopt;
         if ((len - off) / sizeof(int64_t) < r.n_free) return std::nullopt;
+        // A held entry is undecided, so it frees nothing yet; and it committed behind the barrier, after every entry
+        // decided before it: once one is held, the rest are.
+        if (r.held > 1 || (r.held && r.n_free != 0) || (seen_held && !r.held)) return std::nullopt;
+        seen_held = seen_held || r.held;
         CraftPendingEntry p{.raft_idx = r.raft_idx,
                             .type = type,
                             .rs_commit_lsn = r.rs_commit_lsn,
                             .client_token = r.client_token,
-                            .term = r.term};
+                            .term = r.term,
+                            .login_term = r.login_term,
+                            .held = r.held != 0};
         p.to_free.resize(r.n_free);
         std::memcpy(p.to_free.data(), buf + off, r.n_free * sizeof(int64_t));
         off += r.n_free * sizeof(int64_t);
@@ -4972,6 +5015,10 @@ async_status CraftReplDev::run_persist() {
             if (applying_) image.pending.push_back(*applying_);
             for (auto const& e : apply_queue_)
                 image.pending.push_back(e.as_pending());
+            // Committed behind the install barrier, after every queued entry: HomeStore's log replay skips what a
+            // checkpoint covers, so they go in the image, undecided.
+            for (auto const& h : install_held_)
+                image.pending.push_back(h.as_pending());
         }
         // An escaping exception would end the writer with persist_running_ still set: no persist would complete again.
         status r;
@@ -6494,10 +6541,12 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         // yet; the Sync or login that certifies it marks it missing then, and reads here stay refused until commit_lsn
         // reaches the gate. A control-only install's too: its own slots above S (up to P) were acked here but aren't
         // certified, so they stay out of catch-up, and P stays the read gate.
-        last_append = std::max(commit, t.sync_watermark);
-        // The Empty verdicts: this member's at or below the new commit_lsn (indexed history), and the shipped ones,
-        // which include the donor's at or below its W.
-        std::erase_if(empty_lsns_, [commit](int64_t e) { return e > commit; });
+        // This member's own committed Sync watermark counts too, whether or not its Sync is still queued: a Sync that
+        // applied here certified its range, and catch-up may only fetch below a committed watermark.
+        last_append = std::max({commit, t.sync_watermark, applied_sync_lsn_});
+        // The Empty verdicts: all of this member's, and the shipped ones (the donor's up to its S). Committed verdicts
+        // are final on every member, so the union is right, and one of this member's above the new commit_lsn is kept
+        // whether its Sync is queued or has applied: dropped, a late write to that slot would be taken.
         empty_lsns_.insert(t.empty_lsns.begin(), t.empty_lsns.end());
         state_.commit_lsn = commit;
         indexing_lsn_ = commit;
@@ -6649,18 +6698,17 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
 
 void CraftReplDev::release_install_held_commits() {
     for (;;) {
-        std::deque< InstallHeldCommit > held;
+        InstallHeldCommit h;
         {
             std::lock_guard lk{apply_mu_};
             if (install_held_.empty()) {
                 holding_for_install_ = false;
                 return;
             }
-            held.swap(install_held_);
+            h = install_held_.front(); // a copy: it stays on the list until enqueue_apply() decides it
         }
-        // Outside the lock, as nuraft delivers them; one that commits meanwhile is held, and taken at the next turn.
-        for (auto& h : held)
-            enqueue_apply(std::move(h.entry), h.empty_slots, true /* replay */);
+        // Outside the lock, as nuraft delivers them; one that commits meanwhile is held behind it, in log order.
+        enqueue_apply(std::move(h.entry), h.empty_slots, true /* replay */);
     }
 }
 

@@ -135,6 +135,9 @@ std::optional< snapshot_object > decode_meta(reader& r) {
     if (m.lba_size == 0 || (m.total_lbas > 0 && m.region_lbas == 0) ||
         m.region_count != region_count(m.total_lbas, m.region_lbas))
         return std::nullopt;
+    // The trailer is object (region_count + 1, 0), so region_count + 1 must be an encodable region: a larger count
+    // leaves the mandatory trailer without an ID the receiver can ask for.
+    if (m.region_count >= k_max_region) return std::nullopt;
     return m;
 }
 

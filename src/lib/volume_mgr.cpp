@@ -35,6 +35,15 @@
 
 namespace homeblocks {
 
+namespace {
+// Whether `a` and `b` point at the same group, compared by owner (control block), not address: a weak pointer keeps
+// its control block, so a later group at a freed group's address is never taken for it. Two empty ones (no group
+// then) are the same record.
+bool same_group(std::weak_ptr< void const > const& a, std::weak_ptr< void const > const& b) {
+    return !a.owner_before(b) && !b.owner_before(a);
+}
+} // namespace
+
 void HomeBlocksImpl::on_vol_meta_blk_found(sisl::byte_view const& buf, void* cookie) {
     auto vol_ptr = volume::make_volume(buf, cookie, volume_chunk_selector_, index_chunk_selector_);
     auto id = vol_ptr->id();
@@ -1104,13 +1113,29 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
     // A member that left the group already (a purge here, or a DeleteVolume applied) is out of it: no replica to make,
     // as on_create_volume_commit() decides. The group is looked up before vol_lock_: never call into HomeStore holding
     // it.
+    //
+    // In flight from before the group is checked, until the teardown's record is looked for below: a teardown that
+    // finds no replica keeps its record only while a creation is in flight. One that starts after this check sees the
+    // group going away (its stage is set before on_destroy, and on_craft_group_left() runs after permanent_destroy()),
+    // so it needs no record; one that checked before is in flight here, and the teardown keeps its record for it.
+    {
+        std::lock_guard lk{craft_destroyed_mu_};
+        craft_snapshot_creating_.insert(id);
+    }
+    // Each way out leaves it once: the early returns and a failed create here, a published replica below.
+    auto const end_creation = [this, &id]() {
+        std::lock_guard lk{craft_destroyed_mu_};
+        craft_snapshot_creating_.erase(craft_snapshot_creating_.find(id));
+    };
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
     if (!group || is_going_away(**group) || is_craft_destroyed(id)) {
+        end_creation();
         LOGW("vol={}: this member left the group, no replica created from the snapshot", boost::uuids::to_string(id));
         return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
     }
     auto const guard = hold_off_shutdown();
     if (!guard) {
+        end_creation();
         LOGW("vol={}: HomeBlocks is shutting down, no replica created from the snapshot", boost::uuids::to_string(id));
         return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
     }
@@ -1134,21 +1159,25 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
     // The group may have left while the replica was made. Its teardown (on_craft_group_left()) records itself, then
     // looks for the replica; this looks for that record once the replica is published. Whichever erases the record
     // removes the replica, once the group is out of HomeStore's map: the teardown if it found the replica, else this.
-    // A record of another group (one destroyed before this group was made) is only dropped.
+    // A record of another group (one destroyed before this group was made) is only dropped. The record is looked for
+    // and this creation leaves craft_snapshot_creating_ under one lock, so a teardown never drops a record this still
+    // has to see.
+    if (!st) end_creation();
     if (st) {
         bool missed = false;
         {
             std::lock_guard lk{craft_destroyed_mu_};
             if (auto it = craft_left_without_replica_.find(id); it != craft_left_without_replica_.end()) {
-                missed = it->second == group->get();
+                missed = same_group(it->second, std::weak_ptr< void const >{*group});
                 craft_left_without_replica_.erase(it);
             }
+            craft_snapshot_creating_.erase(craft_snapshot_creating_.find(id));
         }
         auto const vol = get_volume(id);
         if (missed && vol) {
             LOGW("vol={}: the group left while its replica was created from the snapshot: removed",
                  boost::uuids::to_string(id));
-            remove_replica_once_group_gone(id, group->get(), *vol);
+            remove_replica_once_group_gone(id, *group, *vol);
             return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
         }
         // Announced as a create is, now that the install barrier guards it.
@@ -1492,7 +1521,8 @@ void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {
     // The wait below goes by the group, not the id, and the removal only takes that replica, because a create retried
     // under the same id can install a new group and replica meanwhile, which must not be removed.
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
-    void const* const destroyed = group ? group->get() : nullptr;
+    std::weak_ptr< void const > destroyed;
+    if (group) destroyed = *group;
     // Recorded before the replica is looked for, as a snapshot's creation of one publishes it before it looks for this
     // record: either this finds the replica, or that creation finds the record. Whichever erases the record removes
     // the replica, so it is removed once (see create_craft_volume_from_snapshot()).
@@ -1501,17 +1531,22 @@ void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {
         craft_left_without_replica_.insert_or_assign(id, destroyed);
     }
     auto const vol = get_volume(id);
-    if (!vol) return; // none yet: one a snapshot is creating meanwhile finds the record and removes itself
-    {
-        std::lock_guard lk{craft_destroyed_mu_};
-        auto const it = craft_left_without_replica_.find(id);
-        if (it == craft_left_without_replica_.end() || it->second != destroyed) return; // the creation took it
-        craft_left_without_replica_.erase(it);
+    std::unique_lock lk{craft_destroyed_mu_};
+    auto const it = craft_left_without_replica_.find(id);
+    if (it == craft_left_without_replica_.end() || !same_group(it->second, destroyed)) return; // the creation took it
+    if (!vol) {
+        // None yet: one a snapshot is creating meanwhile finds the record and removes itself. With no creation in
+        // flight, none can need the record (see create_craft_volume_from_snapshot()), so it goes now rather than
+        // staying behind the freed group.
+        if (!craft_snapshot_creating_.contains(id)) craft_left_without_replica_.erase(it);
+        return;
     }
+    craft_left_without_replica_.erase(it);
+    lk.unlock();
     remove_replica_once_group_gone(id, destroyed, *vol);
 }
 
-void HomeBlocksImpl::remove_replica_once_group_gone(volume_id_t const& id, void const* destroyed,
+void HomeBlocksImpl::remove_replica_once_group_gone(volume_id_t const& id, std::weak_ptr< void const > destroyed,
                                                     volume_handle const& replica) {
     // Counted before the shutdown check, as start_volume_removal() does: shutdown sets its flag before it checks the
     // count, so either it waits for this, or this sees the flag. A replica left by a shutdown is removed at the next
@@ -1525,10 +1560,12 @@ void HomeBlocksImpl::remove_replica_once_group_gone(volume_id_t const& id, void 
     // every group still in it. So the removal waits until that group has left the map, however long that takes,
     // because removing earlier forces a checkpoint whose flush writes the freed superblock. On a thread of its own,
     // not a reactor, which it would block. A shutdown ends the wait, leaving the replica to the next boot.
-    std::thread([this, id, destroyed, replica]() {
+    // The group is compared by owner, not address: a later group of the same id can reuse a freed group's address,
+    // and this would then wait while that live group stays.
+    std::thread([this, id, destroyed = std::move(destroyed), replica]() {
         while (!is_shutting_down()) {
             auto const current = homestore::hs()->repl_service().get_repl_dev(id);
-            if (!current || current->get() != destroyed) {
+            if (!current || !same_group(destroyed, std::weak_ptr< void const >{*current})) {
                 on_craft_group_destroyed(id, replica);
                 break;
             }

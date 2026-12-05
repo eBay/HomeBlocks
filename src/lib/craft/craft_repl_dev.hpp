@@ -468,6 +468,13 @@ struct CraftPendingEntry {
     // SyncRSCommitLSN: its Empty verdicts, made at its commit. A snapshot install completing ahead of its apply
     // replaces the state they were made on, and makes them again (complete_snapshot_install()).
     std::vector< int64_t > empty_slots{};
+    // SyncRSCommitLSN: the login attempt's term, for a login's Sync (PendingApply::login_term).
+    uint64_t login_term{0};
+    // Committed behind an install barrier and not decided yet (CraftReplDev::install_held_): none of its commit-time
+    // effects is made, so a restart decides it, behind the barrier if the image restores one, else at once. Its
+    // empty_slots are its payload's verdicts, and to_free is empty. Held, because HomeStore's log replay skips the
+    // entries a checkpoint covers: an entry the image left out could be lost.
+    bool held{false};
 
     bool operator==(CraftPendingEntry const&) const = default;
 };
@@ -1437,14 +1444,16 @@ private:
                                      .client_token = client_token,
                                      .term = term,
                                      .to_free = to_free,
-                                     .empty_slots = empty_slots};
+                                     .empty_slots = empty_slots,
+                                     .login_term = login_term};
         }
     };
     // Admits a committed entry: unless the queue is stopped, makes its commit-time effects (a Sync's state change from
     // empty_slots, or its rejection if a committed login replaced its session; a newer InternalLogin's write fence and
     // truncation, or its rejection if a committed Sync is past its watermark) and queues the rest. Under apply_mu_, so
     // once stop_apply() has run, nothing changes.
-    // `replay`: one held during an install, decided now (see install_held_).
+    // `replay`: one held during an install, decided now (see install_held_): the front of install_held_, which this
+    // takes off the list as it decides it, or one stop_apply() has dropped meanwhile, which is left alone.
     void enqueue_apply(PendingApply entry, std::vector< int64_t > const& empty_slots = {}, bool replay = false);
     // Decides the entries held during an install, in log order, on the state it left (or the one a lowered barrier
     // kept), then stops holding.
@@ -1473,11 +1482,23 @@ private:
     // Behind an install barrier, the entries that commit are held here, undecided, until the install completes (or the
     // barrier is lowered): their commit-time rules (a login's fence, a logout's or a Sync's session check) are decided
     // against the control state, which the snapshot's tuple replaces or merges into. Decided before, a logout of the
-    // snapshot's newer session would be rejected against the old one, and that client stay active. Not durable: the
-    // log replay at a restart delivers them again, as nothing applied them. Guarded by apply_mu_.
+    // snapshot's newer session would be rejected against the old one, and that client stay active. Durable: the image
+    // holds them as held pending entries (CraftPendingEntry::held), because HomeStore's log replay skips the entries a
+    // checkpoint covers, and a checkpoint can cover them. Each leaves the list in the same apply_mu_ section that
+    // decides it (enqueue_apply() with `replay`), so an image holds it either held or decided, never neither.
+    // Guarded by apply_mu_.
     struct InstallHeldCommit {
         PendingApply entry;
         std::vector< int64_t > empty_slots;
+
+        // As the durable image holds it: undecided, with its payload's verdicts.
+        CraftPendingEntry as_pending() const {
+            auto p = entry.as_pending();
+            p.to_free.clear();
+            p.empty_slots = empty_slots;
+            p.held = true;
+            return p;
+        }
     };
     bool holding_for_install_{false};
     std::deque< InstallHeldCommit > install_held_;

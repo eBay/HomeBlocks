@@ -3570,6 +3570,80 @@ TEST_F(CraftRaftEntriesTest, ALogoutCommittedDuringAnInstallIsDecidedOnTheSnapsh
     EXPECT_TRUE(outcome->has_value());
 }
 
+// A commit held behind the barrier goes in every image taken meanwhile, undecided: a checkpoint covering its RAFT
+// index makes HomeStore's replay skip it, so the image is its only copy. Decided, it leaves the held list in the same
+// step, and the next image has its effect instead.
+TEST_F(CraftRaftEntriesTest, ACommitHeldBehindTheBarrierGoesInTheImage) {
+    auto* store = with_store();
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    commit(110, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(42, /*term=*/9));
+    ASSERT_TRUE(homeblocks::detail::sync_get(persist()));
+    ASSERT_TRUE(store->saved);
+    ASSERT_EQ(store->saved->pending.size(), 1u);
+    EXPECT_EQ(
+        store->saved->pending[0],
+        (CraftPendingEntry{
+            .raft_idx = 110, .type = CraftEntryType::InternalLogout, .client_token = 42, .term = 9, .held = true}));
+    EXPECT_EQ(store->saved->logged_out_term, 0u) << "undecided";
+
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100,
+        .tuple = craft_snapshot::control_tuple{
+            .session_term = 9, .client_token = 42, .data_watermark = -1, .logins = {{9, -1}}}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    ASSERT_TRUE(homeblocks::detail::sync_get(persist()));
+    EXPECT_EQ(store->saved->logged_out_term, 9u);
+    EXPECT_TRUE(
+        std::none_of(store->saved->pending.begin(), store->saved->pending.end(), [](auto const& e) { return e.held; }));
+}
+
+// A restart behind the barrier holds the image's held commits again, and decides them when the install completes; the
+// log replay delivering one again doesn't hold it twice.
+TEST_F(CraftRaftEntriesTest, AHeldCommitIsHeldAgainBehindARestoredBarrier) {
+    auto image = sample_state(); // last applied raft index 9, session term 3
+    image.read_gate = CraftReplDev::k_install_in_progress;
+    image.install_p = 1;
+    image.pending = {CraftPendingEntry{
+        .raft_idx = 110, .type = CraftEntryType::InternalLogout, .client_token = 42, .term = 9, .held = true}};
+    restart(image, page_slots({0, 1}));
+    ASSERT_FALSE(dev_->is_faulted());
+    ASSERT_TRUE(dev_->snapshot_installing());
+    EXPECT_EQ(dev_->logged_out_term(), 0u) << "held";
+    commit(110, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(42, /*term=*/9)); // the replay
+
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100,
+        .tuple = craft_snapshot::control_tuple{
+            .session_term = 9, .client_token = 42, .data_watermark = -1, .logins = {{9, -1}}}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_EQ(dev_->logged_out_term(), 9u) << "decided on the snapshot's session";
+    EXPECT_TRUE(dev_->logged_out());
+    EXPECT_EQ(dev_->invariant_violations(), std::vector< std::string >{});
+}
+
+// An image taken after the install completed but before its held commits were decided restores no barrier: the
+// restart decides them at once, on the restored (installed) state.
+TEST_F(CraftRaftEntriesTest, AHeldCommitIsDecidedAtARestartWithoutABarrier) {
+    auto image = sample_state();
+    image.term = 9;
+    image.client_token = 42;
+    image.logins = {{9, 6}};
+    image.pending = {CraftPendingEntry{
+        .raft_idx = 110, .type = CraftEntryType::InternalLogout, .client_token = 42, .term = 9, .held = true}};
+    auto* store = restart(image, page_slots({0, 1}));
+    ASSERT_FALSE(dev_->is_faulted());
+    EXPECT_FALSE(dev_->snapshot_installing());
+    EXPECT_EQ(dev_->logged_out_term(), 9u);
+    EXPECT_TRUE(dev_->logged_out());
+    commit(110, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(42, /*term=*/9)); // the replay
+    ASSERT_TRUE(homeblocks::detail::sync_get(persist()));
+    EXPECT_TRUE(store->saved->pending.empty());
+    EXPECT_EQ(store->saved->logged_out_term, 9u);
+}
+
 // A logout behind an install barrier is refused as OFFLINE, as a login is: the replica's session is the one from
 // before the install, and STALE_TERM from it would read as "already logged out".
 TEST_F(CraftRaftEntriesTest, ALogoutIsRefusedBehindAnInstallBarrier) {
@@ -3751,6 +3825,31 @@ TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheCommitTimeEffectsOfASyncAboveIt) {
     ASSERT_TRUE(st) << st.error().message();
     EXPECT_EQ(dev_->commit_lsn(), 3);
     EXPECT_TRUE(dev_->is_empty_slot(7)) << "the queued Sync's verdict was dropped";
+    EXPECT_EQ(dev_->last_append_lsn(), 8);
+    for (int64_t l : {4, 5, 6, 8})
+        EXPECT_TRUE(dev_->is_missing(l)) << "slot " << l;
+    EXPECT_FALSE(dev_->is_missing(7));
+    EXPECT_TRUE(dev_->durable_state().empty_lsns.contains(7));
+}
+
+// The same for a Sync that has applied, so is no longer queued: this member's own verdicts and Sync watermark are kept
+// through the install, because committed verdicts are final on every member. Dropped, a late write to the voided slot
+// would be taken, and catch-up would lose the range the Sync certified.
+TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApplied) {
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 8});
+    dev_->seed_lsns(8, {});
+    dev_->seed_commit_lsn(3);
+    commit(110, make_header(CraftEntryType::SyncRSCommitLSN),
+           make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/8, /*client_token=*/0, /*empty_slots=*/{7}));
+    ASSERT_TRUE(dev_->is_empty_slot(7));
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1});
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/5, *p, /*control_only=*/false);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+    EXPECT_TRUE(dev_->is_empty_slot(7)) << "the applied Sync's verdict was dropped";
     EXPECT_EQ(dev_->last_append_lsn(), 8);
     for (int64_t l : {4, 5, 6, 8})
         EXPECT_TRUE(dev_->is_missing(l)) << "slot " << l;
@@ -4142,6 +4241,33 @@ TEST(CraftDurableStateCodec, RoundTripsAPendingSyncsVerdicts) {
     EXPECT_FALSE(decode_durable_state(cut.data(), cut.size()));
 }
 
+// An entry held behind an install barrier goes in the image undecided, with its login term and its payload's verdicts:
+// HomeStore's log replay skips what a checkpoint covers. Held entries come last and free nothing.
+TEST(CraftDurableStateCodec, RoundTripsHeldEntries) {
+    auto s = sample_state();
+    auto logout = CraftPendingEntry{
+        .raft_idx = 11, .type = CraftEntryType::InternalLogout, .client_token = 42, .term = 9, .held = true};
+    auto sync = pending_sync(12, 8);
+    sync.term = 9;
+    sync.login_term = 10;
+    sync.empty_slots = {8};
+    sync.held = true;
+    s.pending = {pending_sync(10, 7, {5}), logout, sync};
+    auto const bytes = encode_durable_state(s);
+    auto const d = decode_durable_state(bytes.data(), bytes.size());
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(*d, s);
+
+    auto bad = s;
+    bad.pending[2].to_free = {3}; // undecided: frees nothing yet
+    auto img = encode_durable_state(bad);
+    EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
+    bad = s;
+    bad.pending[2].held = false; // decided after one held
+    img = encode_durable_state(bad);
+    EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
+}
+
 // A v5 image with entries still queued decodes after an upgrade: its pending records are shorter (no verdict count),
 // and keep their fields and frees, with no verdicts.
 TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
@@ -4163,7 +4289,7 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
     off += lists;
     for (auto const& p : s.pending) {
         v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + k_v5_record);
-        off += k_v5_record + sizeof(uint32_t); // the verdict count
+        off += k_v5_record + sizeof(uint32_t) + sizeof(uint64_t) + 1; // the verdict count, login_term, held
         v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + p.to_free.size() * sizeof(int64_t));
         off += (p.to_free.size() + p.empty_slots.size()) * sizeof(int64_t);
     }
@@ -4216,8 +4342,9 @@ TEST(CraftDurableStateCodec, RejectsMalformedPendingEntries) {
     auto s = sample_state();
     s.pending = {pending_sync(10, 7, {5}), pending_login(11, 55, 6)};
     auto const good = encode_durable_state(s);
-    // packed: raft_idx, type, rs_commit_lsn, client_token, term, n_free, n_verdicts (the login has neither)
-    size_t const record = 41;
+    // packed: raft_idx, type, rs_commit_lsn, client_token, term, n_free, n_verdicts (the login has neither),
+    // login_term, held
+    size_t const record = 41 + sizeof(uint64_t) + 1;
     size_t const second = good.size() - record;
 
     EXPECT_FALSE(decode_durable_state(good.data(), good.size() - 1).has_value()); // cut short
@@ -4230,7 +4357,7 @@ TEST(CraftDurableStateCodec, RejectsMalformedPendingEntries) {
     EXPECT_FALSE(decode_durable_state(create_volume.data(), create_volume.size()).has_value());
     auto overrun = good;
     uint32_t const one = 1;
-    std::memcpy(overrun.data() + good.size() - sizeof(uint32_t), &one, sizeof(one)); // a free past the end
+    std::memcpy(overrun.data() + second + 37, &one, sizeof(one)); // n_verdicts: a verdict past the end
     EXPECT_FALSE(decode_durable_state(overrun.data(), overrun.size()).has_value());
 }
 

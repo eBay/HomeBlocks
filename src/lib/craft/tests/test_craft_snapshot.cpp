@@ -149,6 +149,19 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
     buf = encode(m);
     EXPECT_FALSE(decode(buf.data(), buf.size())) << "blocks but no region size";
 
+    // The trailer is (region_count + 1, 0): a count of k_max_region leaves it without an ID; one less still fits.
+    m = sample_meta();
+    m.total_lbas = k_max_region;
+    m.region_lbas = 1;
+    m.region_count = region_count(m.total_lbas, m.region_lbas);
+    buf = encode(m);
+    EXPECT_FALSE(decode(buf.data(), buf.size())) << "no ID left for the trailer";
+    m.total_lbas = k_max_region - 1;
+    m.region_count = region_count(m.total_lbas, m.region_lbas);
+    buf = encode(m);
+    EXPECT_TRUE(decode(buf.data(), buf.size())) << "the trailer is region k_max_region";
+    EXPECT_TRUE((obj_id{.region = m.region_count + 1, .batch = 0}.pack()));
+
     auto b = sample_batch();
     std::swap(b.lbas[0], b.lbas[1]);
     buf = encode(b);

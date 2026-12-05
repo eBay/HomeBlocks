@@ -252,6 +252,12 @@ std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
     region_lbas = std::min< uint64_t >(region_lbas, (batch_bytes / lba_size) * (craft_snapshot::k_max_batch - 1));
     meta.region_lbas = region_lbas;
     meta.region_count = craft_snapshot::region_count(meta.total_lbas, region_lbas);
+    // The trailer's ID is region_count + 1, so that region must be encodable (decode_meta refuses the meta otherwise).
+    if (meta.region_count >= craft_snapshot::k_max_region) {
+        LOGE("group={}: snapshot at raft lsn {}: {} regions leave no ID for the trailer; it won't be served",
+             boost::uuids::to_string(group_id_), lsn, meta.region_count);
+        return {};
+    }
     // The members come from the RAFT group's configuration, because a volume loaded at recovery doesn't restore them
     // (volume.cpp builds its info from the superblock): a receiver without a replica would refuse an empty list.
     volume_info def{info.id, info.size_bytes, info.page_size, info.name};
