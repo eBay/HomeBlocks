@@ -4104,8 +4104,8 @@ TEST(CraftDurableStateCodec, RejectsMalformedPendingEntries) {
     auto s = sample_state();
     s.pending = {pending_sync(10, 7, {5}), pending_login(11, 55, 6)};
     auto const good = encode_durable_state(s);
-    size_t const record =
-        37; // packed: raft_idx, type, rs_commit_lsn, client_token, term, n_free (the login frees none)
+    // packed: raft_idx, type, rs_commit_lsn, client_token, term, n_free, n_verdicts (the login has neither)
+    size_t const record = 41;
     size_t const second = good.size() - record;
 
     EXPECT_FALSE(decode_durable_state(good.data(), good.size() - 1).has_value()); // cut short
@@ -4151,7 +4151,9 @@ TEST_F(CraftRaftEntriesTest, ImageHoldsTheEntryBeingApplied) {
     auto held = hold_commits(); // the Sync's apply waits in its commit advance
     commit(5, make_header(CraftEntryType::SyncRSCommitLSN), make_sync_rs_commit_lsn_key(2, 0, {0}));
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->save_state()).has_value());
-    EXPECT_EQ(store->saved->pending, (std::vector< CraftPendingEntry >{pending_sync(5, 2)}));
+    auto being_applied = pending_sync(5, 2);
+    being_applied.empty_slots = {0}; // kept: a completion after a restart makes its verdicts again
+    EXPECT_EQ(store->saved->pending, (std::vector< CraftPendingEntry >{being_applied}));
 
     held.reset();
     EXPECT_TRUE(store->saved->pending.empty());
@@ -4167,7 +4169,9 @@ TEST_F(CraftRaftEntriesTest, ImageHoldsTheFreesOfAQueuedSync) {
     dev_->pause_apply();
     commit(5, make_header(CraftEntryType::SyncRSCommitLSN), make_sync_rs_commit_lsn_key(3, 0, {2}));
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->save_state()).has_value());
-    EXPECT_EQ(store->saved->pending, (std::vector< CraftPendingEntry >{pending_sync(5, 3, {2})}));
+    auto queued = pending_sync(5, 3, {2});
+    queued.empty_slots = {2};
+    EXPECT_EQ(store->saved->pending, (std::vector< CraftPendingEntry >{queued}));
     EXPECT_EQ(journal_->free_data_calls, 0);
 
     dev_->resume_apply();
