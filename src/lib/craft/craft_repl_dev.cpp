@@ -352,7 +352,11 @@ public:
         auto w = std::make_shared< JournalWriteDeadlines::Wait >();
         auto write_ret = logstore_->write_async(
             static_cast< homestore::logstore_seq_num_t >(lsn), *blob, nullptr,
-            [w, blob](homestore::logstore_seq_num_t, sisl::io_blob&, homestore::logdev_key, void*) mutable {
+            [w, blob, lsn](homestore::logstore_seq_num_t, sisl::io_blob&, homestore::logdev_key, void*) mutable {
+                DEBUG_ASSERT(!iomanager.am_i_worker_reactor(),
+                             "journal write lsn={} completed by a flush on a worker reactor, which the hand-off below "
+                             "can pick and run inline under the flush lock",
+                             lsn);
                 iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
                                         [w = std::move(w)]() mutable { w->complete(true); });
             });
@@ -552,8 +556,17 @@ public:
     async_status reclaim_upto(int64_t upto) override {
         upto = std::min< int64_t >(upto, logstore_->tail_lsn());
         if (upto <= static_cast< int64_t >(logstore_->truncated_upto())) co_return ok();
-        if (!logstore_->truncate(static_cast< homestore::logstore_seq_num_t >(upto)))
-            co_return std::unexpected(std::make_error_condition(std::errc::io_error));
+        // truncate() flushes on the calling thread, completing journal writes there: on the log flush reactor, as
+        // every other flush, so their hand-off (write_slot) never lands back on this thread under the flush lock.
+        auto const truncated = std::make_shared< sisl::async::value_awaitable< bool > >();
+        auto const sent = iomanager.run_on_forget(
+            homestore::logstore_service().flush_reactor(), [logstore = logstore_, upto, truncated] {
+                bool const ok = logstore->truncate(static_cast< homestore::logstore_seq_num_t >(upto));
+                iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                        [truncated, ok]() mutable { truncated->complete(ok); });
+            });
+        if (sent == 0) co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
+        if (!co_await *truncated) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
         co_return ok();
     }
     int64_t reclaimed_upto() const override { return static_cast< int64_t >(logstore_->truncated_upto()); }

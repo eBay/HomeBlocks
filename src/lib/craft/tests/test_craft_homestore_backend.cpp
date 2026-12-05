@@ -165,6 +165,59 @@ TEST_F(CraftHomeStoreBackendTest, ReclaimUptoDropsTheJournalPrefix) {
     EXPECT_EQ(homeblocks::detail::sync_get(backend->tail_lsn()), 4);
 }
 
+// A reclaim flushes the journal and so completes the writes still pending in it. Started on a worker, the flush must
+// not run there: the write's hand-off to a worker could resume it inline under the flush lock, and its next journal
+// read would wait on that lock forever.
+TEST_F(CraftHomeStoreBackendTest, AReclaimOnAWorkerCompletesPendingWritesOffIt) {
+    auto const logdev_id = homestore::logstore_service().create_new_logdev(homestore::flush_mode_t::EXPLICIT);
+    auto logstore = homestore::logstore_service().create_new_log_store(logdev_id, /* append_mode = */ false);
+    ASSERT_TRUE(logstore != nullptr);
+    auto backend = make_homestore_journal_backend(logstore, /* vol_ordinal = */ 0, k_page_size);
+
+    struct Outcome {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::optional< bool > written_and_read;
+        std::optional< bool > reclaimed;
+        void set(std::optional< bool >& field, bool v) {
+            {
+                std::lock_guard lk{mu};
+                field = v;
+            }
+            cv.notify_all();
+        }
+    };
+    auto const out = std::make_shared< Outcome >();
+    auto const write_then_read = [](CraftJournalBackend* b, int64_t lsn, std::shared_ptr< Outcome > o) -> async_status {
+        auto const w = co_await b->write_slot(lsn, /* term = */ 1, /* lba = */ 0, /* len = */ 4096,
+                                              homestore::multi_blk_id{}, /* all_zeros = */ true, {});
+        bool const ok = w.has_value() && (co_await b->read_slot(lsn)).has_value();
+        if (lsn == 3) o->set(o->written_and_read, ok);
+        co_return homestore::ok();
+    };
+    for (int64_t lsn = 0; lsn <= 2; ++lsn) {
+        homeblocks::detail::detach(write_then_read(backend.get(), lsn, out));
+    }
+    ASSERT_TRUE(logstore->flush());
+    homeblocks::detail::detach(write_then_read(backend.get(), 3, out));
+
+    iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [b = backend.get(), out] {
+        homeblocks::detail::detach([](CraftJournalBackend* b, std::shared_ptr< Outcome > o) -> async_status {
+            auto const r = co_await b->reclaim_upto(2);
+            o->set(o->reclaimed, r.has_value());
+            co_return homestore::ok();
+        }(b, out));
+    });
+
+    std::unique_lock lk{out->mu};
+    ASSERT_TRUE(out->cv.wait_for(lk, std::chrono::seconds{20}, [&] {
+        return out->written_and_read.has_value() && out->reclaimed.has_value();
+    })) << "the pending write or the reclaim never completed";
+    EXPECT_TRUE(*out->written_and_read);
+    EXPECT_TRUE(*out->reclaimed);
+    EXPECT_EQ(backend->reclaimed_upto(), 2);
+}
+
 // A journal never written to has tail -1: restart recovery takes max(tail, ...) for last_append_lsn, so any other
 // value would invent appended slots.
 TEST_F(CraftHomeStoreBackendTest, TailLsnOfANewJournalIsMinusOne) {
