@@ -26,6 +26,7 @@
 #include <homestore/crc.hpp>                // crc16_t10dif -- same routine and seed volume.cpp uses
 #include <homestore/checkpoint/cp_mgr.hpp>  // cp_mgr(), CPManager::trigger_cp_flush()
 #include <homestore/logstore/log_store.hpp> // home_log_store, logstore_seq_num_t, log_write_comp_cb_t
+#include <homestore/logstore_service.hpp>   // logstore_service().flush_reactor()
 #include <iomgr/iomgr.hpp>                  // iomanager singleton, reactor_regex
 #include <iomgr/timer.hpp>                  // iomgr::schedule_recurring -- the watchdog's RAII timer
 #include <sisl/async/value_awaitable.hpp>   // value_awaitable<T>: lock-free completion-before-suspend-safe bridge
@@ -319,10 +320,12 @@ public:
         DEBUG_ASSERT_EQ(blkid_blob.size(), blkid_sz, "multi_blk_id::serialize() size mismatch");
         std::memcpy(blob->bytes() + blkid_offset(nlbas), blkid_blob.cbytes(), blkid_sz);
         // Bridge write_async (callback) to co_await via value_awaitable<bool>.
-        //   • Deadlock-safe: the callback posts va->complete() to an iomgr reactor via run_on_forget,
-        //     decoupling coroutine resume from LogDev::m_flush_mtx. In production HomeBlocks always has
-        //     the repl data service (homeblks_impl.cpp:310,317), so the callback fires synchronously
-        //     inside flush() -> on_flush_completion(), which executes under flush_guard() (non-recursive
+        //   • Deadlock-safe: the callback posts va->complete() to a worker reactor via run_on_forget,
+        //     decoupling coroutine resume from LogDev::m_flush_mtx. Workers only: the flush runs on
+        //     HomeStore's log flush reactor, and iomgr runs a message bound for the caller's own reactor
+        //     inline (LogDev::on_flush_completion hands off to random_worker for the same reason). In production
+        //     HomeBlocks always has the repl data service (homeblks_impl.cpp:310,317), so the callback fires
+        //     synchronously inside flush() -> on_flush_completion(), which executes under flush_guard() (non-recursive
         //     std::unique_lock on m_flush_mtx, log_dev.hpp:718). LogDev::read(), rollback(), and
         //     truncate() all take flush_guard() unconditionally, so any journal op issued from the
         //     continuation would self-deadlock without this dispatch.
@@ -350,7 +353,7 @@ public:
         auto write_ret = logstore_->write_async(
             static_cast< homestore::logstore_seq_num_t >(lsn), *blob, nullptr,
             [w, blob](homestore::logstore_seq_num_t, sisl::io_blob&, homestore::logdev_key, void*) mutable {
-                iomanager.run_on_forget(iomgr::reactor_regex::least_busy_io,
+                iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
                                         [w = std::move(w)]() mutable { w->complete(true); });
             });
         if (write_ret < 0) {
@@ -365,6 +368,8 @@ public:
             LOGE("journal write lsn={} not completed within its deadline -- it may still land", lsn);
             co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
         }
+        DEBUG_ASSERT(iomanager.this_reactor() != homestore::logstore_service().flush_reactor(),
+                     "journal write lsn={} resumed on the log flush reactor, under its flush lock", lsn);
         co_return ok();
     }
 
