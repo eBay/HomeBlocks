@@ -15,8 +15,11 @@
  *********************************************************************************/
 #pragma once
 
+#include <limits>
+#include <map>
 #include <homestore/replication/repl_dev.hpp>
 #include "homeblks_impl.hpp"
+#include "craft/group_lifetime.hpp"
 
 namespace homeblocks {
 
@@ -94,8 +97,8 @@ public:
     void on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                    std::vector< homestore::multi_blk_id > const& blkids,
                    cintrusive< homestore::repl_req_ctx >& ctx) override;
-    // A CreateVolume about to commit: warns if this node may lack the space for its replica. Nothing more: HomeStore
-    // ignores what it returns.
+    // A CreateVolume about to commit: warns if this node may lack the space for its replica. A RetainFrom: pins its W
+    // on this member's journal (resync.md 4.8). HomeStore ignores what it returns.
     bool on_pre_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                        cintrusive< homestore::repl_req_ctx >& ctx) override;
     void on_rollback(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
@@ -120,18 +123,26 @@ public:
                                       homestore::trace_id_t tid) override;
     void on_remove_member(homestore::replica_id_t const& member, homestore::trace_id_t tid) override;
 
-    // CRAFT has no snapshots yet, while HomeStore compacts the group's RAFT log: a member that falls behind the
-    // compaction needs one. As its leader, this member refuses to send it (nuraft asks again later), and that member
-    // stays behind until a partition move replaces it. As a member, it never applies one.
-    int read_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
-                          std::shared_ptr< homestore::snapshot_obj > snp_obj) override;
-    bool apply_snapshot(std::shared_ptr< homestore::snapshot_context > context) override;
-    // Each snapshot nuraft takes (every snapshot_freq_distance entries) holds its position alone: nuraft reads it back
-    // through last_snapshot() to compact the log, and as a leader to answer a member behind the compaction, where it
-    // stops the process if there is none. So it is kept in the group's record too, and read back from there after a
-    // restart: nuraft reads it once, as it starts the group's server, after HomeBlocks has read the records.
+    // Snapshots (docs/craft/resync.md 4.9). nuraft snapshots the group every snapshot_freq_distance entries and
+    // compacts its log behind them; a member that falls behind the compaction is sent one. create_snapshot captures the
+    // volume's control tuple at L and keeps it, with nuraft's context, in the group's record, durable before nuraft
+    // compacts the log on it; last_snapshot returns that context, read back from the record after a restart (nuraft
+    // reads it once, as it starts the group's server, after HomeBlocks has read the records). As the group's leader,
+    // read_snapshot_obj serves the snapshot's objects from a craft_snapshot::snapshot_reader kept in nuraft's user_ctx
+    // for the transfer, freed by free_user_snp_ctx. As a member, apply_snapshot still refuses one (the receiver's side
+    // comes next), which makes nuraft stop this process rather than leave the replica without the entries the snapshot
+    // covers.
     homestore::async_status create_snapshot(std::shared_ptr< homestore::snapshot_context > context) override;
     std::shared_ptr< homestore::snapshot_context > last_snapshot() override;
+    int read_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
+                          std::shared_ptr< homestore::snapshot_obj > snp_obj) override;
+    void free_user_snp_ctx(void*& user_snp_ctx) override;
+    // As a member behind the compaction: write_snapshot_obj installs the objects the leader sends (creating the volume
+    // first if this member has none), resuming a transfer interrupted by a restart; apply_snapshot succeeds once the
+    // install's completion is durable.
+    void write_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
+                            std::shared_ptr< homestore::snapshot_obj > snp_obj) override;
+    bool apply_snapshot(std::shared_ptr< homestore::snapshot_context > context) override;
 
 private:
     // The published CraftReplDev this group's entries go to, or null; held, it outlives a destroy's reset.
@@ -141,6 +152,29 @@ private:
     intrusive< homestore::repl_req_ctx > take_request(sisl::blob const& header,
                                                       cintrusive< homestore::repl_req_ctx >& hs_ctx) const;
     std::shared_ptr< homestore::snapshot_context > last_snapshot_locked();
+    // The encoded object 0 | 0 of the snapshot at lsn, captured from this member's replica; empty without one.
+    std::vector< uint8_t > capture_snapshot_meta(int64_t lsn);
+    // Refuses a transfer: counted, logged once (nuraft asks again at every heartbeat).
+    int refuse_snapshot(int64_t lsn, char const* why);
+    // Asks nuraft for a snapshot newer than the one at lsn {digest}, which can't be served. nuraft takes one only past
+    // the last snapshot. With nothing committed past lsn, this member's state is still lsn's, so the snapshot is taken
+    // again at lsn here (recapture_snapshot()), which needs no member's vote. Else (or if that can't be done) the
+    // snapshot's pin is released first, which commits an entry past it. Once per lsn; a release that fails is asked
+    // again at the next request.
+    void ask_newer_snapshot(int64_t lsn, uint32_t digest);
+    // Takes the snapshot at lsn again, from this member's replica, if it is still the group's last, its record still
+    // the one {digest} that couldn't be served (0: one without a tuple), nothing committed past lsn, and no commit ran
+    // during the capture. True if the record now holds another tuple (taken here, or before).
+    bool recapture_snapshot(int64_t lsn, uint32_t digest);
+    // Completes the install of the snapshot at lsn once every object was received; true once that is durable. Never
+    // serves a half-installed volume: false leaves apply_snapshot() refusing it.
+    // Every object of the snapshot at lsn is durable here (the trailer after the last region), or it completed.
+    bool received_all(int64_t lsn) const;
+    bool complete_receive(int64_t lsn);
+    // Keeps an installed snapshot's context as the group's last snapshot, if newer.
+    void record_installed_snapshot(std::shared_ptr< homestore::snapshot_context > const& context);
+    std::atomic< int64_t > newer_snapshot_asked_{-1};
+    shared< std::atomic< int64_t > > newer_snapshot_releasing_{std::make_shared< std::atomic< int64_t > >(-1)};
 
     HomeBlocksImpl* hb_;
     homestore::group_id_t group_id_;
@@ -149,5 +183,48 @@ private:
     std::atomic_flag entries_dropped_logged_{};
     std::mutex snapshot_mu_;
     std::shared_ptr< homestore::snapshot_context > last_snapshot_; // guarded by snapshot_mu_
+    // The transfer this member is installing, as its receive record holds it (loaded from it after a restart). Only
+    // nuraft's snapshot thread touches it.
+    struct receive_state {
+        craft_snapshot::snapshot_receive_sb_t hdr{};
+        craft_snapshot::snapshot_meta meta{};
+        // The batch of hdr.next_region expected next, and where it starts (batch 1: the region's start). In memory
+        // only: a region's batches are durable only with its checkpoint, so a restart, a resume or a region restarted
+        // starts at its first batch; a donor that continues at a later one (nuraft keeps its offset across this
+        // member's restart) is sent back to it.
+        uint32_t next_batch{1};
+        lba_t next_start{0};
+    };
+    std::optional< receive_state > recv_;
+    // Every snapshot callback runs inside a hold on this, and on_destroy() leaves it before it removes the group's
+    // records: none is saved again after the removal, so a later group of the same id inherits nothing. One owner for
+    // the group's snapshot work, instead of a going-away check in each path.
+    craft_snapshot::group_lifetime life_;
+    // The leader's RetainFrom rounds, by transfer identity {L, digest}: pin, wait for every journal source, validate,
+    // then release once the receiver caught up (or the pin times out). Each runs on its own thread.
+    struct pin_round {
+        enum class state : uint8_t { pinning, pinned, failed };
+        std::atomic< state > st{state::pinning};
+        // The transfer's W_hi, once its last object was served. -1 is a valid one (a volume never written), so the
+        // transfer still running is told apart by a value no watermark takes.
+        static constexpr int64_t k_unsent = std::numeric_limits< int64_t >::min();
+        std::atomic< int64_t > w_hi{k_unsent};
+        // The RetainFrom entry's log index, once it is in this member's log (on_pre_commit()); -1 before.
+        std::atomic< int64_t > entry_idx{-1};
+        // Its proposal ended without a commit (a lost leadership, a refused proposal).
+        std::atomic< bool > propose_failed{false};
+    };
+    // Shared with the rounds' threads, which can outlive this listener (a group destroyed mid-round).
+    struct pin_registry {
+        std::mutex mu;
+        std::map< std::pair< int64_t, uint32_t >, shared< pin_round > > rounds; // guarded by mu
+    };
+    shared< pin_registry > pins_{std::make_shared< pin_registry >()};
+    shared< pin_round > start_pin_round(shared< CraftReplDev > const& dev, int64_t lsn, uint32_t digest, int64_t w);
+    static void run_pin_round(HomeBlocksImpl* hb, homestore::group_id_t group_id, shared< pin_registry > pins,
+                              shared< pin_round > round, shared< CraftReplDev > dev, int64_t lsn, uint32_t digest,
+                              int64_t w);
+    bool load_receive_state();
+    void save_receive_state();
 };
 } // namespace homeblocks

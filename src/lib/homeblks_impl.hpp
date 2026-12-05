@@ -17,6 +17,7 @@
 #pragma once
 #include <atomic>
 #include <future>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -36,6 +37,7 @@
 #include "craft/craft_exposure.hpp"
 #include "volume/volume.hpp"
 #include "volume/volume_chunk_selector.hpp"
+#include "craft/craft_snapshot.hpp"
 
 namespace homeblocks {
 
@@ -46,20 +48,33 @@ struct hs_chunk_size_cfg_t {
     uint64_t data;
 };
 
-// The meta blk record holding a CRAFT RAFT group's last snapshot as HomeStore serializes it: this header, then ctx_len
-// bytes. One per group, removed with it.
+// The meta blk record holding a CRAFT RAFT group's last snapshot: this header, then ctx_len bytes (the context as
+// HomeStore serializes it), then meta_len bytes (the CRAFT snapshot's object 0 | 0 as create_snapshot captured it at
+// the snapshot's lsn, craft_snapshot::encode()). One per group, removed with it. Version 1 had no meta_len and no
+// object: such a record still loads, its snapshot unservable until the next one replaces it, because nothing captured
+// its tuple at its lsn.
 #pragma pack(push, 1)
 struct craft_snapshot_sb_t {
     static constexpr uint64_t k_magic = 0x50414E53'54465243ull; // "CRFTSNAP" little-endian
-    static constexpr uint32_t k_version = 1;
+    static constexpr uint32_t k_version = 2;
+    static constexpr uint32_t k_version_v1 = 1;
 
     uint64_t magic{k_magic};
     uint32_t version{k_version};
     volume_id_t group_id{};
     int64_t lsn{-1}; // the last RAFT entry it covers
     uint32_t ctx_len{0};
+    uint32_t meta_len{0}; // version 2
+
+    // The header's size in a record of this version.
+    static constexpr size_t header_size(uint32_t version) {
+        return version == k_version_v1 ? sizeof(craft_snapshot_sb_t) - sizeof(uint32_t) : sizeof(craft_snapshot_sb_t);
+    }
 };
 #pragma pack(pop)
+static_assert(offsetof(craft_snapshot_sb_t, meta_len) ==
+                  craft_snapshot_sb_t::header_size(craft_snapshot_sb_t::k_version_v1),
+              "version 2 only appends meta_len to version 1's header");
 inline const std::string craft_snapshot_meta_name{"CraftSnapshot"};
 
 // This node's metrics; each volume has its own (VolumeMetrics).
@@ -67,7 +82,11 @@ class HomeBlocksMetrics : public sisl::MetricsGroup {
 public:
     HomeBlocksMetrics() : sisl::MetricsGroup("homeblocks", "node") {
         REGISTER_COUNTER(craft_snapshot_transfers_refused,
-                         "RAFT snapshot transfers this node refused to send: CRAFT has no snapshots yet");
+                         "RAFT snapshot transfers this node couldn't serve (no record for the context, no replica, or "
+                         "its journal reclaimed past the snapshot's W)");
+        REGISTER_COUNTER(craft_snapshot_objects_sent, "CRAFT snapshot objects this node sent");
+        REGISTER_COUNTER(craft_snapshot_bytes_sent, "CRAFT snapshot object bytes this node sent");
+        REGISTER_COUNTER(craft_snapshot_read_errors, "CRAFT snapshot objects this node failed to read (retried)");
         REGISTER_GAUGE(craft_groups_without_replica,
                        "CRAFT groups this node is a member of without a replica here, until a partition move "
                        "replaces this member");
@@ -147,6 +166,12 @@ private:
     // CRAFT RAFT groups' last snapshots, by group: read at boot, kept up to date by their listeners.
     std::mutex craft_snapshot_mu_;
     std::unordered_map< volume_id_t, superblk< craft_snapshot_sb_t > > craft_snapshot_sbs_; // guarded by the same
+    // CRAFT snapshot transfers this member is installing, by group (craft_snapshot::snapshot_receive_sb_t): read at
+    // boot, kept by the groups' listeners. Guarded by craft_snapshot_mu_.
+    std::unordered_map< volume_id_t, superblk< craft_snapshot::snapshot_receive_sb_t > > craft_snapshot_recv_sbs_;
+    // The receive locks' mutexes, by group, while held or waited for (craft_receive_lock). Guarded by
+    // craft_snapshot_mu_.
+    std::unordered_map< volume_id_t, shared< std::mutex > > craft_receive_mus_;
 
     // CRAFT groups' exposures, by group: read at boot, updated as their entries apply. The handler is called under
     // craft_exposure_mu_, so it sees each group's changes in log order.
@@ -167,7 +192,7 @@ private:
     shared< sisl::async::shared_awaitable< bool > > craft_reattached_{nullptr}; // guarded by craft_reattach_mu_
     std::unordered_set< volume_id_t > craft_unreplayed_; // counted, journal not replayed yet; guarded by the same
 
-    bool recovery_done_{false};
+    std::atomic< bool > recovery_done_{false};
     bool gracefully_shutdown_{false};
     std::mutex sb_lock_; // this lock is only used when FC is triggered;
     superblk< homeblks_sb_t > sb_;
@@ -272,15 +297,39 @@ public:
     // every group's superblock it still holds, the one being freed included.
     void note_craft_group_destroyed(volume_id_t const& id);
     void on_craft_group_left(volume_id_t const& id);
+    // Removes `replica` once HomeStore has dropped the group `destroyed` (the group as it was when it left) from its
+    // map, on a thread of its own: removing earlier forces a checkpoint whose flush writes the freed superblock.
+    void remove_replica_once_group_gone(volume_id_t const& id, std::weak_ptr< void const > destroyed,
+                                        volume_handle const& replica);
     std::mutex craft_destroyed_mu_;
     std::set< volume_id_t > craft_destroyed_; // guarded by craft_destroyed_mu_
+    // Groups in teardown (on_craft_group_left()), each with the group destroyed, until the replica's removal is taken:
+    // by the teardown, if it finds the replica published, or by a snapshot's creation of it
+    // (create_craft_volume_from_snapshot()), which publishes it and then looks here. Each takes it by erasing the
+    // entry, so exactly one removes the replica, whichever order the two run in. Guarded by craft_destroyed_mu_.
+    // The group is held by a weak pointer, compared by owner, because a raw address can be reused by a later group of
+    // the same id once the destroyed one is freed; the weak pointer keeps its control block, so its identity can't be.
+    // A teardown that finds no replica and no snapshot creation in flight drops its entry: none can need it.
+    std::map< volume_id_t, std::weak_ptr< void const > > craft_left_without_replica_;
+    // Snapshot creations of a replica (create_craft_volume_from_snapshot()) in flight, an entry each: from before the
+    // creation checks its group until it has looked for the teardown's entry above. Guarded by craft_destroyed_mu_.
+    std::multiset< volume_id_t > craft_snapshot_creating_;
     // CRAFT: rolls a failed create back, deleting the partition through its group (see the .cpp). Blocks: never on a
     // reactor. Returns whether its DeleteVolume may delete the group without having applied here yet.
     bool remove_craft_group(volume_id_t const& id);
     // CRAFT: a RAFT group's last snapshot, in its own record: nuraft takes one every snapshot_freq_distance entries and
-    // compacts the log on it, and needs it back after a restart. Empty if the group has none.
-    sisl::io_blob_safe craft_snapshot(volume_id_t const& group_id);
-    void save_craft_snapshot(volume_id_t const& group_id, homestore::snapshot_context& ctx);
+    // compacts the log on it, and needs it back after a restart. With it, the CRAFT snapshot's object 0 | 0 captured at
+    // its lsn (resync.md 4.9), which a leader serves on every retry and after a restart, so a receiver always sees the
+    // tuple of that lsn, not one sampled when the object is read. Empty `meta`: this member had no replica to capture
+    // from (or the record predates it), so it can't serve that snapshot. nullopt if the group has none.
+    struct craft_snapshot_record {
+        int64_t lsn{-1};
+        sisl::io_blob_safe ctx{};
+        std::vector< uint8_t > meta{};
+    };
+    std::optional< craft_snapshot_record > craft_snapshot(volume_id_t const& group_id);
+    void save_craft_snapshot(volume_id_t const& group_id, homestore::snapshot_context& ctx,
+                             std::vector< uint8_t > const& meta);
     void remove_craft_snapshot(volume_id_t const& group_id);
     // CRAFT: applies a committed AddExposure, AddEndpoint or RemExposure of the group, its record written before the
     // handler hears of it, and completes this node's proposal of it. Nothing reaches the handler while `replaying`.
@@ -304,6 +353,50 @@ public:
     // CRAFT: the groups this node is a member of without a replica of their volume here (a local create that failed
     // leaves one), other than those of a create in flight here and those being destroyed.
     int64_t craft_groups_without_replica() const;
+    // CRAFT: the transfer a receiver is installing for a group (snapshot_receive_sb_t + its encoded object 0 | 0).
+    struct craft_snapshot_receive {
+        craft_snapshot::snapshot_receive_sb_t hdr{};
+        std::vector< uint8_t > meta{};
+    };
+    void save_craft_snapshot_receive(craft_snapshot_receive const& rec);
+    // One attempt of the above for a group: false to try again later.
+    bool finish_received_snapshot_install(volume_id_t const& group, craft_snapshot_receive const& rec,
+                                          craft_snapshot::snapshot_meta const& meta);
+    std::optional< craft_snapshot_receive > craft_snapshot_receive_record(volume_id_t const& group);
+    bool has_craft_snapshot_receive(volume_id_t const& group);
+    // A replica created for a snapshot install whose barrier wasn't saved yet (a receive record with next_region
+    // k_volume_pending) is held behind the barrier: it is empty, and a client finding it would take it for the volume.
+    void hold_pending_snapshot_install(volume_id_t const& group, CraftReplDev& dev);
+    // At a restart: completes, behind its barrier, each install whose every object was received and whose snapshot
+    // context was saved, but that didn't complete (nuraft compacts through L before apply_snapshot(), so it won't send
+    // the snapshot again). Removes the receive record of each one completed whose apply_snapshot() never came.
+    void finish_received_snapshot_installs();
+    // A group's receive lock, held while it lives: serializes the group's snapshot receive (the listener's
+    // write_snapshot_obj() and apply_snapshot()), its teardown's removal of the receive record, and the restart's
+    // completion of an install received before it (finish_received_snapshot_installs()). The registry keeps a group's
+    // mutex only while a lock holds or waits for it: the last to let go removes the entry, so the groups torn down
+    // leave none behind, and a later lock makes a new mutex, which nobody holds the old one against.
+    class craft_receive_lock {
+    public:
+        craft_receive_lock(HomeBlocksImpl& hb, volume_id_t const& group);
+        ~craft_receive_lock();
+        craft_receive_lock(craft_receive_lock const&) = delete;
+        craft_receive_lock& operator=(craft_receive_lock const&) = delete;
+
+    private:
+        HomeBlocksImpl& hb_;
+        volume_id_t group_;
+        shared< std::mutex > mu_; // counted while held or waited for, so the registry keeps it
+    };
+    void remove_craft_snapshot_receive(volume_id_t const& group);
+    // CRAFT: creates a group's volume on this member from a snapshot's definition (a learner, or a member that lost
+    // it): what applying the CreateVolume entry would have done, which the snapshot compacted away.
+    // Counted and bookkept as on_create_volume_commit() does, because a snapshot can arrive while HomeBlocks shuts
+    // down: refused once shutdown started, and shutdown waits for one already running.
+    status create_craft_volume_from_snapshot(volume_info&& info);
+    // Holds off shutdown while the returned handle lives (counted with the outstanding requests); null once shutdown
+    // started. For work that outlives the call that starts it, such as a leader's RetainFrom round.
+    shared< void > hold_off_shutdown();
     // CRAFT: the checkpoint step. Persists every CRAFT partition's durable state, with the RAFT entries it has not
     // applied yet; stops the process if one can't be.
     sisl::async::task< void > save_craft_states();
@@ -387,7 +480,10 @@ private:
     void update_vol_sb_cb(uint64_t volume_ordinal, const std::vector< chunk_num_t >& chunk_ids);
 
     // CRAFT: creates this member's replica of a volume a committed CreateVolume entry defines.
-    status create_craft_volume_local(volume_info&& info);
+    // before_serving runs on the new replica's device before anything can reach it, peers included (see
+    // create_craft_volume_from_snapshot()).
+    status create_craft_volume_local(volume_info&& info,
+                                     std::function< void(CraftReplDev&) > const& before_serving = {});
 
     // CRAFT create_volume on the member that receives it. form_craft_volume blocks (group formation, then the wait
     // for CreateVolume), so it runs on a thread of its own, never on a reactor.
@@ -438,6 +534,7 @@ private:
     sisl::async::task< void > reconcile_craft_exposure(volume_id_t group_id);
     void start_craft_reconcile(volume_id_t const& group_id);
     sisl::async::task< void > run_craft_reconcile(volume_id_t group_id, shared< OutstandingRef > ref);
+    void on_craft_snapshot_receive_meta_blk_found(sisl::byte_view const& buf, void* cookie);
 
     void vol_gc();
 

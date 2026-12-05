@@ -64,6 +64,7 @@
 #include "craft/craft_repl_dev.hpp"
 #include "coro_helpers.hpp"
 #include "home_blks_config.hpp"
+#include "craft/craft_snapshot.hpp"
 #include "mock_journal_backend.hpp"
 
 SISL_LOGGING_DEF(HOMEBLOCKS_LOG_MODS)
@@ -2976,39 +2977,66 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
 
 // ── codec ──
 
-// v5 carries logged_out_term; a v4 image (without it) decodes with it 0, and a v3 image (without the fence and
-// aborted_upto either) with all three cleared, because neither existed when it was written.
-TEST(CraftDurableStateCodec, CarriesTheFenceAndLogoutAndDecodesOlderImages) {
+// v6 carries a snapshot install's journal floor, read gate and snapshot index and the RetainFrom pins, v5
+// logged_out_term, v4 the fence and aborted_upto. An older image decodes with the fields it lacks at their defaults,
+// because none of them existed when it was written.
+TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImages) {
     auto s = sample_state();
     s.fence_term = 4;
     s.aborted_upto = 3;
     s.logged_out_term = 3;
-    auto const v5 = encode_durable_state(s);
-    auto const d5 = decode_durable_state(v5.data(), v5.size());
-    ASSERT_TRUE(d5);
-    EXPECT_EQ(*d5, s);
+    s.journal_floor = 1;
+    s.read_gate = 9;
+    s.install_p = 11;
+    s.install_gate_floor = 10;
+    s.install_raft_idx = 200;
+    s.install_voided = {12, 13, 15};
+    {
+        auto const v6 = encode_durable_state(s);
+        auto const d6 = decode_durable_state(v6.data(), v6.size());
+        ASSERT_TRUE(d6);
+        EXPECT_EQ(*d6, s);
+        auto bad = s;
+        bad.install_voided.clear();
+        auto img = encode_durable_state(bad);
+        img.insert(img.end(), v6.end() - sizeof(int64_t), v6.end()); // a voided dLSN the header doesn't count
+        EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
+    }
+    // The older images below are cut from one with nothing voided, as the voided dLSNs end a v6 image.
+    s.install_voided.clear();
+    auto const v6 = encode_durable_state(s);
 
     constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
-    auto const with_version = [](std::vector< uint8_t > img, uint32_t version) {
+    constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
+    // the install fields, and the voided dLSNs' and the pins' counts
+    constexpr size_t k_v6_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t);
+    // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
+    auto const older = [&v6](size_t header, uint32_t version) {
+        std::vector< uint8_t > img(v6.begin(), v6.begin() + header);
+        img.insert(img.end(), v6.begin() + k_v6_header, v6.end());
         std::memcpy(img.data() + 8, &version, sizeof(version));
         return img;
     };
-    constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
-    // v4: the header without logged_out_term.
-    std::vector< uint8_t > v4(v5.begin(), v5.begin() + k_v4_header);
-    v4.insert(v4.end(), v5.begin() + k_v5_header, v5.end());
-    v4 = with_version(std::move(v4), 4);
+
+    auto const v5 = older(k_v5_header, 5); // no install
+    auto const d5 = decode_durable_state(v5.data(), v5.size());
+    ASSERT_TRUE(d5);
+    auto expected = s;
+    expected.journal_floor = -1;
+    expected.read_gate = -1;
+    expected.install_p = -1;
+    expected.install_gate_floor = -1;
+    expected.install_raft_idx = -1;
+    EXPECT_EQ(*d5, expected);
+
+    auto const v4 = older(k_v4_header, 4); // no logout either
     auto const d4 = decode_durable_state(v4.data(), v4.size());
     ASSERT_TRUE(d4);
-    auto expected = s;
     expected.logged_out_term = 0;
     EXPECT_EQ(*d4, expected);
 
-    // v3: without the fence and aborted_upto too.
-    std::vector< uint8_t > v3(v5.begin(), v5.begin() + k_v3_header);
-    v3.insert(v3.end(), v5.begin() + k_v5_header, v5.end());
-    v3 = with_version(std::move(v3), 3);
+    auto const v3 = older(k_v3_header, 3); // no fence or aborted_upto either
     auto const d3 = decode_durable_state(v3.data(), v3.size());
     ASSERT_TRUE(d3);
     expected.fence_term = 0;
@@ -3016,7 +3044,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceAndLogoutAndDecodesOlderImages) {
     EXPECT_EQ(*d3, expected);
 
     // A logout of a term no login reached, neither the session nor one in the history, is a malformed image.
-    auto bad = v5;
+    auto bad = v6;
     uint64_t const beyond = 4;
     std::memcpy(bad.data() + k_v4_header, &beyond, sizeof(beyond));
     EXPECT_FALSE(decode_durable_state(bad.data(), bad.size()));
@@ -3029,6 +3057,45 @@ TEST(CraftDurableStateCodec, RoundTrips) {
         ASSERT_TRUE(d.has_value());
         EXPECT_EQ(*d, s);
     }
+}
+
+// RetainFrom and ReleaseRetain keys: a round trip, and a key of another size or version is refused.
+TEST(CraftRetainEntries, KeysRoundTripAndRejectOtherFormats) {
+    auto const pin = serialize_retain_from(40, 0xabcd, 7);
+    auto const r = parse_retain_from(sisl::blob{pin.data(), static_cast< uint32_t >(pin.size())});
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->raft_idx, 40);
+    EXPECT_EQ(r->digest, 0xabcdu);
+    EXPECT_EQ(r->w, 7);
+    auto const rel = serialize_release_retain(40, 0xabcd);
+    auto const u = parse_release_retain(sisl::blob{rel.data(), static_cast< uint32_t >(rel.size())});
+    ASSERT_TRUE(u);
+    EXPECT_EQ(u->raft_idx, 40);
+    EXPECT_EQ(u->digest, 0xabcdu);
+
+    EXPECT_FALSE(parse_retain_from(sisl::blob{rel.data(), static_cast< uint32_t >(rel.size())})) << "a release's key";
+    auto bad = pin;
+    bad[0] = RetainFromPayload::VERSION + 1;
+    EXPECT_FALSE(parse_retain_from(sisl::blob{bad.data(), static_cast< uint32_t >(bad.size())}));
+    auto const at = [](int64_t w) {
+        auto const k = serialize_retain_from(40, 0xabcd, w);
+        return parse_retain_from(sisl::blob{k.data(), static_cast< uint32_t >(k.size())});
+    };
+    EXPECT_TRUE(at(-1)) << "no data yet";
+    EXPECT_FALSE(at(-2)) << "a watermark below -1";
+    EXPECT_FALSE(at(std::numeric_limits< int64_t >::min()));
+}
+
+// v5 carries the RetainFrom pins, after the pending entries.
+TEST(CraftDurableStateCodec, RetainPinsRoundTrip) {
+    auto s = sample_state();
+    s.retain_pins = {CraftRetainPin{.raft_idx = 40, .digest = 0xabcd, .w = 3, .entry = 41},
+                     CraftRetainPin{.raft_idx = 90, .digest = 7, .w = 5}};
+    auto const bytes = encode_durable_state(s);
+    auto const d = decode_durable_state(bytes.data(), bytes.size());
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(*d, s);
+    EXPECT_FALSE(decode_durable_state(bytes.data(), bytes.size() - 1).has_value()) << "a pin cut short";
 }
 
 TEST(CraftDurableStateCodec, RejectsMalformedImages) {
@@ -3391,6 +3458,488 @@ TEST_F(CraftRaftEntriesTest, RestartKeepsTheVerdictsAtOrBelowTheFrontier) {
     EXPECT_EQ(w.error(), make_error_condition(volume_error::EMPTY_SLOT));
 }
 
+// A snapshot install drops the journal logically: its records stay, their blocks freed. Recovery treats a voided one as
+// missing rather than live, so the freed blocks aren't taken back; one not voided is live.
+TEST_F(CraftRaftEntriesTest, ARestartVoidsTheJournalRecordsAnInstallDropped) {
+    auto image = sample_state(); // frontier 1, session 3
+    image.install_voided = {2};
+    restart(image, page_slots({2, 3}));
+    ASSERT_FALSE(dev_->is_faulted());
+    EXPECT_TRUE(dev_->is_missing(2)) << "dropped by the install: fetched again, not trusted";
+    EXPECT_FALSE(dev_->is_missing(3)) << "not voided";
+}
+
+// A restart in the middle of an install comes back behind the whole barrier: the entries the image holds stay queued,
+// because applying one would change the partly replaced index or journal.
+TEST_F(CraftRaftEntriesTest, ARestartDuringAnInstallAppliesNoQueuedEntry) {
+    auto image = sample_state(); // frontier 1, last applied raft index 9
+    image.read_gate = CraftReplDev::k_install_in_progress;
+    image.pending = {CraftPendingEntry{
+        .raft_idx = 10, .type = CraftEntryType::SyncRSCommitLSN, .rs_commit_lsn = 3, .client_token = 77, .term = 3}};
+    restart(image, page_slots({2, 3}));
+    ASSERT_FALSE(dev_->is_faulted());
+    EXPECT_TRUE(dev_->snapshot_installing());
+    EXPECT_EQ(dev_->commit_lsn(), 1) << "the queued Sync didn't apply";
+
+    (void)homeblocks::detail::sync_get(dev_->stop_apply()); // empties the queue for the teardown's invariant check
+}
+
+// P is saved with the barrier: a restart before the receive record is saved trims the tail to the durable commit, and
+// a transfer restarted then still gets the P the barrier went up with.
+TEST_F(CraftRaftEntriesTest, ARestartedInstallKeepsThePItsBarrierWentUpWith) {
+    auto image = sample_state(); // frontier 1
+    image.read_gate = CraftReplDev::k_install_in_progress;
+    image.install_p = 5;
+    restart(image, page_slots({0, 1}));
+    ASSERT_TRUE(dev_->snapshot_installing());
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    EXPECT_EQ(*p, 5);
+    (void)homeblocks::detail::sync_get(dev_->stop_apply());
+}
+
+// A later install doesn't lower a gate an earlier one left unreached: that one's fuzzy regions may hold data up to it.
+TEST_F(CraftRaftEntriesTest, ALaterInstallKeepsAnUnreachedReadGate) {
+    {
+        auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+        ASSERT_TRUE(p) << p.error().message();
+        craft_snapshot::snapshot_meta meta{
+            .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+        ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/10, *p, /*control_only=*/false));
+        ASSERT_EQ(dev_->read_gate(), 10);
+    }
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{.raft_idx = 200, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_EQ(dev_->read_gate(), 10);
+    EXPECT_EQ(dev_->snapshot_last_append_lsn(), 10) << "a snapshot served from here bounds its receiver by the gate";
+}
+
+// The barrier names its snapshot durably: saved with it, saved again before a barrier already up returns for another
+// snapshot (the receiver saves that one's record after), kept after the completion. A restart completes a receive
+// record only for the snapshot the barrier names.
+TEST_F(CraftRaftEntriesTest, TheBarrierNamesItsSnapshotDurably) {
+    auto* store = with_store();
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    EXPECT_EQ(dev_->install_raft_idx(), 100);
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->install_raft_idx, 100);
+    auto const same = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(same) << same.error().message();
+    auto const newer = dev_->begin_snapshot_install(std::chrono::seconds{1}, 150);
+    ASSERT_TRUE(newer) << newer.error().message();
+    EXPECT_EQ(*newer, *p) << "the barrier already up keeps its P";
+    EXPECT_EQ(store->saved->install_raft_idx, 150) << "saved before the receiver saves the newer record";
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::seconds{1}, 175)) << "not named durably: refused";
+    store->fail_persist = false;
+    craft_snapshot::snapshot_meta meta{.raft_idx = 175, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->begin_snapshot_install(std::chrono::seconds{1}, 175));
+    EXPECT_EQ(store->saved->install_raft_idx, 175) << "the retry saves the name";
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_FALSE(dev_->snapshot_installing());
+    EXPECT_EQ(store->saved->install_raft_idx, 175) << "kept after the completion";
+}
+
+// A completion whose save failed, retried, doesn't lower the gate an earlier install left: the retry finds it in
+// force, though the failed attempt took the floor out of memory.
+TEST_F(CraftRaftEntriesTest, ARetriedCompletionKeepsAnUnreachedReadGate) {
+    auto* store = with_store();
+    {
+        auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+        ASSERT_TRUE(p) << p.error().message();
+        craft_snapshot::snapshot_meta meta{
+            .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+        ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/10, *p, /*control_only=*/false));
+        ASSERT_EQ(dev_->read_gate(), 10);
+    }
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{.raft_idx = 200, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    store->fail_persist = false;
+    // The barrier's image stays, so a later save under the partly replaced index (a replacement transfer's region
+    // checkpoint) writes the barrier, not a finite gate: the sentinel, P, and the attempt's gate as the floor. The
+    // next barrier attempt saves it again before anything is replaced.
+    EXPECT_TRUE(dev_->snapshot_installing());
+    EXPECT_EQ(dev_->durable_state().read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_EQ(dev_->durable_state().install_p, *p);
+    EXPECT_EQ(dev_->durable_state().install_gate_floor, 10);
+    auto const again = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(again) << again.error().message();
+    EXPECT_EQ(*again, *p);
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_EQ(store->saved->install_gate_floor, 10);
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_EQ(dev_->read_gate(), 10);
+    EXPECT_EQ(store->saved->read_gate, 10);
+}
+
+// An entry committed behind an install barrier is held undecided, and decided once the install completes, on the
+// snapshot's control state: a logout of the snapshot's newer session ends it, where the replaced state (no session)
+// would have rejected it and left that client active.
+TEST_F(CraftRaftEntriesTest, ALogoutCommittedDuringAnInstallIsDecidedOnTheSnapshotsSession) {
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    auto const ctx = make_test_proposal_ctx();
+    auto hdr = make_header(CraftEntryType::InternalLogout);
+    auto key = make_internal_logout_key(42, /*term=*/9);
+    dev_->raft_listener().on_commit(110, as_blob(hdr), as_blob(key), {}, ctx);
+    EXPECT_FALSE(take_test_proposal_outcome(ctx).has_value()) << "held, undecided";
+    EXPECT_EQ(dev_->logged_out_term(), 0u);
+
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100,
+        .tuple = craft_snapshot::control_tuple{
+            .session_term = 9, .client_token = 42, .data_watermark = -1, .logins = {{9, -1}}}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->term(), 9u);
+    EXPECT_EQ(dev_->logged_out_term(), 9u) << "decided on the snapshot's session";
+    EXPECT_TRUE(dev_->logged_out());
+    auto const outcome = take_test_proposal_outcome(ctx);
+    ASSERT_TRUE(outcome.has_value()) << "applied once the install completed";
+    EXPECT_TRUE(outcome->has_value());
+}
+
+// A commit held behind the barrier goes in every image taken meanwhile, undecided: a checkpoint covering its RAFT
+// index makes HomeStore's replay skip it, so the image is its only copy. Decided, it leaves the held list in the same
+// step, and the next image has its effect instead.
+TEST_F(CraftRaftEntriesTest, ACommitHeldBehindTheBarrierGoesInTheImage) {
+    auto* store = with_store();
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    commit(110, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(42, /*term=*/9));
+    ASSERT_TRUE(homeblocks::detail::sync_get(persist()));
+    ASSERT_TRUE(store->saved);
+    ASSERT_EQ(store->saved->pending.size(), 1u);
+    EXPECT_EQ(
+        store->saved->pending[0],
+        (CraftPendingEntry{
+            .raft_idx = 110, .type = CraftEntryType::InternalLogout, .client_token = 42, .term = 9, .held = true}));
+    EXPECT_EQ(store->saved->logged_out_term, 0u) << "undecided";
+
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100,
+        .tuple = craft_snapshot::control_tuple{
+            .session_term = 9, .client_token = 42, .data_watermark = -1, .logins = {{9, -1}}}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    ASSERT_TRUE(homeblocks::detail::sync_get(persist()));
+    EXPECT_EQ(store->saved->logged_out_term, 9u);
+    EXPECT_TRUE(
+        std::none_of(store->saved->pending.begin(), store->saved->pending.end(), [](auto const& e) { return e.held; }));
+}
+
+// A restart behind the barrier holds the image's held commits again, and decides them when the install completes; the
+// log replay delivering one again doesn't hold it twice.
+TEST_F(CraftRaftEntriesTest, AHeldCommitIsHeldAgainBehindARestoredBarrier) {
+    auto image = sample_state(); // last applied raft index 9, session term 3
+    image.read_gate = CraftReplDev::k_install_in_progress;
+    image.install_p = 1;
+    image.pending = {CraftPendingEntry{
+        .raft_idx = 110, .type = CraftEntryType::InternalLogout, .client_token = 42, .term = 9, .held = true}};
+    restart(image, page_slots({0, 1}));
+    ASSERT_FALSE(dev_->is_faulted());
+    ASSERT_TRUE(dev_->snapshot_installing());
+    EXPECT_EQ(dev_->logged_out_term(), 0u) << "held";
+    commit(110, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(42, /*term=*/9)); // the replay
+
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100,
+        .tuple = craft_snapshot::control_tuple{
+            .session_term = 9, .client_token = 42, .data_watermark = -1, .logins = {{9, -1}}}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_EQ(dev_->logged_out_term(), 9u) << "decided on the snapshot's session";
+    EXPECT_TRUE(dev_->logged_out());
+    EXPECT_EQ(dev_->invariant_violations(), std::vector< std::string >{});
+}
+
+// An image taken after the install completed but before its held commits were decided restores no barrier: the
+// restart decides them at once, on the restored (installed) state.
+TEST_F(CraftRaftEntriesTest, AHeldCommitIsDecidedAtARestartWithoutABarrier) {
+    auto image = sample_state();
+    image.term = 9;
+    image.client_token = 42;
+    image.logins = {{9, 6}};
+    image.pending = {CraftPendingEntry{
+        .raft_idx = 110, .type = CraftEntryType::InternalLogout, .client_token = 42, .term = 9, .held = true}};
+    auto* store = restart(image, page_slots({0, 1}));
+    ASSERT_FALSE(dev_->is_faulted());
+    EXPECT_FALSE(dev_->snapshot_installing());
+    EXPECT_EQ(dev_->logged_out_term(), 9u);
+    EXPECT_TRUE(dev_->logged_out());
+    commit(110, make_header(CraftEntryType::InternalLogout), make_internal_logout_key(42, /*term=*/9)); // the replay
+    ASSERT_TRUE(homeblocks::detail::sync_get(persist()));
+    EXPECT_TRUE(store->saved->pending.empty());
+    EXPECT_EQ(store->saved->logged_out_term, 9u);
+}
+
+// A logout behind an install barrier is refused as OFFLINE, as a login is: the replica's session is the one from
+// before the install, and STALE_TERM from it would read as "already logged out".
+TEST_F(CraftRaftEntriesTest, ALogoutIsRefusedBehindAnInstallBarrier) {
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    auto const r = homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{1, -1, -1}));
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error(), make_error_condition(volume_error::OFFLINE));
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+}
+
+// A donor's object read is admitted as an op is: the barrier's drain waits for one in progress, and none is admitted
+// behind the barrier.
+TEST_F(CraftRaftEntriesTest, ADonorReadHoldsTheBarriersDrainAndIsRefusedBehindIt) {
+    {
+        auto const read = dev_->admit_snapshot_read();
+        ASSERT_TRUE(read);
+        EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{50}, 100))
+            << "the drain waits for the read";
+        EXPECT_FALSE(dev_->snapshot_installing()) << "lowered on the timeout";
+    }
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    EXPECT_FALSE(dev_->admit_snapshot_read());
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    EXPECT_TRUE(dev_->admit_snapshot_read());
+}
+
+// The install barrier checkpoints as it goes up, a control-only install's too: this member's own commits up to its
+// commit_lsn may be newer than the last checkpoint, and the install frees blocks and drops the journal prefix that
+// would replay them.
+TEST_F(CraftRaftEntriesTest, AnInstallCheckpointsAsItsBarrierGoesUp) {
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    EXPECT_EQ(trigger_.call_count, 1);
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(trigger_.call_count, 1);
+    EXPECT_TRUE(trigger_.last_force);
+}
+
+// The barrier persists, before anything is freed, the durable commit at commit_lsn and every journal record above it
+// as voided: a restart in the middle of the install neither replays a record whose blocks it freed nor reads one as
+// live. A write that lands on a voided dLSN after the install takes it out, durably before its ack.
+TEST_F(CraftRaftEntriesTest, AnInstallVoidsTheTailBeforeItFreesAndAWriteUnvoidsItsSlot) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5}, /*zeros=*/true);
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_EQ(store->saved->durable_commit_lsn, 3);
+    EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{4, 5}));
+
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{4, 5})) << "above the commit: still voided";
+    EXPECT_FALSE(dev_->is_missing(4)) << "above S: not certified, so not fetched";
+    EXPECT_EQ(dev_->last_append_lsn(), 3);
+    EXPECT_EQ(dev_->read_gate(), 5) << "P stays the gate";
+
+    auto w = homeblocks::detail::sync_get(
+        dev_->write(craft::client_hdr{.term = 0, .commit_lsn = -1, .all_committed_lsn = -1}, /*dlsn=*/4,
+                    /*addr=*/0, /*len=*/k_page_size, sisl::sg_list{})); // all_zeros
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+    EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{5})) << "the write's record is live";
+}
+
+// A write that replaced an install-voided record isn't acked until an image saying so is durable, and neither is a
+// duplicate of it: a restart in between would void the acked record again.
+TEST_F(CraftRaftEntriesTest, AWriteOverAVoidedSlotAcksOnlyOnceThatIsDurable) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5}, /*zeros=*/true);
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+
+    auto const write4 = [this] {
+        return homeblocks::detail::sync_get(
+            dev_->write(craft::client_hdr{.term = 0, .commit_lsn = -1, .all_committed_lsn = -1}, /*dlsn=*/4,
+                        /*addr=*/0, /*len=*/k_page_size, sisl::sg_list{}));
+    };
+    store->fail_persist = true;
+    EXPECT_FALSE(write4().has_value()) << "landed, but the image saying so isn't durable";
+    EXPECT_FALSE(write4().has_value()) << "a duplicate waits for the same save";
+    store->fail_persist = false;
+    auto const dup = write4();
+    ASSERT_TRUE(dup.has_value()) << dup.error().message();
+    EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{5}));
+}
+
+// A barrier whose save failed isn't taken as up by the next attempt: it saves it before anything is replaced or freed.
+TEST_F(CraftRaftEntriesTest, ABarrierWhoseSaveFailedIsSavedOnTheNextAttempt) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5}, /*zeros=*/true);
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::seconds{1}, 100));
+    store->fail_persist = false;
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_EQ(store->saved->install_voided, (std::set< int64_t >{4, 5}));
+}
+
+// A replica created for an install has nothing to checkpoint or void: its barrier goes up in memory, before the
+// replica is published, and the install's begin saves it.
+TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedWhenItsInstallBegins) {
+    auto* store = with_store();
+    dev_->hold_new_replica_for_install();
+    EXPECT_TRUE(dev_->snapshot_installing());
+    EXPECT_FALSE(store->saved) << "in memory only";
+    dev_->hold_new_replica_for_install(); // a second hold changes nothing
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_TRUE(store->saved->install_voided.empty());
+}
+
+// Held at a restart, a new replica may have applies running that recover() started: the install's begin waits them out
+// before it saves the barrier, which stays up meanwhile.
+TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedOnlyOnceWhatRanBeforeItEnds) {
+    auto* store = with_store();
+    dev_->hold_new_replica_for_install();
+    dev_->add_active_ops_for_test(1);
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{50}, 100));
+    EXPECT_TRUE(dev_->snapshot_installing());
+    EXPECT_FALSE(store->saved);
+    dev_->add_active_ops_for_test(-1);
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+    EXPECT_EQ(store->saved->install_p, *p);
+}
+
+// A full install marks missing only up to S: catch-up fills a slot only below a committed Sync's watermark, where no
+// login can drop it. (S, W_hi] waits for the Sync or login that certifies it, and reads stay refused until then.
+TEST_F(CraftRaftEntriesTest, AFullInstallFetchesNothingAboveS) {
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/5, *p, /*control_only=*/false);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+    EXPECT_FALSE(dev_->is_missing(4));
+    EXPECT_FALSE(dev_->is_missing(5));
+    EXPECT_EQ(dev_->read_gate(), 5);
+}
+
+// A Sync above L, committed behind the barrier, made its commit-time effects on the state the install replaces: the
+// completion makes them again on the snapshot's, so its verdict stays Empty and the slots it spans stay missing.
+TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheCommitTimeEffectsOfASyncAboveIt) {
+    // Committed before the barrier, queued behind a paused apply: one committed behind the barrier is held undecided
+    // (ALogoutCommittedDuringAnInstallIsDecidedOnTheSnapshotsSession).
+    dev_->pause_apply();
+    commit(110, make_header(CraftEntryType::SyncRSCommitLSN),
+           make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/8, /*client_token=*/0, /*empty_slots=*/{7}));
+    ASSERT_TRUE(dev_->is_empty_slot(7)) << "installed at commit, queued";
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/5, *p, /*control_only=*/false);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+    EXPECT_TRUE(dev_->is_empty_slot(7)) << "the queued Sync's verdict was dropped";
+    EXPECT_EQ(dev_->last_append_lsn(), 8);
+    for (int64_t l : {4, 5, 6, 8})
+        EXPECT_TRUE(dev_->is_missing(l)) << "slot " << l;
+    EXPECT_FALSE(dev_->is_missing(7));
+    EXPECT_TRUE(dev_->durable_state().empty_lsns.contains(7));
+}
+
+// The same for a Sync that has applied, so is no longer queued: this member's own verdicts and Sync watermark are kept
+// through the install, because committed verdicts are final on every member. Dropped, a late write to the voided slot
+// would be taken, and catch-up would lose the range the Sync certified.
+TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApplied) {
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 8});
+    dev_->seed_lsns(8, {});
+    dev_->seed_commit_lsn(3);
+    commit(110, make_header(CraftEntryType::SyncRSCommitLSN),
+           make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/8, /*client_token=*/0, /*empty_slots=*/{7}));
+    ASSERT_TRUE(dev_->is_empty_slot(7));
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/5, *p, /*control_only=*/false);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->commit_lsn(), 3);
+    EXPECT_TRUE(dev_->is_empty_slot(7)) << "the applied Sync's verdict was dropped";
+    EXPECT_EQ(dev_->last_append_lsn(), 8);
+    for (int64_t l : {4, 5, 6, 8})
+        EXPECT_TRUE(dev_->is_missing(l)) << "slot " << l;
+    EXPECT_FALSE(dev_->is_missing(7));
+    EXPECT_TRUE(dev_->durable_state().empty_lsns.contains(7));
+}
+
+// A queued entry the snapshot covers still frees the slots it chose at commit (a Sync's voided ones here): truncate()
+// skips them, as they are Empty, so the install frees them once the image no longer holds the entry.
+TEST_F(CraftRaftEntriesTest, AnInstallFreesTheSlotsOfTheEntriesItCovers) {
+    with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    dev_->pause_apply(); // queued, decided before the barrier
+    commit(10, make_header(CraftEntryType::SyncRSCommitLSN),
+           make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/5, /*client_token=*/0, /*empty_slots=*/{5}));
+    ASSERT_TRUE(dev_->is_empty_slot(5)) << "installed at commit, queued";
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    auto const before = journal_->free_data_calls;
+
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(journal_->free_data_calls, before + 2) << "slot 4 by the truncation, slot 5 as the covered Sync's";
+}
+
+// A completion whose save failed is retried with the queue already without the covered entries: the slots they free
+// are still freed, once the retry's save is durable.
+TEST_F(CraftRaftEntriesTest, ARetriedCompletionStillFreesTheSlotsOfTheEntriesItCovered) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    dev_->pause_apply(); // queued, decided before the barrier
+    commit(10, make_header(CraftEntryType::SyncRSCommitLSN),
+           make_sync_rs_commit_lsn_key(/*rs_commit_lsn=*/5, /*client_token=*/0, /*empty_slots=*/{5}));
+    ASSERT_TRUE(dev_->is_empty_slot(5));
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    auto const after_failed = journal_->free_data_calls;
+    store->fail_persist = false;
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_GT(journal_->free_data_calls, after_failed) << "slot 5, the covered Sync's, freed by the retry";
+}
+
 // The Sync watermark can be above the journal tail: the slots up to it were never received here.
 TEST_F(CraftRaftEntriesTest, RestartRaisesLastAppendToTheSyncWatermark) {
     restart(sample_state(), page_slots({0, 1, 2}));
@@ -3714,6 +4263,88 @@ TEST(CraftDurableStateCodec, RoundTripsPendingEntries) {
     EXPECT_EQ(*d, s);
 }
 
+// A v6 pending Sync carries its verdicts, which a snapshot install completing ahead of its apply makes again. A v5
+// pending record has none and decodes without them.
+TEST(CraftDurableStateCodec, RoundTripsAPendingSyncsVerdicts) {
+    auto s = sample_state();
+    auto sync = pending_sync(10, 7, {5});
+    sync.empty_slots = {6, 7};
+    s.pending = {sync, pending_login(11, 55, 6)};
+    auto const bytes = encode_durable_state(s);
+    auto const d = decode_durable_state(bytes.data(), bytes.size());
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(*d, s);
+    auto cut = bytes;
+    cut.pop_back(); // a verdict the record counts, missing
+    EXPECT_FALSE(decode_durable_state(cut.data(), cut.size()));
+}
+
+// An entry held behind an install barrier goes in the image undecided, with its login term and its payload's verdicts:
+// HomeStore's log replay skips what a checkpoint covers. Held entries come last and free nothing.
+TEST(CraftDurableStateCodec, RoundTripsHeldEntries) {
+    auto s = sample_state();
+    auto logout = CraftPendingEntry{
+        .raft_idx = 11, .type = CraftEntryType::InternalLogout, .client_token = 42, .term = 9, .held = true};
+    auto sync = pending_sync(12, 8);
+    sync.term = 9;
+    sync.login_term = 10;
+    sync.empty_slots = {8};
+    sync.held = true;
+    s.pending = {pending_sync(10, 7, {5}), logout, sync};
+    auto const bytes = encode_durable_state(s);
+    auto const d = decode_durable_state(bytes.data(), bytes.size());
+    ASSERT_TRUE(d.has_value());
+    EXPECT_EQ(*d, s);
+
+    auto bad = s;
+    bad.pending[2].to_free = {3}; // undecided: frees nothing yet
+    auto img = encode_durable_state(bad);
+    EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
+    bad = s;
+    bad.pending[2].held = false; // decided after one held
+    img = encode_durable_state(bad);
+    EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
+}
+
+// A v5 image with entries still queued decodes after an upgrade: its pending records are shorter (no verdict count),
+// and keep their fields and frees, with no verdicts.
+TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
+    auto s = sample_state();
+    auto sync = pending_sync(10, 7, {5});
+    sync.empty_slots = {6}; // in the v6 record only
+    s.pending = {sync, pending_login(11, 55, 6)};
+    auto const v6 = encode_durable_state(s);
+
+    constexpr size_t k_v5_header = 8 + 4 * 4 + 5 * 8 + 3 * sizeof(uint64_t);
+    constexpr size_t k_v6_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t);
+    constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
+    std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);
+    uint32_t const five = 5;
+    std::memcpy(v5.data() + 8, &five, sizeof(five));
+    size_t off = k_v6_header;
+    size_t const lists = s.empty_lsns.size() * sizeof(int64_t) + s.logins.size() * 2 * sizeof(int64_t);
+    v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + lists);
+    off += lists;
+    for (auto const& p : s.pending) {
+        v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + k_v5_record);
+        off += k_v5_record + sizeof(uint32_t) + sizeof(uint64_t) + 1; // the verdict count, login_term, held
+        v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + p.to_free.size() * sizeof(int64_t));
+        off += (p.to_free.size() + p.empty_slots.size()) * sizeof(int64_t);
+    }
+    ASSERT_EQ(off, v6.size()) << "nothing past the pending records: no pins, nothing voided";
+
+    auto const d = decode_durable_state(v5.data(), v5.size());
+    ASSERT_TRUE(d.has_value());
+    auto expected = s;
+    expected.pending[0].empty_slots.clear();
+    expected.journal_floor = -1;
+    expected.read_gate = -1;
+    expected.install_p = -1;
+    expected.install_gate_floor = -1;
+    expected.install_raft_idx = -1;
+    EXPECT_EQ(*d, expected);
+}
+
 // The login history goes with the image, between the verdicts and the pending entries.
 TEST(CraftDurableStateCodec, RoundTripsTheLoginHistory) {
     auto s = sample_state();
@@ -3750,8 +4381,9 @@ TEST(CraftDurableStateCodec, RejectsMalformedPendingEntries) {
     auto s = sample_state();
     s.pending = {pending_sync(10, 7, {5}), pending_login(11, 55, 6)};
     auto const good = encode_durable_state(s);
-    size_t const record =
-        37; // packed: raft_idx, type, rs_commit_lsn, client_token, term, n_free (the login frees none)
+    // packed: raft_idx, type, rs_commit_lsn, client_token, term, n_free, n_verdicts (the login has neither),
+    // login_term, held
+    size_t const record = 41 + sizeof(uint64_t) + 1;
     size_t const second = good.size() - record;
 
     EXPECT_FALSE(decode_durable_state(good.data(), good.size() - 1).has_value()); // cut short
@@ -3764,7 +4396,7 @@ TEST(CraftDurableStateCodec, RejectsMalformedPendingEntries) {
     EXPECT_FALSE(decode_durable_state(create_volume.data(), create_volume.size()).has_value());
     auto overrun = good;
     uint32_t const one = 1;
-    std::memcpy(overrun.data() + good.size() - sizeof(uint32_t), &one, sizeof(one)); // a free past the end
+    std::memcpy(overrun.data() + second + 37, &one, sizeof(one)); // n_verdicts: a verdict past the end
     EXPECT_FALSE(decode_durable_state(overrun.data(), overrun.size()).has_value());
 }
 
@@ -3797,7 +4429,9 @@ TEST_F(CraftRaftEntriesTest, ImageHoldsTheEntryBeingApplied) {
     auto held = hold_commits(); // the Sync's apply waits in its commit advance
     commit(5, make_header(CraftEntryType::SyncRSCommitLSN), make_sync_rs_commit_lsn_key(2, 0, {0}));
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->save_state()).has_value());
-    EXPECT_EQ(store->saved->pending, (std::vector< CraftPendingEntry >{pending_sync(5, 2)}));
+    auto being_applied = pending_sync(5, 2);
+    being_applied.empty_slots = {0}; // kept: a completion after a restart makes its verdicts again
+    EXPECT_EQ(store->saved->pending, (std::vector< CraftPendingEntry >{being_applied}));
 
     held.reset();
     EXPECT_TRUE(store->saved->pending.empty());
@@ -3813,7 +4447,9 @@ TEST_F(CraftRaftEntriesTest, ImageHoldsTheFreesOfAQueuedSync) {
     dev_->pause_apply();
     commit(5, make_header(CraftEntryType::SyncRSCommitLSN), make_sync_rs_commit_lsn_key(3, 0, {2}));
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->save_state()).has_value());
-    EXPECT_EQ(store->saved->pending, (std::vector< CraftPendingEntry >{pending_sync(5, 3, {2})}));
+    auto queued = pending_sync(5, 3, {2});
+    queued.empty_slots = {2};
+    EXPECT_EQ(store->saved->pending, (std::vector< CraftPendingEntry >{queued}));
     EXPECT_EQ(journal_->free_data_calls, 0);
 
     dev_->resume_apply();
@@ -4054,6 +4690,103 @@ TEST_F(CraftRaftEntriesTest, AWriteOrAReadAloneAdvancesTheReclaim) {
     EXPECT_EQ(dev_->reclaimed_upto(), 8);
 }
 
+// ── RetainFrom (resync.md 4.8) ──
+
+std::vector< uint8_t > retain_header(CraftEntryType type) {
+    CraftEntryHeader h{type};
+    auto const* p = reinterpret_cast< uint8_t const* >(&h);
+    return std::vector< uint8_t >(p, p + sizeof(h));
+}
+
+// A pin holds the reclaim floor at its W, whatever the client reports, until it is released.
+TEST_F(CraftRaftEntriesTest, APinHoldsTheReclaimFloorUntilReleased) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    dev_->pin_retain(100 /* L */, 7 /* digest */, 4 /* W */);
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 4) << "a receiver replays everything above W";
+    EXPECT_EQ(dev_->durable_state().retain_pins.size(), 1u);
+
+    dev_->unpin_retain(100, 7);
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 10);
+    EXPECT_TRUE(dev_->durable_state().retain_pins.empty());
+}
+
+// A pin that would keep more journal slots than craft_retain_max_slots is dropped: space is never traded for a
+// transfer.
+TEST_F(CraftRaftEntriesTest, APinPastItsSlotCapIsDropped) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(10, 0).has_value());
+    auto const cap = HB_DYNAMIC_CONFIG(craft_retain_max_slots);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_retain_max_slots = 3; });
+    dev_->pin_retain(100, 7, 2); // holds slots 3..10: 8 > 3
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 10);
+    EXPECT_TRUE(dev_->retain_pins().empty());
+    HB_SETTINGS_FACTORY().modifiable_settings([cap](auto& s) { s.craft_retain_max_slots = cap; });
+}
+
+// RetainFrom pins at commit (a member that had no device at pre-commit) and ReleaseRetain unpins; a RetainFrom rolled
+// back unpins; both complete their proposals without the apply queue.
+TEST_F(CraftRaftEntriesTest, RetainEntriesPinAndUnpin) {
+    commit(50, retain_header(CraftEntryType::RetainFrom), serialize_retain_from(40, 9, 3));
+    ASSERT_EQ(dev_->retain_pins().size(), 1u);
+    EXPECT_EQ(dev_->retain_pins().front(), (CraftRetainPin{.raft_idx = 40, .digest = 9, .w = 3, .entry = 50}));
+    commit(51, retain_header(CraftEntryType::RetainFrom), serialize_retain_from(40, 9, 3));
+    EXPECT_EQ(dev_->retain_pins().size(), 1u) << "idempotent";
+    commit(52, retain_header(CraftEntryType::ReleaseRetain), serialize_release_retain(40, 9));
+    EXPECT_TRUE(dev_->retain_pins().empty());
+
+    dev_->pin_retain(41, 1, 5, 53); // as pre-commit does
+    auto const h = retain_header(CraftEntryType::RetainFrom);
+    auto const k = serialize_retain_from(41, 1, 5);
+    cintrusive< homestore::repl_req_ctx > ctx{};
+    dev_->raft_listener().on_rollback(53, sisl::blob{h.data(), static_cast< uint32_t >(h.size())},
+                                      sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
+    EXPECT_TRUE(dev_->retain_pins().empty()) << "never committed: holds nothing";
+}
+
+// A snapshot pinned again by a newer round (a RetainFrom later in the log) keeps that pin through an older round's
+// ReleaseRetain, whichever reaches this member first: the release takes only the pins taken before it. A rollback takes
+// only its own entry's.
+TEST_F(CraftRaftEntriesTest, AReleaseTakesOnlyThePinsTakenBeforeIt) {
+    dev_->pin_retain(40, 9, 3, 70); // the newer round's pre-commit, ahead of the older release's commit
+    commit(60, retain_header(CraftEntryType::ReleaseRetain), serialize_release_retain(40, 9));
+    ASSERT_EQ(dev_->retain_pins().size(), 1u) << "an older round's release took a newer pin";
+    EXPECT_EQ(dev_->retain_pins().front().entry, 70);
+
+    auto const h = retain_header(CraftEntryType::RetainFrom);
+    auto const k = serialize_retain_from(40, 9, 3);
+    cintrusive< homestore::repl_req_ctx > ctx{};
+    dev_->raft_listener().on_rollback(65, sisl::blob{h.data(), static_cast< uint32_t >(h.size())},
+                                      sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
+    EXPECT_EQ(dev_->retain_pins().size(), 1u) << "another entry's rollback took the pin";
+
+    dev_->pin_retain(40, 9, 3, 50); // an older entry's pin comes late: the newer one stays
+    EXPECT_EQ(dev_->retain_pins().front().entry, 70);
+    commit(80, retain_header(CraftEntryType::ReleaseRetain), serialize_release_retain(40, 9));
+    EXPECT_TRUE(dev_->retain_pins().empty()) << "released after it in the log";
+}
+
+// The pins in the durable image are held again after a restart.
+TEST_F(CraftRaftEntriesTest, PinsSurviveARestart) {
+    auto image = sample_state();
+    image.retain_pins = {CraftRetainPin{.raft_idx = 40, .digest = 9, .w = 1}};
+    restart(std::move(image), page_slots({2, 3})); // completes inline
+    ASSERT_FALSE(dev_->is_recovering());
+    ASSERT_EQ(dev_->retain_pins().size(), 1u);
+    EXPECT_EQ(dev_->retain_pins().front().w, 1);
+}
+
 // Without a state store the journal is the only copy: never reclaimed.
 TEST_F(CraftRaftEntriesTest, NoReclaimWithoutAStore) {
     dev_->set_checkpoint_trigger(std::ref(trigger_));
@@ -4214,6 +4947,33 @@ TEST_F(CraftRaftEntriesTest, StopEndsTheJournalReclaim) {
     EXPECT_EQ(journal_->reclaim_calls, 1) << "a reclaim ran after the stop";
 }
 
+// A pin can't stop a reclaim that captured its floor before the pin came: until that reclaim ends, its target counts as
+// reclaimed, both to this member's RetainFrom validation and to a fetch of a slot it will drop.
+TEST_F(CraftRaftEntriesTest, AReclaimRunningPastAPinFailsItsValidation) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    journal_->hold_reclaim = true;
+    ASSERT_TRUE(keep_alive_with(*dev_, 6).has_value()); // its reclaim to 6 waits at the gate
+    ASSERT_EQ(journal_->reclaim_calls, 1);
+
+    dev_->pin_retain(100 /* L */, 7 /* digest */, 2 /* W */);
+    auto const held = homeblocks::detail::sync_get(dev_->sources_hold_above(2, {}, 1000));
+    ASSERT_TRUE(held.has_value());
+    EXPECT_FALSE(*held) << "the running reclaim drops slot 3";
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({3})).has_value());
+    dev_->seed_empty({3});
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({3})).has_value())
+        << "an Empty slot being reclaimed is refused too: its answer would read as evidence of the floor";
+
+    journal_->reclaim_gate.complete(true);
+    EXPECT_EQ(dev_->reclaimed_upto(), 6);
+    dev_->unpin_retain(100, 7);
+}
+
 // A partition faults with its reclaim floor raised and a checkpoint to retry: HomeBlocks' sweep neither reclaims its
 // journal nor retries the checkpoint, and its shutdown forces none. The journal stays as the fault left it.
 TEST_F(CraftRaftEntriesTest, AFaultedPartitionNeitherReclaimsNorCheckpoints) {
@@ -4270,7 +5030,8 @@ TEST_F(CraftRaftEntriesTest, ReclaimStopsWhenUnsupportedAndRetriesAfterAFailure)
 }
 
 // A peer's fetch of a reclaimed slot fails the whole batch: it was held here, and reporting it as not held could let a
-// leader verdict a committed slot Empty. Slots above the reclaim point, and Empty verdicts, are still served.
+// leader verdict a committed slot Empty. An Empty verdict there fails it too, so an answer always shows the slot is
+// above the journal floor (a RetainFrom validation relies on it). Slots above the reclaim point are still served.
 TEST_F(CraftRaftEntriesTest, FetchOfAReclaimedSlotFailsTheBatch) {
     with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));
@@ -4285,10 +5046,7 @@ TEST_F(CraftRaftEntriesTest, FetchOfAReclaimedSlotFailsTheBatch) {
     auto const above = homeblocks::detail::sync_get(dev_->fetch_data({5}));
     ASSERT_TRUE(above.has_value());
     EXPECT_EQ(above->size(), 1u);
-    auto const empty = homeblocks::detail::sync_get(dev_->fetch_data({3}));
-    ASSERT_TRUE(empty.has_value());
-    ASSERT_EQ(empty->size(), 1u);
-    EXPECT_TRUE(empty->front().is_empty);
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({3})).has_value()) << "Empty, but reclaimed";
 }
 
 // ── catch-up runner: retry with backoff, ranged fetch (docs/craft/resync.md §4.3) ──────────────────────
@@ -4469,6 +5227,52 @@ TEST_F(CraftRaftEntriesTest, ARunnerTheBackendCantStartIsStartedByTheSweep) {
     EXPECT_EQ(fetcher_.range_requests.size(), 1u);
     EXPECT_EQ(dev_->commit_lsn(), 3);
     EXPECT_FALSE(dev_->catch_up_retry_at().has_value());
+}
+
+// A snapshot install holds the catch-up runner: pausing the apply queue doesn't stop it, because it runs off the queue,
+// and it would install fetched slots into a journal the install replaces. A retry due during the install waits, and
+// runs once the install completes.
+TEST_F(CraftRaftEntriesTest, ASnapshotInstallHoldsCatchUpUntilItCompletes) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    dev_->seed_commit_lsn(2);
+    fetcher_.range_script = {range_error(), FetchRangeResult{.slots = {zero_slot(3), zero_slot(4)}}};
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+    auto const at = dev_->catch_up_retry_at();
+    ASSERT_TRUE(at.has_value());
+
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    retry_catch_up_at(*at);
+    EXPECT_EQ(fetcher_.range_requests.size(), 1u) << "held: no pass during the install";
+
+    // Control only: the snapshot's W is below this member's commit_lsn.
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 0, .sync_watermark = 4}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/0, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    auto const due = dev_->catch_up_retry_at();
+    ASSERT_TRUE(due.has_value()) << "the retry is still due";
+    retry_catch_up_at(*due);
+
+    EXPECT_EQ(fetcher_.range_requests.size(), 2u);
+    EXPECT_EQ(dev_->commit_lsn(), 4);
+}
+
+// The snapshot carries the donor's logout: a member that missed the InternalLogout must not admit the logged-out client
+// again.
+TEST_F(CraftRaftEntriesTest, ASnapshotInstallTakesTheDonorsLogout) {
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100,
+        .tuple = craft_snapshot::control_tuple{
+            .session_term = 5, .client_token = 9, .fence_term = 5, .logged_out_term = 5, .data_watermark = -1}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(dev_->term(), 5u);
+    EXPECT_EQ(dev_->logged_out_term(), 5u);
+    EXPECT_TRUE(dev_->logged_out());
 }
 
 // Progress resets the backoff: a pass that fills some slots goes again at once for the rest.

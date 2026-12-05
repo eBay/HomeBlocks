@@ -15,6 +15,7 @@
  *********************************************************************************/
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <limits>
@@ -33,6 +34,15 @@
 #include "home_blks_config.hpp"
 
 namespace homeblocks {
+
+namespace {
+// Whether `a` and `b` point at the same group, compared by owner (control block), not address: a weak pointer keeps
+// its control block, so a later group at a freed group's address is never taken for it. Two empty ones (no group
+// then) are the same record.
+bool same_group(std::weak_ptr< void const > const& a, std::weak_ptr< void const > const& b) {
+    return !a.owner_before(b) && !b.owner_before(a);
+}
+} // namespace
 
 void HomeBlocksImpl::on_vol_meta_blk_found(sisl::byte_view const& buf, void* cookie) {
     auto vol_ptr = volume::make_volume(buf, cookie, volume_chunk_selector_, index_chunk_selector_);
@@ -120,36 +130,55 @@ void HomeBlocksImpl::on_craft_snapshot_meta_blk_found(sisl::byte_view const& buf
     superblk< craft_snapshot_sb_t > sb{craft_snapshot_meta_name};
     sb.load(buf, static_cast< homestore::meta_blk* >(cookie));
     // The CRC passed, so a bad header is a format bug: never rejoin a group without its snapshot.
-    RELEASE_ASSERT(
-        sb.size() >= sizeof(craft_snapshot_sb_t) && sb->magic == craft_snapshot_sb_t::k_magic &&
-            sb->version == craft_snapshot_sb_t::k_version && sb->ctx_len <= sb.size() - sizeof(craft_snapshot_sb_t),
-        "CRAFT snapshot record of {} bytes, magic {:#x} version {}: unknown format", sb.size(), sb->magic, sb->version);
+    // Version 1's header is version 2's without meta_len: read only once the version says it is there.
+    bool const known = sb.size() >= craft_snapshot_sb_t::header_size(craft_snapshot_sb_t::k_version_v1) &&
+        sb->magic == craft_snapshot_sb_t::k_magic &&
+        (sb->version == craft_snapshot_sb_t::k_version || sb->version == craft_snapshot_sb_t::k_version_v1);
+    auto const header = known ? craft_snapshot_sb_t::header_size(sb->version) : 0;
+    // And the whole of its version's header before meta_len is read: a truncated version 2 record passes the check
+    // above.
+    bool const whole_header = known && sb.size() >= header;
+    auto const payload = whole_header
+        ? uint64_t{sb->ctx_len} + (sb->version == craft_snapshot_sb_t::k_version_v1 ? 0 : sb->meta_len)
+        : 0;
+    RELEASE_ASSERT(whole_header && payload <= sb.size() - header,
+                   "CRAFT snapshot record of {} bytes, magic {:#x} version {}: unknown format", sb.size(), sb->magic,
+                   sb->version);
     volume_id_t const id = sb->group_id;
     std::lock_guard lk{craft_snapshot_mu_};
     auto const [it, added] = craft_snapshot_sbs_.try_emplace(id, std::move(sb));
     RELEASE_ASSERT(added, "two CRAFT snapshot records for group {}", boost::uuids::to_string(id));
 }
 
-sisl::io_blob_safe HomeBlocksImpl::craft_snapshot(volume_id_t const& group_id) {
+std::optional< HomeBlocksImpl::craft_snapshot_record > HomeBlocksImpl::craft_snapshot(volume_id_t const& group_id) {
     std::lock_guard lk{craft_snapshot_mu_};
     auto const it = craft_snapshot_sbs_.find(group_id);
-    if (it == craft_snapshot_sbs_.end() || it->second->ctx_len == 0) { return {}; }
-    auto& sb = it->second;
-    sisl::io_blob_safe ctx{sb->ctx_len};
-    std::memcpy(ctx.bytes(), sb.raw_buf()->cbytes() + sizeof(craft_snapshot_sb_t), sb->ctx_len);
-    return ctx;
+    if (it == craft_snapshot_sbs_.end() || it->second->ctx_len == 0) { return std::nullopt; }
+    auto& sb = it->second; // raw_buf() isn't const
+    auto const* const ctx = sb.raw_buf()->cbytes() + craft_snapshot_sb_t::header_size(sb->version);
+    craft_snapshot_record rec{.lsn = sb->lsn, .ctx = sisl::io_blob_safe{sb->ctx_len}};
+    std::memcpy(rec.ctx.bytes(), ctx, sb->ctx_len);
+    if (sb->version != craft_snapshot_sb_t::k_version_v1) {
+        rec.meta.assign(ctx + sb->ctx_len, ctx + sb->ctx_len + sb->meta_len);
+    }
+    return rec;
 }
 
-void HomeBlocksImpl::save_craft_snapshot(volume_id_t const& group_id, homestore::snapshot_context& ctx) {
+void HomeBlocksImpl::save_craft_snapshot(volume_id_t const& group_id, homestore::snapshot_context& ctx,
+                                         std::vector< uint8_t > const& meta) {
     auto const data = ctx.serialize();
     std::lock_guard lk{craft_snapshot_mu_};
     auto& sb = craft_snapshot_sbs_.try_emplace(group_id, craft_snapshot_meta_name).first->second;
-    // A new buffer each time, sized to this snapshot; the record keeps its meta blk.
-    sb.create(static_cast< uint32_t >(sizeof(craft_snapshot_sb_t) + data.size()));
+    // A new buffer each time, sized to this snapshot; the record keeps its meta blk. Always written in the current
+    // version, so a version 1 record is gone with the first snapshot after an upgrade.
+    sb.create(static_cast< uint32_t >(sizeof(craft_snapshot_sb_t) + data.size() + meta.size()));
     sb->group_id = group_id;
     sb->lsn = ctx.get_lsn();
     sb->ctx_len = static_cast< uint32_t >(data.size());
-    std::memcpy(sb.raw_buf()->bytes() + sizeof(craft_snapshot_sb_t), data.cbytes(), data.size());
+    sb->meta_len = static_cast< uint32_t >(meta.size());
+    auto* const tail = sb.raw_buf()->bytes() + sizeof(craft_snapshot_sb_t);
+    std::memcpy(tail, data.cbytes(), data.size());
+    if (!meta.empty()) { std::memcpy(tail + data.size(), meta.data(), meta.size()); }
     sb.write();
 }
 
@@ -322,6 +351,11 @@ void HomeBlocksImpl::set_craft_handler(std::shared_ptr< craft_handler > handler)
 
 void HomeBlocksImpl::notify_craft_volume_created(volume_handle const& vol) {
     std::lock_guard lk{craft_exposure_mu_};
+    // Rechecked here, under the lock the teardown's on_volume_removed() is sent under (remove_craft_exposure()), and
+    // after which: a group's teardown records it destroyed before that removal (CraftGroupListener::on_destroy()), so a
+    // replica announced here is either announced before the removal or not at all. The physical removal of a replica
+    // sends no second notification, so one announced after it would stay registered.
+    if (vol->is_destroying() || is_craft_destroyed(vol->id())) { return; }
     if (craft_handler_ && !craft_exposure_replaying_.contains(vol->id())) {
         craft_handler_->on_volume_created(vol->id(), vol->info()->name, vol);
     }
@@ -419,6 +453,203 @@ void HomeBlocksImpl::remove_craft_exposure(volume_id_t const& group_id) {
         craft_exposures_.erase(it);
     }
     if (!replaying && craft_handler_) { craft_handler_->on_volume_removed(group_id); }
+}
+
+void HomeBlocksImpl::on_craft_snapshot_receive_meta_blk_found(sisl::byte_view const& buf, void* cookie) {
+    using craft_snapshot::snapshot_receive_sb_t;
+    superblk< snapshot_receive_sb_t > sb{craft_snapshot::snapshot_receive_meta_name};
+    sb.load(buf, static_cast< homestore::meta_blk* >(cookie));
+    // The CRC passed, so a bad header is a format bug: a half-installed partition must not lose its cursor silently.
+    RELEASE_ASSERT(sb.size() >= sizeof(snapshot_receive_sb_t) && sb->magic == snapshot_receive_sb_t::k_magic &&
+                       sb->version == snapshot_receive_sb_t::k_version &&
+                       sb.size() - sizeof(snapshot_receive_sb_t) >= sb->meta_len,
+                   "CRAFT snapshot receive record of {} bytes: unknown format", sb.size());
+    volume_id_t const id = sb->group_id;
+    std::lock_guard lk{craft_snapshot_mu_};
+    auto const [it, added] = craft_snapshot_recv_sbs_.try_emplace(id, std::move(sb));
+    RELEASE_ASSERT(added, "two CRAFT snapshot receive records for group {}", boost::uuids::to_string(id));
+}
+
+void HomeBlocksImpl::save_craft_snapshot_receive(craft_snapshot_receive const& rec) {
+    using craft_snapshot::snapshot_receive_sb_t;
+    std::lock_guard lk{craft_snapshot_mu_};
+    auto [it, added] = craft_snapshot_recv_sbs_.try_emplace(
+        rec.hdr.group_id, superblk< snapshot_receive_sb_t >{craft_snapshot::snapshot_receive_meta_name});
+    auto& sb = it->second;
+    sb.create(static_cast< uint32_t >(sizeof(snapshot_receive_sb_t) + rec.meta.size()));
+    *sb.get() = rec.hdr;
+    sb->meta_len = static_cast< uint32_t >(rec.meta.size());
+    std::memcpy(sb.raw_buf()->bytes() + sizeof(snapshot_receive_sb_t), rec.meta.data(), rec.meta.size());
+    sb.write();
+}
+
+std::optional< HomeBlocksImpl::craft_snapshot_receive >
+HomeBlocksImpl::craft_snapshot_receive_record(volume_id_t const& group) {
+    std::lock_guard lk{craft_snapshot_mu_};
+    auto const it = craft_snapshot_recv_sbs_.find(group);
+    if (it == craft_snapshot_recv_sbs_.end()) { return std::nullopt; }
+    auto& sb = it->second;
+    auto const* const tail = sb.raw_buf()->cbytes() + sizeof(craft_snapshot::snapshot_receive_sb_t);
+    return craft_snapshot_receive{.hdr = *sb.get(), .meta = std::vector< uint8_t >(tail, tail + sb->meta_len)};
+}
+
+void HomeBlocksImpl::hold_pending_snapshot_install(volume_id_t const& group, CraftReplDev& dev) {
+    if (dev.snapshot_installing() || dev.is_faulted()) return;
+    auto const rec = craft_snapshot_receive_record(group);
+    if (!rec || rec->hdr.completed || rec->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending) {
+        return;
+    }
+    LOGW("vol={}: created for a snapshot install that hadn't begun: held behind the barrier until it does",
+         boost::uuids::to_string(group));
+    dev.hold_new_replica_for_install();
+}
+
+bool HomeBlocksImpl::has_craft_snapshot_receive(volume_id_t const& group) {
+    std::lock_guard lk{craft_snapshot_mu_};
+    return craft_snapshot_recv_sbs_.contains(group);
+}
+
+HomeBlocksImpl::craft_receive_lock::craft_receive_lock(HomeBlocksImpl& hb, volume_id_t const& group) :
+        hb_{hb}, group_{group} {
+    {
+        std::lock_guard lk{hb_.craft_snapshot_mu_};
+        auto& mu = hb_.craft_receive_mus_[group_];
+        if (!mu) mu = std::make_shared< std::mutex >();
+        mu_ = mu; // counted before the wait, so a holder letting go meanwhile keeps the entry
+    }
+    mu_->lock();
+}
+
+HomeBlocksImpl::craft_receive_lock::~craft_receive_lock() {
+    mu_->unlock();
+    std::lock_guard lk{hb_.craft_snapshot_mu_};
+    mu_.reset();
+    // Only the registry's count left: nobody holds or waits for it.
+    if (auto it = hb_.craft_receive_mus_.find(group_);
+        it != hb_.craft_receive_mus_.end() && it->second.use_count() == 1)
+        hb_.craft_receive_mus_.erase(it);
+}
+
+void HomeBlocksImpl::finish_received_snapshot_installs() {
+    struct todo {
+        volume_id_t group;
+        craft_snapshot_receive rec;
+        craft_snapshot::snapshot_meta meta;
+    };
+    std::vector< todo > todos;
+    std::vector< volume_id_t > groups;
+    {
+        std::lock_guard lk{craft_snapshot_mu_};
+        for (auto const& [group, sb] : craft_snapshot_recv_sbs_)
+            groups.push_back(group);
+    }
+    for (auto const& group : groups) {
+        auto rec = craft_snapshot_receive_record(group);
+        auto const snap = craft_snapshot(group);
+        // Only a snapshot nuraft has as installed: any other it sends again, and the receiver resumes it.
+        if (!rec || !snap || snap->lsn < rec->hdr.raft_idx) continue;
+        auto obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
+        if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) continue;
+        auto meta = std::get< craft_snapshot::snapshot_meta >(std::move(*obj));
+        // Every region and the trailer received, as the listener's received_all() checks: a newer snapshot nuraft
+        // has can pass the check above while this one still lacks its trailer, which bounds the fuzzy regions.
+        bool const all = rec->hdr.completed ||
+            (rec->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending &&
+             (rec->hdr.control_only ||
+              (rec->hdr.next_region > meta.region_count &&
+               rec->hdr.w_hi != craft_snapshot::snapshot_receive_sb_t::k_no_trailer)));
+        if (!all) continue;
+        todos.push_back(todo{.group = group, .rec = std::move(*rec), .meta = std::move(meta)});
+    }
+    if (todos.empty()) return;
+    auto hold = hold_off_shutdown();
+    if (!hold) return;
+    // Off this thread, and only once HomeBlocks' start has ended: the completion checkpoints, which fails while
+    // HomeStore initializes, and the volume may not be loaded nor its device published yet. Tried again until it
+    // completes, or until shutdown: the replica stays behind its barrier meanwhile.
+    // Each pass tries every group still pending, so one that can't complete yet (or ever: a device that won't come)
+    // doesn't hold back the others.
+    std::thread([this, hold = std::move(hold), todos = std::move(todos)]() mutable {
+        for (auto delay = std::chrono::milliseconds{100};;
+             delay = std::min(delay * 2, std::chrono::milliseconds{5000})) {
+            if (is_shutting_down()) return;
+            std::erase_if(todos,
+                          [this](todo const& t) { return finish_received_snapshot_install(t.group, t.rec, t.meta); });
+            if (todos.empty()) return;
+            std::this_thread::sleep_for(delay);
+        }
+    }).detach();
+}
+
+bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, craft_snapshot_receive const& rec,
+                                                      craft_snapshot::snapshot_meta const& meta) {
+    auto const id = boost::uuids::to_string(group);
+    if (!recovery_done_.load()) return false;
+    auto const vol = get_volume(group);
+    if (!vol) return true; // gone (deleted): nothing to complete
+    // Counted on the volume, as an op is: its destroy waits for this, or is seen here.
+    vol_io_guard const guard{*vol};
+    if ((*vol)->is_destroying()) return true;
+    auto const dev = (*vol)->craft_dev_ref();
+    if (!dev) {
+        if (!(*vol)->craft_unreplayed()) return false; // not published yet
+        // Its journal never replayed: the partition is faulted for good, and no device will come.
+        LOGW(
+            "group={}: the snapshot at raft lsn {} was received, but its replica faulted at the restart: not completed",
+            id, rec.hdr.raft_idx);
+        return true;
+    }
+    // Published but faulted (its recovery failed after): it refuses to persist, so the completion could never succeed.
+    // Given up as for a journal that never replayed, rather than retried until shutdown.
+    if (dev->is_faulted()) {
+        LOGW("group={}: the snapshot at raft lsn {} was received, but its replica is faulted: not completed", id,
+             rec.hdr.raft_idx);
+        return true;
+    }
+    // Under the group's receive lock, against the record as it is now: a newer snapshot's receive may have begun
+    // since (it saves its own record), and that install is the listener's.
+    craft_receive_lock const receiving{*this, group};
+    auto const now = craft_snapshot_receive_record(group);
+    if (!now || std::memcmp(&now->hdr, &rec.hdr, sizeof(rec.hdr)) != 0 || now->meta != rec.meta) {
+        LOGI("group={}: the receive of the snapshot at raft lsn {} changed since the restart: left to the listener", id,
+             rec.hdr.raft_idx);
+        return true;
+    }
+    if (!rec.hdr.completed) {
+        // Completed only behind the barrier saved for this snapshot. With none up, the replica completed it durably
+        // (only a completion lifts a saved barrier) and the crash came before the record was marked; with another's up,
+        // a later install saved its barrier and the crash came before it replaced this record. Either way the record
+        // is stale: removed, as completing it again would rebase the replica on this older snapshot's W. The later
+        // install's snapshot isn't one nuraft has as installed, so it is sent again, and its receive saves its record.
+        auto const barrier = dev->install_raft_idx();
+        if (!dev->snapshot_installing() || barrier != rec.hdr.raft_idx) {
+            LOGW("group={}: the receive record of the snapshot at raft lsn {} is stale ({}): removed", id,
+                 rec.hdr.raft_idx,
+                 dev->snapshot_installing() ? fmt::format("the barrier is the snapshot at raft lsn {}'s", barrier)
+                                            : std::string{"the replica completed it"});
+            remove_craft_snapshot_receive(group);
+            return true;
+        }
+        if (auto r = dev->complete_snapshot_install(meta, rec.hdr.w_hi, rec.hdr.p, rec.hdr.control_only != 0); !r) {
+            LOGW("group={}: completing the snapshot at raft lsn {} after the restart failed ({}): tried again", id,
+                 rec.hdr.raft_idx, r.error().message());
+            return false;
+        }
+        LOGI("group={}: the snapshot at raft lsn {} completed after the restart", id, rec.hdr.raft_idx);
+    } else {
+        LOGI("group={}: the snapshot at raft lsn {} completed before the restart: its receive record removed", id,
+             rec.hdr.raft_idx);
+    }
+    remove_craft_snapshot_receive(group);
+    return true;
+}
+
+void HomeBlocksImpl::remove_craft_snapshot_receive(volume_id_t const& group) {
+    std::lock_guard lk{craft_snapshot_mu_};
+    if (auto it = craft_snapshot_recv_sbs_.find(group); it != craft_snapshot_recv_sbs_.end()) {
+        it->second.destroy();
+        craft_snapshot_recv_sbs_.erase(it);
+    }
 }
 
 shared< hs_index_table_t > HomeBlocksImpl::recover_index_table(homestore::superblk< homestore::index_table_sb >&& sb) {
@@ -908,7 +1139,100 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
     create_volume_ctx::complete(ctx, st);
 }
 
-status HomeBlocksImpl::create_craft_volume_local(volume_info&& info) {
+status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
+    auto const id = info.id;
+    // As on_create_volume_commit() does: parse_create_volume() checks only the encoding, and an unsupported geometry
+    // (a zero page size, say) must not reach the allocation below.
+    if (auto const valid = validate_craft_volume(info); !valid) return std::unexpected(valid.error());
+    // A member that left the group already (a purge here, or a DeleteVolume applied) is out of it: no replica to make,
+    // as on_create_volume_commit() decides. The group is looked up before vol_lock_: never call into HomeStore holding
+    // it.
+    //
+    // In flight from before the group is checked, until the teardown's record is looked for below: a teardown that
+    // finds no replica keeps its record only while a creation is in flight. One that starts after this check sees the
+    // group going away (its stage is set before on_destroy, and on_craft_group_left() runs after permanent_destroy()),
+    // so it needs no record; one that checked before is in flight here, and the teardown keeps its record for it.
+    {
+        std::lock_guard lk{craft_destroyed_mu_};
+        craft_snapshot_creating_.insert(id);
+    }
+    // Each way out leaves it once: the early returns and a failed create here, a published replica below.
+    auto const end_creation = [this, &id]() {
+        std::lock_guard lk{craft_destroyed_mu_};
+        craft_snapshot_creating_.erase(craft_snapshot_creating_.find(id));
+    };
+    auto const group = homestore::hs()->repl_service().get_repl_dev(id);
+    if (!group || is_going_away(**group) || is_craft_destroyed(id)) {
+        end_creation();
+        LOGW("vol={}: this member left the group, no replica created from the snapshot", boost::uuids::to_string(id));
+        return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+    }
+    auto const guard = hold_off_shutdown();
+    if (!guard) {
+        end_creation();
+        LOGW("vol={}: HomeBlocks is shutting down, no replica created from the snapshot", boost::uuids::to_string(id));
+        return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+    }
+    // In flight like a create (see on_create_volume_commit()): until the replica is published, its group isn't one
+    // without a replica, and a create of the volume sent here waits.
+    {
+        auto lg = std::scoped_lock(vol_lock_);
+        creating_vols_.insert(id);
+    }
+    // The install barrier goes up before the replica is published, and before its peers are served: until then it's
+    // empty, and a client finding it would take it for the volume's data, as a login polling it would count it toward
+    // its quorum (the poll is refused behind the barrier). In memory only, as nothing in the replica needs saving: the
+    // receiver saved its receive record, marked k_volume_pending, before the volume's first record, and a restart that
+    // finds both raises the barrier again before publishing the replica (hold_pending_snapshot_install()). The
+    // receiver's begin_snapshot_install() saves it.
+    auto st = create_craft_volume_local(std::move(info), [](CraftReplDev& dev) { dev.hold_new_replica_for_install(); });
+    {
+        auto lg = std::scoped_lock(vol_lock_);
+        creating_vols_.erase(creating_vols_.find(id));
+    }
+    // The group may have left while the replica was made. Its teardown (on_craft_group_left()) records itself, then
+    // looks for the replica; this looks for that record once the replica is published. Whichever erases the record
+    // removes the replica, once the group is out of HomeStore's map: the teardown if it found the replica, else this.
+    // A record of another group (one destroyed before this group was made) is only dropped. The record is looked for
+    // and this creation leaves craft_snapshot_creating_ under one lock, so a teardown never drops a record this still
+    // has to see.
+    if (!st) end_creation();
+    if (st) {
+        bool missed = false;
+        {
+            std::lock_guard lk{craft_destroyed_mu_};
+            if (auto it = craft_left_without_replica_.find(id); it != craft_left_without_replica_.end()) {
+                missed = same_group(it->second, std::weak_ptr< void const >{*group});
+                craft_left_without_replica_.erase(it);
+            }
+            craft_snapshot_creating_.erase(craft_snapshot_creating_.find(id));
+        }
+        auto const vol = get_volume(id);
+        if (missed && vol) {
+            LOGW("vol={}: the group left while its replica was created from the snapshot: removed",
+                 boost::uuids::to_string(id));
+            remove_replica_once_group_gone(id, *group, *vol);
+            return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+        }
+        // Announced as a create is, now that the install barrier guards it.
+        if (vol) { notify_craft_volume_created(*vol); }
+    }
+    on_craft_group_leader(id); // an election meanwhile was dropped
+    return st;
+}
+
+shared< void > HomeBlocksImpl::hold_off_shutdown() {
+    inc_ref();
+    // After the count, so a shutdown either waits for this hold or is seen here (as on_create_volume_commit()).
+    if (is_shutting_down()) {
+        dec_ref();
+        return nullptr;
+    }
+    return shared< void >(this, [](HomeBlocksImpl* hb) { hb->dec_ref(); });
+}
+
+status HomeBlocksImpl::create_craft_volume_local(volume_info&& info,
+                                                 std::function< void(CraftReplDev&) > const& before_serving) {
     auto const id_str = boost::uuids::to_string(info.id);
 #ifdef _PRERELEASE
     if (iomgr_flip::instance()->test_flip("craft_create_volume_apply_error")) {
@@ -944,9 +1268,9 @@ status HomeBlocksImpl::create_craft_volume_local(volume_info&& info) {
     }
 
     auto const ordinal = info.ordinal;
-    auto vol =
-        volume::make_craft_volume(std::move(info), volume_chunk_selector_, index_chunk_selector_,
-                                  dynamic_chunk_allocation(), orphan_idx ? orphan_idx->first : nullptr, our_uuid());
+    auto vol = volume::make_craft_volume(std::move(info), volume_chunk_selector_, index_chunk_selector_,
+                                         dynamic_chunk_allocation(), orphan_idx ? orphan_idx->first : nullptr,
+                                         our_uuid(), before_serving);
     if (!vol) {
         if (orphan_idx) {
             // The table stays behind, holding its ordinal, for the next create of this volume to take over.
@@ -1231,10 +1555,33 @@ void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {
     // The wait below goes by the group, not the id, and the removal only takes that replica, because a create retried
     // under the same id can install a new group and replica meanwhile, which must not be removed.
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
-    void const* const destroyed = group ? group->get() : nullptr;
+    std::weak_ptr< void const > destroyed;
+    if (group) destroyed = *group;
+    // Recorded before the replica is looked for, as a snapshot's creation of one publishes it before it looks for this
+    // record: either this finds the replica, or that creation finds the record. Whichever erases the record removes
+    // the replica, so it is removed once (see create_craft_volume_from_snapshot()).
+    {
+        std::lock_guard lk{craft_destroyed_mu_};
+        craft_left_without_replica_.insert_or_assign(id, destroyed);
+    }
     auto const vol = get_volume(id);
-    if (!vol) return; // no replica here: nothing to remove
-    volume_handle const replica = *vol;
+    std::unique_lock lk{craft_destroyed_mu_};
+    auto const it = craft_left_without_replica_.find(id);
+    if (it == craft_left_without_replica_.end() || !same_group(it->second, destroyed)) return; // the creation took it
+    if (!vol) {
+        // None yet: one a snapshot is creating meanwhile finds the record and removes itself. With no creation in
+        // flight, none can need the record (see create_craft_volume_from_snapshot()), so it goes now rather than
+        // staying behind the freed group.
+        if (!craft_snapshot_creating_.contains(id)) craft_left_without_replica_.erase(it);
+        return;
+    }
+    craft_left_without_replica_.erase(it);
+    lk.unlock();
+    remove_replica_once_group_gone(id, destroyed, *vol);
+}
+
+void HomeBlocksImpl::remove_replica_once_group_gone(volume_id_t const& id, std::weak_ptr< void const > destroyed,
+                                                    volume_handle const& replica) {
     // Counted before the shutdown check, as start_volume_removal() does: shutdown sets its flag before it checks the
     // count, so either it waits for this, or this sees the flag. A replica left by a shutdown is removed at the next
     // boot (a CRAFT volume whose group is gone).
@@ -1247,10 +1594,12 @@ void HomeBlocksImpl::on_craft_group_left(volume_id_t const& id) {
     // every group still in it. So the removal waits until that group has left the map, however long that takes,
     // because removing earlier forces a checkpoint whose flush writes the freed superblock. On a thread of its own,
     // not a reactor, which it would block. A shutdown ends the wait, leaving the replica to the next boot.
-    std::thread([this, id, destroyed, replica]() {
+    // The group is compared by owner, not address: a later group of the same id can reuse a freed group's address,
+    // and this would then wait while that live group stays.
+    std::thread([this, id, destroyed = std::move(destroyed), replica]() {
         while (!is_shutting_down()) {
             auto const current = homestore::hs()->repl_service().get_repl_dev(id);
-            if (!current || current->get() != destroyed) {
+            if (!current || !same_group(destroyed, std::weak_ptr< void const >{*current})) {
                 on_craft_group_destroyed(id, replica);
                 break;
             }

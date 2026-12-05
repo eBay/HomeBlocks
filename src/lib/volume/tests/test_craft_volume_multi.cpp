@@ -41,6 +41,7 @@
 #include "test_common.hpp"
 #include "craft/craft_raft_entries.hpp"
 #include "craft/craft_repl_dev.hpp"
+#include "craft/craft_snapshot.hpp"
 #include "home_blks_config.hpp"
 #include <volume/volume.hpp>
 
@@ -394,10 +395,19 @@ TEST_F(CraftVolumeMultiTest, CreateOnMemberWithoutReplicaKeepsTheGroup) {
 }
 #endif
 
-// HomeStore compacts a group's RAFT log. A member that falls behind the compaction needs a RAFT snapshot, which CRAFT
-// can't serve yet: the leader refuses to send it, and the member stays behind, its replica untouched. So does a leader
-// that restarted since the compaction.
-TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionIsRefusedASnapshot) {
+// HomeStore compacts a group's RAFT log. A member that falls behind the compaction catches up through a RAFT snapshot
+// (resync.md 4.9): the leader serves it, the member installs it, and it ends with the group's commit and session. So
+// it does from a leader that restarted since the compaction: the tuple it serves is the one its record kept.
+TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot) {
+    // Off by default (a rolling upgrade's members may not install snapshots): on here, on every member, and back as it
+    // was on every way out, so later tests don't inherit it.
+    struct restore_snapshot_serving {
+        bool was{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        ~restore_snapshot_serving() {
+            HB_SETTINGS_FACTORY().modifiable_settings([w = was](auto& s) { s.craft_snapshot_enabled = w; });
+        }
+    } const restore;
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_snapshot_enabled = true; });
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(5);
     if (me() == 0) {
@@ -441,24 +451,58 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionIsRefusedASnapshot) {
         ASSERT_TRUE(wait_until([&rd] {
             return rd->is_leader() || (homeblocks::detail::sync_get(rd->become_leader()) && rd->is_leader());
         }));
+        // A snapshot taken after the restart: the recovered volume doesn't restore its members, so the definition it
+        // carries takes the group's. A receiver without a replica would refuse an empty list.
+        auto const proposer = make_homestore_raft_proposer(rd, member_id(0));
+        CraftEntryHeader hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(11 /* client_token */, 11 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            proposer->propose(sisl::blob{reinterpret_cast< uint8_t* >(&hdr), sizeof(hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+        rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
+        auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
+        std::optional< HomeBlocksImpl::craft_snapshot_record > rec;
+        ASSERT_TRUE(wait_until([&] {
+            rec = impl->craft_snapshot(id);
+            return rec && rec->lsn >= rd->get_last_commit_lsn();
+        }));
+        auto const obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
+        ASSERT_TRUE(obj && std::holds_alternative< craft_snapshot::snapshot_meta >(*obj));
+        auto def = std::get< craft_snapshot::snapshot_meta >(*obj).volume_def;
+        auto const info = parse_create_volume(sisl::blob{def.data(), static_cast< uint32_t >(def.size())});
+        ASSERT_TRUE(info);
+        EXPECT_EQ(info->members.size(), 3u);
+        g_barrier->publish(rd->get_last_commit_lsn());
     }
     ASSERT_TRUE(sync());
 
     if (me() == 2) { g_helper->start(); }
     ASSERT_TRUE(sync());
 
-    if (me() == 0) {
-        auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
-        EXPECT_TRUE(wait_until([&impl] {
-            using namespace sisl; // the metric's name literal
-            return COUNTER_VALUE(impl->metrics(), craft_snapshot_transfers_refused) > 0;
-        }));
+    if (me() == 2) {
+        EXPECT_TRUE(wait_until([&id] { return group(id)->get_last_commit_lsn() >= g_barrier->published(); }))
+            << "caught up past the compaction";
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 11; }))
+            << "the session the snapshot carried (logins 1..11, compacted away)";
+        EXPECT_FALSE((*vol)->craft_dev()->snapshot_installing());
     }
     ASSERT_TRUE(sync());
 
-    if (me() == 2) {
-        EXPECT_TRUE(hb()->get_volume(id));
-        EXPECT_LT(group(id)->get_last_commit_lsn(), g_barrier->published());
+    if (me() == 0) {
+        auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
+        using namespace sisl; // the metric's name literal
+        EXPECT_GT(COUNTER_VALUE(impl->metrics(), craft_snapshot_objects_sent), 0);
+    }
+    // The leader pinned the snapshot's W on every journal source before it sent anything (resync.md 4.8), and releases
+    // it once every receiver reports, through the members' poll, that it committed past W_hi (-1 here: nothing was
+    // written). The release commits on every member.
+    {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->retain_pins().empty(); }))
+            << "the pin released once the receiver caught up";
     }
     ASSERT_TRUE(sync());
 }

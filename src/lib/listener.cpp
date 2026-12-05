@@ -15,7 +15,21 @@
  *********************************************************************************/
 #include "listener.hpp"
 
+#include <algorithm>
+#include <cstring>
+#include <optional>
+#include <thread>
+
+#include <homestore/replication_service.hpp>
 #include <nuraft_mesg/nuraft_mesg.hpp>
+
+#include "craft/craft_raft_entries.hpp"
+#include "craft/craft_repl_dev.hpp"
+#include "craft/craft_snapshot.hpp"
+#include "craft/craft_snapshot_reader.hpp"
+#include "home_blks_config.hpp"
+#include "coro_helpers.hpp"
+#include <homestore/checkpoint/cp_mgr.hpp>
 
 namespace homeblocks {
 
@@ -68,6 +82,20 @@ bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header
                                        cintrusive< homestore::repl_req_ctx >&) {
     auto const [header, key] = split_craft_message(msg_header, msg_key);
     if (is_create_volume(header) && !replaying_.load()) hb_->warn_if_create_wont_fit(lsn, key);
+    // A RetainFrom pins its W as soon as the entry is in this member's log (resync.md 4.8), not at its commit: the
+    // leader knows a member holds the pin once that member's replicated index passes the entry.
+    // A device being reattached takes it as it's published.
+    if (craft_entry_type(header) == CraftEntryType::RetainFrom) {
+        auto const r = parse_retain_from(key);
+        if (auto const vol = hb_->get_volume(group_id_); r && vol)
+            (*vol)->pin_craft_retain(r->raft_idx, r->digest, r->w, lsn);
+        // The leader's round waits for the sources to replicate this index, not for the entry's commit.
+        if (r && !replaying_.load()) {
+            std::lock_guard lk{pins_->mu};
+            if (auto it = pins_->rounds.find({r->raft_idx, r->digest}); it != pins_->rounds.end())
+                it->second->entry_idx.store(lsn);
+        }
+    }
     return true;
 }
 
@@ -116,11 +144,26 @@ void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, 
         complete_proposal(take_request(header, hs_ctx), std::unexpected(std::errc::operation_canceled));
     } else if (auto const dev = craft_device()) {
         dev->raft_listener().on_rollback(lsn, header, key, take_request(header, hs_ctx));
+    } else if (craft_entry_type(header) == CraftEntryType::RetainFrom) {
+        // Taken at pre-commit for a device not yet published: dropped before it is.
+        if (auto const r = parse_retain_from(key)) {
+            if (auto const vol = hb_->get_volume(group_id_)) (*vol)->unpin_craft_retain(r->raft_idx, r->digest, lsn);
+        }
     }
 }
 
 void CraftGroupListener::on_destroy(homestore::group_id_t const& group_id) {
-    hb_->remove_craft_snapshot(group_id);
+    // The group's snapshot work ends first: no callback is admitted from now on, and those running finish (each is
+    // bounded: a receive waits at most for the install's drain and the device's publication). Removed after that, and
+    // under the receive lock the restart's completion takes, the records can't be saved again by this group.
+    life_.leave(std::chrono::seconds{10}, [&group_id](uint64_t left) {
+        LOGW("group={}: teardown waits for {} snapshot callback(s) to end", boost::uuids::to_string(group_id), left);
+    });
+    {
+        HomeBlocksImpl::craft_receive_lock const receiving{*hb_, group_id};
+        hb_->remove_craft_snapshot(group_id);
+        hb_->remove_craft_snapshot_receive(group_id);
+    }
     // Only recorded here, because HomeStore calls this first in RaftReplDev::permanent_destroy(), before it destroys
     // the group's superblock. Removing the volume now would force a checkpoint whose flush writes that superblock while
     // it's being freed (HomeStore's cp_flush doesn't skip a group being destroyed). The removal starts once HomeStore
@@ -163,27 +206,97 @@ void CraftGroupListener::on_remove_member(homestore::replica_id_t const& member,
          boost::uuids::to_string(member));
 }
 
-// ponytail: refused, a member behind the compaction never gets the Syncs past it, so it can serve a slot one of them
-// voided until it is replaced. SDSTOR-26659 transfers CRAFT snapshots instead.
-int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
-                                          std::shared_ptr< homestore::snapshot_obj >) {
+// ─── snapshots (docs/craft/resync.md 4.9) ───────────────────────────────────
+
+namespace {
+constexpr uint64_t k_mib = 1024ull * 1024ull;
+constexpr homestore::csum_t k_craft_crc16_seed = 0x8005; // CraftReplDev's checksums (craft_repl_dev.cpp)
+
+// One transfer, held in nuraft's user_ctx from its first object until free_user_snp_ctx.
+struct snapshot_transfer {
+    int64_t lsn;
+    uint32_t digest;    // with lsn, the transfer identity its RetainFrom pin is keyed by
+    shared< void > pin; // the RetainFrom round (CraftGroupListener::pin_round), shared with its thread
+    unique< craft_snapshot::snapshot_source > source; // declared before the reader, which reads through it
+    craft_snapshot::snapshot_reader reader;
+};
+} // namespace
+
+int CraftGroupListener::refuse_snapshot(int64_t lsn, char const* why) {
     COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_transfers_refused, 1);
     // nuraft asks again at every heartbeat: logged once.
     if (!snapshot_refusal_logged_.test_and_set()) {
-        LOGE("group={}: refused a RAFT snapshot up to lsn {} to a member behind the log compaction: CRAFT can't "
-             "serve one yet, so that member stays behind until it is replaced",
-             boost::uuids::to_string(group_id_), context->get_lsn());
+        LOGE("group={}: can't serve the RAFT snapshot up to lsn {}: {}; nuraft asks again later",
+             boost::uuids::to_string(group_id_), lsn, why);
     }
     return -1;
 }
 
-homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< homestore::snapshot_context > context) {
-    std::lock_guard lk{snapshot_mu_};
-    if (auto const last = last_snapshot_locked(); last && context->get_lsn() <= last->get_lsn()) {
-        co_return homestore::ok();
+std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
+    auto const dev = craft_device();
+    auto const vol = hb_->get_volume(group_id_);
+    if (!dev || !vol) { return {}; } // no replica here: nothing this member could serve
+    // A faulted replica rejects the entries committed since its fault: its control state isn't L's.
+    if (dev->is_faulted()) {
+        LOGW("group={}: snapshot at raft lsn {}: the replica is faulted, nothing captured",
+             boost::uuids::to_string(group_id_), lsn);
+        return {};
     }
+    // Nor does a replica still installing a received snapshot (a restarted one can lead behind its barrier): its
+    // control state is the pre-install one while its regions are partly replaced. The record then holds no tuple,
+    // and a later snapshot, taken once the install completes, is served instead.
+    if (dev->snapshot_installing()) {
+        LOGW("group={}: snapshot at raft lsn {}: the replica is still installing a snapshot, nothing captured",
+             boost::uuids::to_string(group_id_), lsn);
+        return {};
+    }
+    auto const& info = *(*vol)->info();
+    auto const lba_size = dev->lba_size();
+    craft_snapshot::snapshot_meta meta{.raft_idx = lsn, .tuple = dev->capture_snapshot_tuple(), .lba_size = lba_size};
+    meta.digest = craft_snapshot::tuple_digest(meta.tuple);
+    meta.total_lbas = info.size_bytes / lba_size;
+    // A region must fit in k_max_batch batches of at least one LBA... and of batch_mb at most.
+    auto const batch_bytes = std::clamp< uint64_t >(uint64_t{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)} * k_mib,
+                                                    lba_size, craft_snapshot::k_max_batch_bytes);
+    auto region_lbas =
+        std::max< uint64_t >(uint64_t{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)} * k_mib / lba_size, 1);
+    region_lbas = std::min< uint64_t >(region_lbas, (batch_bytes / lba_size) * (craft_snapshot::k_max_batch - 1));
+    meta.region_lbas = region_lbas;
+    meta.region_count = craft_snapshot::region_count(meta.total_lbas, region_lbas);
+    // The trailer's ID is region_count + 1, so that region must be encodable (decode_meta refuses the meta otherwise).
+    if (meta.region_count >= craft_snapshot::k_max_region) {
+        LOGE("group={}: snapshot at raft lsn {}: {} regions leave no ID for the trailer; it won't be served",
+             boost::uuids::to_string(group_id_), lsn, meta.region_count);
+        return {};
+    }
+    // The members come from the RAFT group's configuration, because a volume loaded at recovery doesn't restore them
+    // (volume.cpp builds its info from the superblock): a receiver without a replica would refuse an empty list.
+    volume_info def{info.id, info.size_bytes, info.page_size, info.name};
+    def.repl_mode = info.repl_mode;
+    if (auto const rd = device(); rd && !is_going_away(*rd)) { def.members = rd->get_replication_quorum(); }
+    if (def.members.empty()) {
+        LOGE("group={}: snapshot at raft lsn {}: no members known; it won't be served",
+             boost::uuids::to_string(group_id_), lsn);
+        return {};
+    }
+    meta.volume_def.resize(create_volume_key_size(def.members.size(), def.name.size()));
+    serialize_create_volume(meta.volume_def.data(), def);
+    LOGI("group={}: snapshot at raft lsn {}: W={} S={} term={} empties={} logins={} regions={}",
+         boost::uuids::to_string(group_id_), lsn, meta.tuple.data_watermark, meta.tuple.sync_watermark,
+         meta.tuple.session_term, meta.tuple.empty_lsns.size(), meta.tuple.logins.size(), meta.region_count);
+    return craft_snapshot::encode(meta);
+}
+
+homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< homestore::snapshot_context > context) {
+    auto const lsn = context->get_lsn();
+    auto const life = life_.enter();
+    if (!life) co_return homestore::ok(); // the group is leaving: its record is being removed
+    std::lock_guard lk{snapshot_mu_};
+    if (auto const last = last_snapshot_locked(); last && lsn <= last->get_lsn()) { co_return homestore::ok(); }
+    // Captured now, while the local state is L's: nuraft is still on L's commit (see capture_snapshot_tuple()).
+    auto const meta = capture_snapshot_meta(lsn);
     // Durable before nuraft compacts the log on it.
-    hb_->save_craft_snapshot(group_id_, *context);
+    hb_->save_craft_snapshot(group_id_, *context, meta);
     last_snapshot_ = std::move(context);
     co_return homestore::ok();
 }
@@ -196,19 +309,784 @@ std::shared_ptr< homestore::snapshot_context > CraftGroupListener::last_snapshot
 // After a restart, the one the group's record kept, until nuraft takes the next.
 std::shared_ptr< homestore::snapshot_context > CraftGroupListener::last_snapshot_locked() {
     if (!last_snapshot_) {
-        if (auto ctx = hb_->craft_snapshot(group_id_); ctx.size() > 0) {
-            if (auto const rd = device()) { last_snapshot_ = rd->deserialize_snapshot_context(ctx); }
+        if (auto rec = hb_->craft_snapshot(group_id_)) {
+            if (auto const rd = device()) { last_snapshot_ = rd->deserialize_snapshot_context(rec->ctx); }
         }
     }
     return last_snapshot_;
 }
 
+int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
+                                          std::shared_ptr< homestore::snapshot_obj > snp_obj) {
+    auto const lsn = context->get_lsn();
+    auto const life = life_.enter();
+    if (!life) return refuse_snapshot(lsn, "the group is leaving");
+    auto*& slot = snp_obj->user_ctx;
+    auto* t = static_cast< snapshot_transfer* >(slot);
+    if (t && t->lsn != lsn) { // a new context on the same transfer slot
+        delete t;
+        slot = t = nullptr;
+    }
+    // Checked for every object, not only when a transfer starts: turned off (a rolling upgrade adding a member that
+    // can't install one), a transfer running ends too, and its pin goes as its round fails.
+    if (!HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) {
+        if (t) {
+            std::static_pointer_cast< pin_round >(t->pin)->st.store(pin_round::state::failed);
+            delete t;
+            slot = nullptr;
+        }
+        return refuse_snapshot(lsn, "serving snapshots is off (craft_snapshot_enabled)");
+    }
+    if (!t) {
+        auto const rec = hb_->craft_snapshot(group_id_);
+        if (!rec || rec->lsn != lsn) { return refuse_snapshot(lsn, "no record of that snapshot here"); }
+        if (rec->meta.empty()) {
+            // A member that installed this snapshot didn't capture it at L (apply_snapshot()), and one without a
+            // healthy replica at L couldn't. With a healthy one now, a newer snapshot is taken here.
+            if (auto const dev = craft_device(); dev && !dev->is_faulted() && !dev->snapshot_installing()) {
+                ask_newer_snapshot(lsn, 0);
+            }
+            return refuse_snapshot(lsn, "no tuple was captured for it here; a newer snapshot is asked for");
+        }
+        auto const dev = craft_device();
+        if (!dev) { return refuse_snapshot(lsn, "no replica of the volume here"); }
+        // A replica still installing a received snapshot (a restarted one can lead behind its barrier) serves none:
+        // its regions are partly replaced. Asked again once the install completes.
+        if (dev->snapshot_installing()) { return refuse_snapshot(lsn, "this replica is still installing a snapshot"); }
+        auto obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
+        if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) {
+            return refuse_snapshot(lsn, "its record doesn't decode");
+        }
+        auto meta = std::get< craft_snapshot::snapshot_meta >(std::move(*obj));
+        // The receiver replays every slot above W from the members' journals: no object goes out before W is pinned
+        // on every journal source and validated (resync.md 4.8). Until then nuraft asks again.
+        if (dev->journal_reclaimed_upto() > meta.tuple.data_watermark) {
+            ask_newer_snapshot(lsn, meta.digest); // this one can't be served again: one past the reclaim is
+            return refuse_snapshot(lsn, "this member's journal is reclaimed past its W; a newer snapshot is coming");
+        }
+        // The source reads the index, which holds only what this member applied: after a restart it can be below W
+        // until the entries the image held as pending apply again (their writes sit in the overlay meanwhile). Served
+        // before, a region would miss writes at or below W that the receiver then certifies and never fetches. Asked
+        // again until it gets there, before anything is pinned.
+        if (auto const commit = dev->commit_lsn(); commit < meta.tuple.data_watermark) {
+            LOGD("group={}: snapshot at raft lsn {} waits for the index to reach W={} (commit_lsn {})",
+                 boost::uuids::to_string(group_id_), lsn, meta.tuple.data_watermark, commit);
+            return -1;
+        }
+        auto const round = start_pin_round(dev, lsn, meta.digest, meta.tuple.data_watermark);
+        if (round->st.load() != pin_round::state::pinned) {
+            if (round->st.load() == pin_round::state::failed) {
+                // Asked at every refusal, not only when the round failed: then nothing may have committed past L yet,
+                // and the request waits for one (ask_newer_snapshot() asks once per snapshot either way).
+                ask_newer_snapshot(lsn, meta.digest);
+                return refuse_snapshot(lsn, "a journal source reclaimed past its W; a newer snapshot is coming");
+            }
+            return -1; // still pinning
+        }
+        auto source = CraftReplDev::make_snapshot_source(dev, meta.total_lbas);
+        auto& src = *source;
+        // At least what the snapshot's region geometry needs, so every region ends within k_max_batch - 1 batches and
+        // never reaches the reader's unbounded last one: the budget may have been lowered since the capture sized the
+        // regions with it.
+        auto const lba = std::max< uint64_t >(meta.lba_size, 1);
+        auto const needed =
+            (meta.region_lbas + craft_snapshot::k_max_batch - 2) / (craft_snapshot::k_max_batch - 1) * lba;
+        if (needed > craft_snapshot::k_max_batch_bytes) {
+            ask_newer_snapshot(lsn, meta.digest);
+            return refuse_snapshot(lsn, "its regions need batches above the object size limit; a newer one is coming");
+        }
+        auto const batch_bytes = std::clamp< uint64_t >(
+            std::max< uint64_t >({uint64_t{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)} * k_mib, needed, lba}), lba,
+            craft_snapshot::k_max_batch_bytes);
+        auto const digest = meta.digest;
+        t = new snapshot_transfer{
+            lsn, digest, round, std::move(source),
+            craft_snapshot::snapshot_reader{std::move(meta), src, batch_bytes, k_craft_crc16_seed}};
+        slot = t;
+        LOGI("group={}: serving the snapshot at raft lsn {}", boost::uuids::to_string(group_id_), lsn);
+    }
+    // Served only while its pin holds on this member: one dropped past its age or slot cap no longer keeps the sources'
+    // tail, which the receiver needs to open its read gate. The transfer ends, and so does this snapshot: a newer one
+    // is pinned and validated afresh.
+    if (auto const dev = craft_device(); !dev || !dev->holds_retain_pin(lsn, t->digest)) {
+        auto const round = std::static_pointer_cast< pin_round >(t->pin);
+        round->st.store(pin_round::state::failed); // refused from now on, by start_pin_round(); its round ends
+        auto const digest = t->digest;
+        delete t;
+        slot = nullptr;
+        ask_newer_snapshot(lsn, digest);
+        return refuse_snapshot(lsn, "its RetainFrom pin expired mid-transfer; a newer snapshot is coming");
+    }
+    // Each object read whole inside the install barrier's admission: an install this member began since (it lost
+    // leadership, and receives one) refuses it, or waits for it before replacing anything. The transfer ends then: its
+    // regions so far were read from the index the install replaces. The install also records the received snapshot as
+    // this member's last, so this one isn't served from here again.
+    // And counted as a client op is, for the whole read: by shutdown, and on the volume, whose destroy waits for it
+    // before it tears down the index and blocks the read uses, or is seen here.
+    auto const off_shutdown = hb_->hold_off_shutdown();
+    if (!off_shutdown) return refuse_snapshot(lsn, "shutting down");
+    std::optional< vol_io_guard > vol_guard;
+    if (auto const v = hb_->get_volume(group_id_)) {
+        vol_guard.emplace(*v);
+        if ((*v)->is_destroying()) {
+            delete t;
+            slot = nullptr;
+            return refuse_snapshot(lsn, "the volume is being removed");
+        }
+    } else {
+        delete t;
+        slot = nullptr;
+        return refuse_snapshot(lsn, "no replica of the volume here");
+    }
+    auto const replica = craft_device();
+    auto const admitted = replica ? replica->admit_snapshot_read() : nullptr;
+    if (!admitted) {
+        delete t;
+        slot = nullptr;
+        return refuse_snapshot(lsn, "this replica began installing a snapshot mid-transfer");
+    }
+    auto reply = t->reader.serve(snp_obj->offset);
+    using st = craft_snapshot::snapshot_reader::status;
+    switch (reply.st) {
+    case st::ok:
+        snp_obj->blob = sisl::io_blob_safe{static_cast< uint32_t >(reply.blob.size())};
+        std::memcpy(snp_obj->blob.bytes(), reply.blob.data(), reply.blob.size());
+        COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_objects_sent, 1);
+        COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_bytes_sent, reply.blob.size());
+        return 0;
+    case st::last: {
+        snp_obj->is_last_obj = true;
+        // The bound the trailer sent, not the tail now: the receiver's gate is that one.
+        // Transfers of one snapshot to several receivers share its round, so the release waits for the highest bound
+        // any of them was sent: a later trailer with a lower one doesn't lower it.
+        auto& round_w_hi = std::static_pointer_cast< pin_round >(t->pin)->w_hi;
+        auto raise = [&round_w_hi](int64_t v) {
+            auto cur = round_w_hi.load();
+            while (cur < v && !round_w_hi.compare_exchange_weak(cur, v)) {}
+        };
+        if (auto const w_hi = t->reader.trailer_w_hi()) {
+            raise(*w_hi);
+        } else if (auto const dev = craft_device()) {
+            raise(dev->snapshot_last_append_lsn());
+        }
+        LOGI("group={}: snapshot at raft lsn {} sent (resends {}, checksum retries {})",
+             boost::uuids::to_string(group_id_), lsn, t->reader.resends(), t->reader.checksum_retries());
+        return 0;
+    }
+    case st::bad_cursor: // an empty object: the receiver asks for what it wants next again
+        LOGW("group={}: snapshot object {:#x} out of order: reset", boost::uuids::to_string(group_id_),
+             snp_obj->offset);
+        return 0;
+    case st::error:
+        break;
+    }
+    COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_read_errors, 1);
+    return -1; // nuraft asks for the same object again
+}
+
+void CraftGroupListener::ask_newer_snapshot(int64_t lsn, uint32_t digest) {
+    auto const rd_res = homestore::hs()->repl_service().get_repl_dev(group_id_);
+    if (!rd_res || is_going_away(**rd_res)) return;
+    auto const rd = *rd_res;
+    // Once per snapshot, nuraft asks at every heartbeat; and only once something committed past it, because nuraft
+    // skips a request at or below its last snapshot (create_snapshot() too).
+    if (static_cast< int64_t >(rd->get_last_commit_lsn()) > lsn) {
+        for (auto asked = newer_snapshot_asked_.load(); asked < lsn;) {
+            if (!newer_snapshot_asked_.compare_exchange_weak(asked, lsn)) continue;
+            rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
+            return;
+        }
+        return;
+    }
+    // Nothing past it: an idle group may never commit one. This member's state is still lsn's, so the snapshot is taken
+    // again here. A commit would need a vote, which a group whose only live follower is behind lsn can't give: that
+    // follower appends nothing until it installs a snapshot.
+    if (recapture_snapshot(lsn, digest)) return;
+    // Else releasing this snapshot's pin, which it no longer needs, commits one; the snapshot is taken after it. Off
+    // nuraft's thread, since the proposal waits for its commit.
+    auto const releasing = newer_snapshot_releasing_;
+    for (auto asked = releasing->load(); asked < lsn;) {
+        if (!releasing->compare_exchange_weak(asked, lsn)) continue;
+        auto const dev = craft_device();
+        auto hold = hb_->hold_off_shutdown();
+        if (!dev || !hold) {
+            releasing->store(asked); // asked again at the next request
+            return;
+        }
+        std::thread{[hold = std::move(hold), dev, rd, releasing, prev = asked, lsn, digest, group = group_id_] {
+            if (auto r = detail::sync_get(dev->propose_release_retain(lsn, digest)); !r) {
+                LOGW("group={}: releasing the pin of the snapshot at raft lsn {} failed ({}): asked again later",
+                     boost::uuids::to_string(group), lsn, r.error().message());
+                auto expected = lsn;
+                releasing->compare_exchange_strong(expected, prev);
+                return;
+            }
+            if (!is_going_away(*rd)) rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false);
+        }}.detach();
+        return;
+    }
+}
+
+bool CraftGroupListener::recapture_snapshot(int64_t lsn, uint32_t digest) {
+    auto const dev = craft_device();
+    auto const rd_res = homestore::hs()->repl_service().get_repl_dev(group_id_);
+    if (!dev || !rd_res || is_going_away(**rd_res)) return false;
+    auto const rd = *rd_res;
+    std::lock_guard lk{snapshot_mu_};
+    auto const last = last_snapshot_locked();
+    auto const rec = hb_->craft_snapshot(group_id_);
+    if (!last || last->get_lsn() != lsn || !rec || rec->lsn != lsn) return false;
+    uint32_t current = 0;
+    if (!rec->meta.empty()) {
+        auto const obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
+        if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) return false;
+        current = std::get< craft_snapshot::snapshot_meta >(*obj).digest;
+    }
+    // Taken again already: its successor is served, and replaced only once it fails in turn.
+    if (current != digest) return true;
+    // The tuple is commit-time state: it is lsn's only while nothing past lsn committed, and no commit runs as it is
+    // read (one of an entry at or below lsn included).
+    auto const calls = dev->commit_calls();
+    if (calls.first != calls.second || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) return false;
+    auto meta = capture_snapshot_meta(lsn);
+    if (meta.empty() || dev->commit_calls() != calls || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) {
+        return false;
+    }
+    auto const obj = craft_snapshot::decode(meta.data(), meta.size());
+    if (!obj || std::get< craft_snapshot::snapshot_meta >(*obj).digest == digest) {
+        return false; // the same tuple: it would fail the same way
+    }
+    hb_->save_craft_snapshot(group_id_, *last, meta);
+    LOGI("group={}: the snapshot at raft lsn {} taken again (nothing committed past it): digest {:#x}",
+         boost::uuids::to_string(group_id_), lsn, std::get< craft_snapshot::snapshot_meta >(*obj).digest);
+    return true;
+}
+
+void CraftGroupListener::free_user_snp_ctx(void*& user_snp_ctx) {
+    delete static_cast< snapshot_transfer* >(user_snp_ctx);
+    user_snp_ctx = nullptr;
+}
+
+// ── RetainFrom (resync.md 4.8) ──
+
+shared< CraftGroupListener::pin_round > CraftGroupListener::start_pin_round(shared< CraftReplDev > const& dev,
+                                                                            int64_t lsn, uint32_t digest, int64_t w) {
+    std::lock_guard lk{pins_->mu};
+    // Failed rounds of older snapshots go: nuraft serves this newer one now, and a transfer still on an old one keeps
+    // its round itself. Kept, each failure's newer snapshot would add one more.
+    std::erase_if(pins_->rounds, [lsn](auto const& e) {
+        return e.first.first < lsn && e.second->st.load() == pin_round::state::failed;
+    });
+    auto& slot = pins_->rounds[{lsn, digest}];
+    if (slot) { return slot; } // in progress, pinned, or failed (refused until nuraft serves a newer snapshot)
+    slot = std::make_shared< pin_round >();
+    // The thread holds off shutdown until it ends, because it uses HomeBlocks and the group's replica. It checks for
+    // shutdown at every wait and ends then, so shutdown's wait for it is short.
+    auto hold = hb_->hold_off_shutdown();
+    if (!hold) {
+        auto refused = std::exchange(slot, nullptr);
+        pins_->rounds.erase({lsn, digest}); // nothing pinned
+        refused->st.store(pin_round::state::failed);
+        return refused;
+    }
+    std::thread{[hb = hb_, hold = std::move(hold), group = group_id_, pins = pins_, round = slot, dev, lsn, digest, w] {
+        run_pin_round(hb, group, pins, round, dev, lsn, digest, w);
+    }}.detach();
+    return slot;
+}
+
+void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_t group_id_,
+                                       shared< pin_registry > pins, shared< pin_round > round,
+                                       shared< CraftReplDev > dev, int64_t lsn, uint32_t digest, int64_t w) {
+    auto const group = boost::uuids::to_string(group_id_);
+    auto const rd_res = homestore::hs()->repl_service().get_repl_dev(group_id_);
+    if (!rd_res) {
+        round->st.store(pin_round::state::failed);
+        return;
+    }
+    auto const rd = *rd_res;
+    auto const forget = [&] {
+        std::lock_guard lk{pins->mu};
+        if (auto it = pins->rounds.find({lsn, digest}); it != pins->rounds.end() && it->second == round) {
+            pins->rounds.erase(it);
+        }
+    };
+    // Neither RetainFrom nor ReleaseRetain is waited on to commit: either may need a receiver's vote, and a receiver
+    // behind L appends nothing until it installs the snapshot. With a member down, a three-member group's quorum is
+    // the leader and that receiver, so waiting would hold back the very transfer the commit waits for. The pin is
+    // taken as each member appends the entry, which is all the round needs; the release commits once the receivers
+    // are back, and until then every pin expires on its own. The proposals run detached, without holding off shutdown,
+    // because one may never commit.
+    auto const propose_release = [&] {
+        detail::detach([](shared< CraftReplDev > dev, int64_t lsn, uint32_t digest,
+                          std::string group) -> sisl::async::task< void > {
+            if (auto r = co_await dev->propose_release_retain(lsn, digest); !r) {
+                LOGW("group={}: releasing the pin of the snapshot at raft lsn {} failed ({}): it expires on its own",
+                     group, lsn, r.error().message());
+            }
+        }(dev, lsn, digest, group));
+    };
+    auto const release = [&] {
+        propose_release();
+        forget();
+    };
+    // A round can outlive its group's deletion, and HomeStore's reaper tears down the RAFT server while the replica
+    // may still exist: every access to it is checked first, as the proposer's are (craft_repl_dev.cpp), and the round
+    // ends there. Nothing is pinned on a group that is going away.
+    auto const leaving = [&] { return is_going_away(*rd); };
+    auto const fail = [&](char const* why) {
+        LOGW("group={}: the snapshot at raft lsn {} can't be served: {}; asking for a newer one", group, lsn, why);
+        propose_release();
+        round->st.store(pin_round::state::failed); // kept in the registry: this snapshot stays refused
+        if (!leaving()) rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
+    };
+
+    // 1. Pin: every member takes it as soon as the entry is in its log (on_pre_commit(), which also records the
+    // entry's index here).
+    detail::detach([](shared< CraftReplDev > dev, shared< pin_round > round, int64_t lsn, uint32_t digest, int64_t w,
+                      std::string group) -> sisl::async::task< void > {
+        if (auto r = co_await dev->propose_retain(lsn, digest, w); !r) {
+            LOGW("group={}: proposing RetainFrom for the snapshot at raft lsn {} failed: {}", group, lsn,
+                 r.error().message());
+            round->propose_failed.store(true);
+        }
+    }(dev, round, lsn, digest, w, group));
+    if (leaving()) return forget();
+    auto const me = rd->get_leader_id();
+
+    // 2. Wait until the entry is in this member's log, then until every journal source has it. A member behind L is a
+    // snapshot recipient, not a source: it couldn't take the pin before its install, and every durable slot is on
+    // another member as well.
+    std::vector< homestore::replica_id_t > receivers;
+    std::vector< homestore::replica_id_t > sources;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (;;) {
+        auto const pin_idx = round->entry_idx.load();
+        if (pin_idx < 0 && round->propose_failed.load()) {
+            round->st.store(pin_round::state::failed);
+            return forget(); // nothing pinned: the next request tries again
+        }
+        receivers.clear();
+        sources.clear();
+        if (leaving()) return forget();
+        bool all = pin_idx >= 0;
+        for (auto const& p : rd->get_replication_status()) {
+            if (p.id_ == me) continue;
+            if (static_cast< int64_t >(p.replication_idx_) < lsn) {
+                receivers.push_back(p.id_);
+                continue;
+            }
+            sources.push_back(p.id_);
+            if (static_cast< int64_t >(p.replication_idx_) < pin_idx) all = false;
+        }
+        if (all) break;
+        if (hb_->is_shutting_down()) return forget();
+        if (std::chrono::steady_clock::now() >= deadline) return fail("a journal source didn't take the pin in time");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    // 3. Validate, now that no source can reclaim past W any more: each source must show it still holds W + 1. One
+    // that doesn't answer gives no evidence, and fails the round as one that reclaimed past W does.
+    if (hb_->is_shutting_down()) return forget();
+    auto const held = detail::sync_get(dev->sources_hold_above(w, sources, 5000));
+    if (!held || !*held) return fail("a journal source reclaimed past W before it had the pin");
+    round->st.store(pin_round::state::pinned);
+    LOGI("group={}: W={} pinned on every journal source for the snapshot at raft lsn {} ({} receiver(s))", group, w,
+         lsn, receivers.size());
+
+    // 4. Release once every receiver installed the snapshot and committed past its W_hi; or at the pin's timeout. A
+    // member that stops leading leaves it: every member's pin expires on its own.
+    auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
+    auto const until = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        if (hb_->is_shutting_down() || leaving() || !rd->is_leader() || !hb_->get_volume(group_id_)) return forget();
+        if (timeout.count() > 0 && std::chrono::steady_clock::now() >= until) return release();
+        // Its transfer lost the pin before the end (read_snapshot_obj()): the round ends, kept in the registry, so
+        // this snapshot stays refused.
+        if (round->st.load() == pin_round::state::failed) {
+            propose_release();
+            return;
+        }
+        auto const w_hi = round->w_hi.load();
+        if (w_hi == pin_round::k_unsent) continue; // the transfer hasn't ended yet
+        bool installed = true;
+        if (leaving()) return forget();
+        for (auto const& p : rd->get_replication_status()) {
+            if (std::find(receivers.begin(), receivers.end(), p.id_) != receivers.end() &&
+                static_cast< int64_t >(p.replication_idx_) < lsn)
+                installed = false;
+        }
+        if (!installed) continue;
+        auto const polled = detail::sync_get(dev->poll_members(5000));
+        // Without a peer plane nothing reports the receivers' progress: the pin is held to its timeout.
+        if (!polled || polled->empty()) continue;
+        // Every receiver must answer, committed past W_hi: the poll returns after a majority, and a receiver missing
+        // from it gives no evidence, so the pin stays.
+        auto const caught_up = std::all_of(receivers.begin(), receivers.end(), [&](auto const& id) {
+            return std::any_of(polled->begin(), polled->end(), [&](auto const& resp) {
+                return resp.member == id && resp.reply.lsns.commit_lsn >= w_hi;
+            });
+        });
+        // A second transfer may have raised the round's W_hi during the poll: the replies are checked against it at
+        // the next turn, not released at the bound they were polled for.
+        if (caught_up && round->w_hi.load() == w_hi) return release();
+    }
+}
+
+// ── the receiver ──
+
+namespace {
+// How long the install barrier waits for ops already running to finish.
+constexpr std::chrono::seconds k_install_drain_timeout{30};
+// How long the last object waits for a device still being recovered.
+constexpr std::chrono::seconds k_publish_wait{30};
+
+// Every id asked for is encodable: decode() refuses a batch that isn't its region's last at k_max_batch, and a meta
+// whose trailer region (region_count + 1) passes k_max_region.
+uint64_t id_of(uint64_t region, uint32_t batch) {
+    auto const id = craft_snapshot::obj_id{.region = region, .batch = batch}.pack();
+    RELEASE_ASSERT(id, "snapshot object {}|{} has no ID", region, batch);
+    return *id;
+}
+
+// The object after region `r` is fully installed: the next region's first batch, or the trailer.
+uint64_t after_region(uint64_t r, uint64_t regions) { return r < regions ? id_of(r + 1, 1) : id_of(regions + 1, 0); }
+} // namespace
+
+bool CraftGroupListener::load_receive_state() {
+    // The restart's completion of an install received before it removes the record
+    // (finish_received_snapshot_installs()).
+    if (recv_ && !hb_->has_craft_snapshot_receive(group_id_)) { recv_.reset(); }
+    if (recv_) { return true; }
+    auto const rec = hb_->craft_snapshot_receive_record(group_id_);
+    if (!rec) { return false; }
+    auto obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
+    if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) { return false; }
+    recv_ = receive_state{.hdr = rec->hdr, .meta = std::get< craft_snapshot::snapshot_meta >(std::move(*obj))};
+    return true;
+}
+
+void CraftGroupListener::save_receive_state() {
+    hb_->save_craft_snapshot_receive(
+        HomeBlocksImpl::craft_snapshot_receive{.hdr = recv_->hdr, .meta = craft_snapshot::encode(recv_->meta)});
+}
+
+void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
+                                            std::shared_ptr< homestore::snapshot_obj > snp_obj) {
+    // Leaving snp_obj->offset as it came asks the leader for the same object again.
+    auto const lsn = context->get_lsn();
+    auto const group = boost::uuids::to_string(group_id_);
+    auto const life = life_.enter();
+    if (!life) return; // the group is leaving: nothing is installed, and no record saved again
+    // Counted by shutdown, as a client op is: this writes the replica's journal and index, and its completion lifts
+    // the apply pause; a shutdown waits for it before it stops the device.
+    auto const guard = hb_->hold_off_shutdown();
+    if (!guard) { return; }
+    // Against the restart's completion of an install received before it (finish_received_snapshot_installs()).
+    HomeBlocksImpl::craft_receive_lock const receiving{*hb_, group_id_};
+    load_receive_state();
+    // And counted on the volume, as an op is: its destroy (a purge or a delete) waits for this before it tears down the
+    // index and journal the install writes, or is seen here, and the object is asked again.
+    std::optional< vol_io_guard > vol_guard;
+    auto const guard_volume = [&] {
+        auto const v = hb_->get_volume(group_id_);
+        if (!v) return true; // none yet: created below, and guarded then
+        vol_guard.emplace(*v);
+        return !(*v)->is_destroying();
+    };
+    if (!guard_volume()) { return; }
+
+    if (snp_obj->is_last_obj) {
+        if (!recv_ || recv_->hdr.raft_idx != lsn) {
+            LOGE("group={}: snapshot at raft lsn {} ended with no install of it in progress", group, lsn);
+            return;
+        }
+        // nuraft goes on to apply_snapshot() whatever happens here, so a device still being recovered is waited for,
+        // briefly; apply_snapshot() tries the completion again.
+        auto const until = std::chrono::steady_clock::now() + k_publish_wait;
+        while (!craft_device() && hb_->get_volume(group_id_) && !hb_->is_shutting_down() &&
+               std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        // Saved now, not in apply_snapshot(): nuraft compacts its log through L before it calls that, and a restart in
+        // between must find the snapshot context. Saved even if the completion fails, once every object is durable:
+        // the install then completes behind its barrier, in apply_snapshot() or, if this process stops first, at the
+        // restart (HomeBlocksImpl::finish_received_snapshot_installs()), as nuraft won't send it again.
+        (void)complete_receive(lsn);
+        if (received_all(lsn)) { record_installed_snapshot(context); }
+        return;
+    }
+
+    // An empty object is the donor's reset: it no longer knows the batch asked for (its reader started over). The
+    // metadata again, whose resume handshake restarts at the first batch of the unfinished region.
+    if (snp_obj->blob.size() == 0) {
+        LOGI("group={}: the donor reset snapshot object {:#x}: starting from its metadata", group, snp_obj->offset);
+        snp_obj->offset = id_of(0, 0);
+        return;
+    }
+    auto const obj = craft_snapshot::decode(snp_obj->blob.cbytes(), snp_obj->blob.size());
+    if (!obj) {
+        LOGW("group={}: snapshot object {:#x} corrupt: asked again", group, snp_obj->offset);
+        return;
+    }
+
+    if (std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) {
+        auto const& meta = std::get< craft_snapshot::snapshot_meta >(*obj);
+        auto dev = craft_device();
+        if (!dev && hb_->get_volume(group_id_)) {
+            // The volume is here, its device not yet published (a restart still recovering it): asked again.
+            return;
+        }
+        // The regions' geometry, checked against the volume it installs into before anything is replaced: the meta's
+        // own checks only see it is consistent with itself, and a meta of zero regions for a non-empty volume would
+        // replace nothing, then certify W over an index that never got the data.
+        {
+            auto const def = parse_create_volume(sisl::blob{const_cast< uint8_t* >(meta.volume_def.data()),
+                                                            static_cast< uint32_t >(meta.volume_def.size())});
+            auto const fits = [&meta](uint64_t size_bytes, uint64_t page_size) {
+                return page_size > 0 && meta.lba_size == page_size && meta.total_lbas == size_bytes / page_size;
+            };
+            if (!def || !fits(def->size_bytes, def->page_size)) {
+                LOGE("group={}: refusing the snapshot at raft lsn {}: {} LBAs of {} bytes don't match its volume's "
+                     "definition",
+                     group, lsn, meta.total_lbas, meta.lba_size);
+                return; // asked again
+            }
+            if (auto const v = hb_->get_volume(group_id_);
+                v && !fits((*v)->info()->size_bytes, (*v)->info()->page_size)) {
+                LOGE("group={}: refusing the snapshot at raft lsn {}: {} LBAs of {} bytes don't match the replica here",
+                     group, lsn, meta.total_lbas, meta.lba_size);
+                return; // asked again
+            }
+        }
+        // The member serving it: the leader.
+        boost::uuids::uuid donor{};
+        if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); rd) {
+            donor = (*rd)->get_leader_id();
+        }
+        if (!dev) {
+            // No replica here: a learner, or a member that lost it. The snapshot compacted the CreateVolume entry away.
+            auto info = parse_create_volume(sisl::blob{const_cast< uint8_t* >(meta.volume_def.data()),
+                                                       static_cast< uint32_t >(meta.volume_def.size())});
+            if (!info) {
+                LOGE("group={}: the snapshot's volume definition doesn't parse", group);
+                return;
+            }
+            // The members are the receiving group's, not the definition's: a member that joined after the snapshot
+            // was taken isn't in the definition, which validate_craft_volume() would then refuse here every time.
+            if (auto const rd = device(); rd && !is_going_away(*rd)) {
+                if (auto members = rd->get_replication_quorum(); !members.empty()) info->members = std::move(members);
+            }
+            // The install's intent, saved before the volume's first record: a restart that finds the volume finds this
+            // too, and holds the empty replica behind the barrier before publishing it
+            // (HomeBlocksImpl::hold_pending_snapshot_install()). begin_snapshot_install() below replaces it.
+            craft_snapshot::snapshot_receive_sb_t intent{};
+            intent.group_id = group_id_;
+            intent.raft_idx = lsn;
+            intent.donor = donor;
+            intent.next_region = craft_snapshot::snapshot_receive_sb_t::k_volume_pending;
+            recv_ = receive_state{.hdr = intent, .meta = meta};
+            save_receive_state();
+            if (auto r = hb_->create_craft_volume_from_snapshot(std::move(*info)); !r) {
+                LOGE("group={}: creating the volume for the snapshot failed: {}", group, r.error().message());
+                return;
+            }
+            if (!guard_volume()) { return; }
+            dev = craft_device();
+            if (!dev) { return; }
+            LOGI("group={}: volume created from the snapshot at raft lsn {}", group, lsn);
+        }
+        auto const regions = meta.region_count;
+        // Resume (requirement 6): the same transfer continues after the cursor. The whole object 0 | 0 must match, not
+        // only {L, digest}: the cursor is a region number, and a donor with another region geometry would make it
+        // skip a range never installed. And the same donor: another one's trailer doesn't bound the regions installed.
+        // An intent (k_volume_pending) has installed nothing: the install begins below.
+        if (recv_ && !recv_->hdr.completed && recv_->hdr.raft_idx == lsn && recv_->meta == meta &&
+            recv_->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending &&
+            recv_->hdr.donor == donor && !donor.is_nil() && dev->snapshot_installing()) {
+            snp_obj->offset = recv_->hdr.control_only ? craft_snapshot::LAST_OBJ_ID
+                : recv_->hdr.next_region <= regions   ? id_of(recv_->hdr.next_region, 1)
+                                                      : id_of(regions + 1, 0);
+            recv_->next_batch = 1;
+            LOGI("group={}: resuming the snapshot at raft lsn {} from region {}", group, lsn, recv_->hdr.next_region);
+            return;
+        }
+        auto const was_installing = dev->snapshot_installing();
+        // Behind a barrier, this member's commit_lsn vouches for its index only if the install the barrier is for is
+        // known to be control-only: a full one may have replaced regions already. That needs its receive record, of
+        // the snapshot the barrier names; with none (a restart removed one a later barrier superseded,
+        // HomeBlocksImpl::finish_received_snapshot_install()), or a full one's, a replacement only completes as a full
+        // install. One that would be control-only is refused, the barrier kept, until a snapshot that can replace
+        // every region comes.
+        bool const known_control_only =
+            recv_ && !recv_->hdr.completed && recv_->hdr.control_only && recv_->hdr.raft_idx == dev->install_raft_idx();
+        if (was_installing && !known_control_only && meta.tuple.data_watermark < dev->commit_lsn()) {
+            LOGW("group={}: refusing the snapshot at raft lsn {}: its W={} is below commit_lsn {}, and the install "
+                 "behind the barrier (the snapshot at raft lsn {}) may have replaced regions already",
+                 group, lsn, meta.tuple.data_watermark, dev->commit_lsn(), dev->install_raft_idx());
+            return; // asked again
+        }
+        auto const p = dev->begin_snapshot_install(k_install_drain_timeout, lsn);
+        if (!p) { return; } // asked again
+        craft_snapshot::snapshot_receive_sb_t hdr{};
+        hdr.group_id = group_id_;
+        hdr.raft_idx = lsn;
+        hdr.donor = donor;
+        // A transfer restarted on a member already behind the barrier keeps the P taken when it went up, which the
+        // barrier saved.
+        hdr.p = *p;
+        // Never roll back data this member certified (requirement 4): below its commit_lsn, control only.
+        hdr.control_only = meta.tuple.data_watermark < dev->commit_lsn() ? 1 : 0;
+        recv_ = receive_state{.hdr = hdr, .meta = meta};
+        save_receive_state();
+        snp_obj->offset = hdr.control_only ? craft_snapshot::LAST_OBJ_ID : regions > 0 ? id_of(1, 1) : id_of(1, 0);
+        LOGI("group={}: installing the snapshot at raft lsn {}: W={} S={} P={} {}", group, lsn,
+             meta.tuple.data_watermark, meta.tuple.sync_watermark, hdr.p,
+             hdr.control_only ? "control only" : "with data");
+        return;
+    }
+
+    if (!recv_ || recv_->hdr.raft_idx != lsn || recv_->hdr.completed) {
+        snp_obj->offset = id_of(0, 0); // no install of this snapshot in progress: start over
+        return;
+    }
+    auto const regions = recv_->meta.region_count;
+
+    if (std::holds_alternative< craft_snapshot::region_batch >(*obj)) {
+        auto const& b = std::get< craft_snapshot::region_batch >(*obj);
+        auto const restart_region = [&] {
+            recv_->next_batch = 1;
+            snp_obj->offset =
+                recv_->hdr.next_region <= regions ? id_of(recv_->hdr.next_region, 1) : id_of(regions + 1, 0);
+        };
+        if (b.region != recv_->hdr.next_region) { return restart_region(); }
+        // Before anything of the range is replaced: the batch must be the next one of its region, contiguous with the
+        // one before it, inside the region, and the region's last exactly when it reaches the region's end. Else it
+        // could replace a neighbouring region's range, skip batches never installed, or certify an unfinished region.
+        auto const [region_start, region_end] =
+            craft_snapshot::region_range(b.region, recv_->meta.total_lbas, recv_->meta.region_lbas);
+        auto const start = recv_->next_batch == 1 ? region_start : recv_->next_start;
+        if (b.region > regions || b.batch != recv_->next_batch || b.lba_size != recv_->meta.lba_size ||
+            b.start != start || b.end > region_end || b.last_in_region != (b.end == region_end)) {
+            LOGW("group={}: snapshot batch {}|{} [{}, {}){} isn't batch {} from {} of region [{}, {}): the region "
+                 "starts over",
+                 group, b.region, b.batch, b.start, b.end, b.last_in_region ? " (last)" : "", recv_->next_batch, start,
+                 region_start, region_end);
+            return restart_region();
+        }
+        auto const dev = craft_device();
+        if (!dev) { return; }
+        if (auto r = dev->install_snapshot_batch(b); !r) {
+            LOGW("group={}: installing region {} batch {} failed: {}; asked again", group, b.region, b.batch,
+                 r.error().message());
+            return;
+        }
+        if (!b.last_in_region) {
+            recv_->next_batch = b.batch + 1;
+            recv_->next_start = b.end;
+            snp_obj->offset = id_of(b.region, b.batch + 1);
+            return;
+        }
+        recv_->next_batch = 1;
+        // Region boundary: the new index durable first, then the blocks it replaced freed, then the cursor.
+        // Through the device's trigger, which waits out HomeStore's initialization (a resumed install may get here
+        // before it ends).
+        if (!dev->checkpoint_for_install()) {
+            LOGW("group={}: checkpoint at the end of region {} failed: the region is asked again", group, b.region);
+            snp_obj->offset = id_of(b.region, 1);
+            return;
+        }
+        dev->release_snapshot_frees();
+        recv_->hdr.next_region = b.region + 1;
+        save_receive_state();
+        snp_obj->offset = after_region(b.region, regions);
+        return;
+    }
+
+    auto const& t = std::get< craft_snapshot::snapshot_trailer >(*obj);
+    recv_->hdr.w_hi = t.w_hi;
+    save_receive_state();
+    snp_obj->offset = craft_snapshot::LAST_OBJ_ID;
+}
+
+void CraftGroupListener::record_installed_snapshot(std::shared_ptr< homestore::snapshot_context > const& context) {
+    // The group's last snapshot now, kept in its record as create_snapshot keeps one: nuraft needs it after a restart.
+    // Without its tuple: this member installed it, but didn't capture it at L, so it serves only the next one it takes.
+    std::lock_guard lk{snapshot_mu_};
+    if (auto const last = last_snapshot_locked(); !last || context->get_lsn() > last->get_lsn()) {
+        hb_->save_craft_snapshot(group_id_, *context, {});
+        last_snapshot_ = context;
+    }
+}
+
+bool CraftGroupListener::received_all(int64_t lsn) const {
+    if (!recv_ || recv_->hdr.raft_idx != lsn) return false;
+    if (recv_->hdr.completed) return true;
+    // A full install's last region and then its trailer: a region's completion alone doesn't bound what it holds.
+    return recv_->hdr.next_region != craft_snapshot::snapshot_receive_sb_t::k_volume_pending &&
+        (recv_->hdr.control_only ||
+         (recv_->hdr.next_region > recv_->meta.region_count &&
+          recv_->hdr.w_hi != craft_snapshot::snapshot_receive_sb_t::k_no_trailer));
+}
+
+bool CraftGroupListener::complete_receive(int64_t lsn) {
+    if (!recv_ || recv_->hdr.raft_idx != lsn) return false;
+    if (recv_->hdr.completed) return true;
+    // Every object received: the trailer (a full install's W_hi) came after the last region.
+    if (!received_all(lsn)) return false;
+    auto const dev = craft_device();
+    if (!dev) return false;
+    if (auto r =
+            dev->complete_snapshot_install(recv_->meta, recv_->hdr.w_hi, recv_->hdr.p, recv_->hdr.control_only != 0);
+        !r) {
+        LOGE("group={}: completing the snapshot install at raft lsn {} failed: {}", boost::uuids::to_string(group_id_),
+             lsn, r.error().message());
+        return false;
+    }
+    recv_->hdr.completed = 1;
+    save_receive_state();
+    return true;
+}
+
 bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_context > context) {
-    // Unreachable while every leader refuses to send one. Applying one would leave this replica without the entries the
-    // snapshot covers; failing it makes nuraft stop this process instead.
-    LOGE("group={}: a RAFT snapshot up to lsn {} arrived, which CRAFT can't apply", boost::uuids::to_string(group_id_),
-         context->get_lsn());
-    return false;
+    auto const lsn = context->get_lsn();
+    auto const life = life_.enter();
+    if (!life) {
+        // Refusing would stop this process for a group that is leaving anyway.
+        LOGW("group={}: the RAFT snapshot up to lsn {}: the group is leaving, nothing installed",
+             boost::uuids::to_string(group_id_), lsn);
+        return true;
+    }
+    HomeBlocksImpl::craft_receive_lock const receiving{*hb_, group_id_};
+    load_receive_state();
+    // The last object may have come while completing wasn't possible (a device still being recovered): tried again.
+    // Shutting down, it can't be, and refusing stops this process; the barrier and the receive record are durable, so
+    // the restart resumes the install.
+    if (recv_ && recv_->hdr.raft_idx == lsn && !recv_->hdr.completed) {
+        // Counted by shutdown, and on the volume as an op is (see write_snapshot_obj()). A volume being removed has
+        // nothing left to install into: its group is leaving, and refusing would stop this process for it.
+        auto const v = hb_->get_volume(group_id_);
+        std::optional< vol_io_guard > vol_guard;
+        if (v) vol_guard.emplace(*v);
+        if (v && (*v)->is_destroying()) {
+            LOGW("group={}: the RAFT snapshot up to lsn {}: the volume is being removed, nothing installed",
+                 boost::uuids::to_string(group_id_), lsn);
+            return true;
+        }
+        if (auto const guard = hb_->hold_off_shutdown()) { (void)complete_receive(lsn); }
+    }
+    if (!recv_ || recv_->hdr.raft_idx != lsn || !recv_->hdr.completed) {
+        // Applying one not installed would leave this replica without the entries it covers; failing makes nuraft
+        // stop this process instead.
+        LOGE("group={}: the RAFT snapshot up to lsn {} isn't installed here", boost::uuids::to_string(group_id_), lsn);
+        return false;
+    }
+    record_installed_snapshot(context);
+    hb_->remove_craft_snapshot_receive(group_id_);
+    recv_.reset();
+    LOGI("group={}: RAFT snapshot up to lsn {} applied", boost::uuids::to_string(group_id_), lsn);
+    return true;
 }
 
 // repl_dev::propose() reports its failures to its caller, never here.

@@ -84,18 +84,23 @@
 
 namespace homeblocks {
 
-// 4 is reserved for the snapshot retention entries.
+// RetainFrom takes 4, the value kept for the snapshot retention entries since the exposure entries took 5 to 7 (their
+// first draft had RetainFrom 3 and ReleaseRetain 4; LoginAborted took 3). ReleaseRetain comes after the newest type,
+// DeleteVolume (9).
 ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN = 0, InternalLogin = 1, CreateVolume = 2, LoginAborted = 3,
-     AddExposure = 5, AddEndpoint = 6, RemExposure = 7, InternalLogout = 8, DeleteVolume = 9);
+     RetainFrom = 4, AddExposure = 5, AddEndpoint = 6, RemExposure = 7, InternalLogout = 8, DeleteVolume = 9,
+     ReleaseRetain = 10);
 static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogin) == 1 &&
                   static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2 &&
                   static_cast< uint8_t >(CraftEntryType::LoginAborted) == 3 &&
+                  static_cast< uint8_t >(CraftEntryType::RetainFrom) == 4 &&
                   static_cast< uint8_t >(CraftEntryType::AddExposure) == 5 &&
                   static_cast< uint8_t >(CraftEntryType::AddEndpoint) == 6 &&
                   static_cast< uint8_t >(CraftEntryType::RemExposure) == 7 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogout) == 8 &&
-                  static_cast< uint8_t >(CraftEntryType::DeleteVolume) == 9,
+                  static_cast< uint8_t >(CraftEntryType::DeleteVolume) == 9 &&
+                  static_cast< uint8_t >(CraftEntryType::ReleaseRetain) == 10,
               "CraftEntryType values are persisted in the RAFT log: append new types, never reorder them");
 
 // ─── header blob ─────────────────────────────────────────────────────────────
@@ -203,6 +208,26 @@ struct InternalLogoutPayload {
     uint64_t term;
 };
 
+// ─── key blob: RetainFrom / ReleaseRetain ─────────────────────────────────────
+
+// RetainFrom pins a snapshot transfer's data watermark on every member's journal (resync.md 4.8): a member that has the
+// entry in its log (pre-commit) reclaims nothing above W until the pin is released, expires, or would hold more than
+// the member's cap. The transfer is named by its identity {raft_idx (L), digest}. ReleaseRetain removes it. `version`
+// comes first, as in InternalLoginPayload.
+struct RetainFromPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    int64_t raft_idx; // L
+    uint32_t digest;  // the snapshot's tuple digest
+    int64_t w;        // W
+};
+struct ReleaseRetainPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    int64_t raft_idx;
+    uint32_t digest;
+};
+
 // ─── key blob: CreateVolume ───────────────────────────────────────────────────
 
 // The key blob's fixed-size part, its header: num_members × member uuid follow it, then name_len name bytes. No
@@ -236,6 +261,15 @@ static_assert(sizeof(InternalLogoutPayload) == 1 + 2 * sizeof(uint64_t), "Intern
 static_assert(offsetof(InternalLogoutPayload, version) == 0 && offsetof(InternalLogoutPayload, client_token) == 1 &&
                   offsetof(InternalLogoutPayload, term) == 9,
               "InternalLogoutPayload's fields are persisted in this order: reordering them is a format change");
+
+static_assert(sizeof(RetainFromPayload) == 1 + 2 * sizeof(int64_t) + sizeof(uint32_t) &&
+                  offsetof(RetainFromPayload, version) == 0 && offsetof(RetainFromPayload, raft_idx) == 1 &&
+                  offsetof(RetainFromPayload, digest) == 9 && offsetof(RetainFromPayload, w) == 13,
+              "RetainFromPayload's fields are persisted in this order: reordering them is a format change");
+static_assert(sizeof(ReleaseRetainPayload) == 1 + sizeof(int64_t) + sizeof(uint32_t) &&
+                  offsetof(ReleaseRetainPayload, version) == 0 && offsetof(ReleaseRetainPayload, raft_idx) == 1 &&
+                  offsetof(ReleaseRetainPayload, digest) == 9,
+              "ReleaseRetainPayload's fields are persisted in this order: reordering them is a format change");
 static_assert(offsetof(LoginAbortedPayload, version) == 0 && offsetof(LoginAbortedPayload, client_token) == 1 &&
                   offsetof(LoginAbortedPayload, term) == 9,
               "LoginAbortedPayload's fields are persisted in this order: reordering them is a format change");
@@ -389,6 +423,47 @@ inline std::optional< InternalLogoutEntry > parse_internal_logout(sisl::blob con
     std::memcpy(&p, key.cbytes(), sizeof(p));
     if (p.version != InternalLogoutPayload::VERSION || p.term == 0) { return std::nullopt; }
     return InternalLogoutEntry{p.client_token, p.term};
+}
+
+// A RetainFrom's / ReleaseRetain's key.
+inline std::vector< uint8_t > serialize_retain_from(int64_t raft_idx, uint32_t digest, int64_t w) {
+    RetainFromPayload const p{.version = RetainFromPayload::VERSION, .raft_idx = raft_idx, .digest = digest, .w = w};
+    std::vector< uint8_t > key(sizeof(p));
+    std::memcpy(key.data(), &p, sizeof(p));
+    return key;
+}
+inline std::vector< uint8_t > serialize_release_retain(int64_t raft_idx, uint32_t digest) {
+    ReleaseRetainPayload const p{.version = ReleaseRetainPayload::VERSION, .raft_idx = raft_idx, .digest = digest};
+    std::vector< uint8_t > key(sizeof(p));
+    std::memcpy(key.data(), &p, sizeof(p));
+    return key;
+}
+
+struct RetainFromEntry {
+    int64_t raft_idx;
+    uint32_t digest;
+    int64_t w;
+};
+struct ReleaseRetainEntry {
+    int64_t raft_idx;
+    uint32_t digest;
+};
+
+// `key` is persisted RAFT log data, as for parse_internal_login. std::nullopt if its size or version is wrong.
+inline std::optional< RetainFromEntry > parse_retain_from(sisl::blob const& key) {
+    if (key.size() != sizeof(RetainFromPayload)) { return std::nullopt; }
+    RetainFromPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    // W >= -1, as the other entries' watermarks: the pin is measured from the journal's tail by subtracting it.
+    if (p.version != RetainFromPayload::VERSION || p.w < -1) { return std::nullopt; }
+    return RetainFromEntry{p.raft_idx, p.digest, p.w};
+}
+inline std::optional< ReleaseRetainEntry > parse_release_retain(sisl::blob const& key) {
+    if (key.size() != sizeof(ReleaseRetainPayload)) { return std::nullopt; }
+    ReleaseRetainPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    if (p.version != ReleaseRetainPayload::VERSION) { return std::nullopt; }
+    return ReleaseRetainEntry{p.raft_idx, p.digest};
 }
 
 inline size_t create_volume_key_size(size_t num_members, size_t name_len) {
