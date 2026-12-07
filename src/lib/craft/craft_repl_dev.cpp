@@ -2748,8 +2748,8 @@ void CraftReplDev::drop_overlay_version_locked(lba_t lba, int64_t lsn) {
     if (versions.empty()) overlay_.erase(it);
 }
 
-auto CraftReplDev::drop_overlay_version_locked(OverlayVersions& versions,
-                                               OverlayVersions::iterator it) -> OverlayVersions::iterator {
+CraftReplDev::OverlayVersions::iterator CraftReplDev::drop_overlay_version_locked(OverlayVersions& versions,
+                                                                                  OverlayVersions::iterator it) {
     if (auto extent = overlay_extent_.find(it->first); extent != overlay_extent_.end() && --extent->second.live == 0)
         overlay_extent_.erase(extent);
     return versions.erase(it);
