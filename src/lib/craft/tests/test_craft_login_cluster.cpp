@@ -27,8 +27,11 @@
 
 #include <gtest/gtest.h>
 #include <array>
+#include <chrono>
+#include <functional>
 #include <map>
 #include <optional>
+#include <thread>
 #include <vector>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
@@ -137,7 +140,8 @@ public:
             m.proposer.leader = i == 0;
             m.proposer.leader_hint = test_member_id(0);
             if (over_wire)
-                m.fetcher = make_craft_peer_fetcher(std::make_unique< ClusterRpc >(*this, i), volume_id_t{}, k_page_size);
+                m.fetcher =
+                    make_craft_peer_fetcher(std::make_unique< ClusterRpc >(*this, i), volume_id_t{}, k_page_size);
             else
                 m.fetcher = std::make_unique< ClusterFetcher >(*this, i);
             m.dev->set_raft_proposer(&m.proposer);
@@ -169,6 +173,10 @@ public:
     std::optional< uint32_t > garbled; // this member's replies over a ClusterRpc arrive truncated
     // This member's fetch replies over a ClusterRpc report its journal reclaimed below the given dLSN.
     std::optional< std::pair< uint32_t, int64_t > > reclaims;
+    // Rewrites a member's fetch reply over a ClusterRpc before it is sent: a responder breaking the wire contract.
+    std::function< void(uint32_t, craft::fetch_result&) > rewrite;
+    // Each fetch reply over a ClusterRpc arrives this late.
+    std::chrono::milliseconds answer_after{0};
     CraftReplDev& dev(uint32_t i) { return *members_[i].dev; }
 
     void down(uint32_t i) { members_[i].up = false; }
@@ -310,6 +318,11 @@ async_result< std::vector< uint8_t > > ClusterRpc::call(craft::peer_id_t to, std
                 (*reply)->result.reclaimed_below = cluster_.reclaims->second;
                 (*reply)->encoded = craft::peer::encode_fetch_data_rsp((*reply)->result);
             }
+            if (reply && cluster_.rewrite) {
+                cluster_.rewrite(j, (*reply)->result);
+                (*reply)->encoded = craft::peer::encode_fetch_data_rsp((*reply)->result);
+            }
+            if (cluster_.answer_after.count() > 0) std::this_thread::sleep_for(cluster_.answer_after);
             if (reply)
                 r = (*reply)->bytes();
             else
@@ -329,8 +342,9 @@ protected:
     MockCluster cluster_{GetParam()};
 };
 
-INSTANTIATE_TEST_SUITE_P(Transports, CraftLoginClusterTest, ::testing::Values(false, true),
-                         [](auto const& info) { return info.param ? std::string{"OverTheWire"} : std::string{"InProcess"}; });
+INSTANTIATE_TEST_SUITE_P(Transports, CraftLoginClusterTest, ::testing::Values(false, true), [](auto const& info) {
+    return info.param ? std::string{"OverTheWire"} : std::string{"InProcess"};
+});
 
 std::error_condition no_quorum() { return craft::make_error_condition(craft::craft_error::NO_QUORUM); }
 
@@ -740,6 +754,7 @@ TEST_F(CraftPeerWireTest, ARangeFetchContinuesAtTheRangesItDidntSend) {
 
 // A single-member fetch asks the RAFT leader first: it holds every slot at or below the watermarks it proposed.
 TEST_F(CraftPeerWireTest, ARangeFetchAsksTheLeaderFirst) {
+    cluster_.write(1, 0, /*lba=*/3);
     cluster_.write(2, 0, /*lba=*/7);
     cluster_.elect(2);
 
@@ -760,6 +775,55 @@ TEST_F(CraftPeerWireTest, ARangeFetchFallsBackToAnotherMember) {
     ASSERT_TRUE(r.has_value()) << r.error().message();
     ASSERT_EQ(r->slots.size(), size_t{1});
     EXPECT_EQ(r->slots[0].lba_off_bytes, 7u * k_page_size);
+}
+
+// A member that holds none of the request doesn't end the fetch: the next member is asked, or else, if no member holds
+// any of it, the first empty answer is returned. Otherwise the member asked first on every pass would leave the slots
+// missing for good.
+TEST_F(CraftPeerWireTest, AnEmptyReplyAsksAnotherMember) {
+    cluster_.write(2, 0, /*lba=*/7);
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->slots.size(), size_t{1});
+    EXPECT_EQ(r->slots[0].lba_off_bytes, 7u * k_page_size);
+
+    auto none = homeblocks::detail::sync_get(fetcher(0).fetch_range({{5, 6}}, 0, 0));
+    ASSERT_TRUE(none.has_value()) << none.error().message();
+    EXPECT_TRUE(none->slots.empty());
+    EXPECT_EQ(none->next, -1);
+}
+
+// A reply whose `next` or retention floor is a sentinel other than -1, or whose floor is above the request, is refused
+// whole: a `next` of -2 would otherwise read as "covered all of it", so its omissions as "not held".
+TEST_F(CraftPeerWireTest, AReplyWithAnInvalidSentinelIsNotUsed) {
+    for (auto const& bad : {std::pair< int64_t, int64_t >{-2, -1}, {-1, -2}, {-1, 3}}) {
+        cluster_.rewrite = [bad](uint32_t, craft::fetch_result& r) {
+            r.next = bad.first;
+            r.reclaimed_below = bad.second;
+        };
+
+        auto range = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 1}}, 0, 0));
+        EXPECT_FALSE(range.has_value()) << "next=" << bad.first << " reclaimed_below=" << bad.second;
+        auto quorum = homeblocks::detail::sync_get(fetcher(0).fetch_from_quorum({0, 1}, 0));
+        ASSERT_TRUE(quorum.has_value());
+        EXPECT_TRUE(quorum->empty()) << "next=" << bad.first << " reclaimed_below=" << bad.second;
+    }
+}
+
+// A reply that arrives after the call's deadline isn't used: the caller has already been told to give up waiting.
+TEST_F(CraftPeerWireTest, AReplyAfterTheDeadlineIsNotUsed) {
+    cluster_.write(1, 0, /*lba=*/3);
+    cluster_.answer_after = std::chrono::milliseconds{60};
+
+    auto range = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, /*timeout_ms=*/20));
+    ASSERT_FALSE(range.has_value());
+    EXPECT_EQ(range.error(), std::make_error_condition(std::errc::timed_out));
+
+    auto quorum = homeblocks::detail::sync_get(fetcher(0).fetch_from_quorum({0}, /*timeout_ms=*/20));
+    ASSERT_TRUE(quorum.has_value());
+    EXPECT_TRUE(quorum->empty());
 }
 
 // A broadcast gets every member's whole answer, however many replies it takes; a member that is down is left out, and
@@ -804,21 +868,21 @@ TEST_F(CraftPeerWireTest, AQuorumFetchLeavesOutAMemberThatReclaimed) {
 TEST_F(CraftPeerWireTest, ADataSlotWithoutItsPayloadIsNotReportedAbsent) {
     cluster_.write(1, 0, /*lba=*/0);
     std::vector< uint8_t > bytes(k_page_size, 0xab);
-    auto w = homeblocks::detail::sync_get(cluster_.dev(1).write(
-        craft::client_hdr{0, -1, -1}, 1, /*addr=*/k_page_size, k_page_size,
-        sisl::sg_list{.size = bytes.size(), .iovs = {iovec{bytes.data(), bytes.size()}}}));
+    auto w = homeblocks::detail::sync_get(
+        cluster_.dev(1).write(craft::client_hdr{0, -1, -1}, 1, /*addr=*/k_page_size, k_page_size,
+                              sisl::sg_list{.size = bytes.size(), .iovs = {iovec{bytes.data(), bytes.size()}}}));
     ASSERT_TRUE(w.has_value()) << w.error().message();
 
-    auto const ended = homeblocks::detail::sync_get(serve_fetch_data(
-        cluster_.dev(1), volume_id_t{},
-        craft::peer::encode_fetch_data_req(craft::peer_ctx{}, {{0, 1}}, /*max_bytes=*/0)));
+    auto const ended = homeblocks::detail::sync_get(
+        serve_fetch_data(cluster_.dev(1), volume_id_t{},
+                         craft::peer::encode_fetch_data_req(craft::peer_ctx{}, {{0, 1}}, /*max_bytes=*/0)));
     ASSERT_TRUE(ended.has_value()) << ended.error().message();
     ASSERT_EQ((*ended)->result.slots.size(), size_t{1});
     EXPECT_EQ((*ended)->result.next, 1);
 
-    auto const refused = homeblocks::detail::sync_get(serve_fetch_data(
-        cluster_.dev(1), volume_id_t{},
-        craft::peer::encode_fetch_data_req(craft::peer_ctx{}, {{1, 1}}, /*max_bytes=*/0)));
+    auto const refused = homeblocks::detail::sync_get(
+        serve_fetch_data(cluster_.dev(1), volume_id_t{},
+                         craft::peer::encode_fetch_data_req(craft::peer_ctx{}, {{1, 1}}, /*max_bytes=*/0)));
     ASSERT_FALSE(refused.has_value());
 
     auto r = homeblocks::detail::sync_get(fetcher(0).fetch_from_quorum({0, 1}, 0));

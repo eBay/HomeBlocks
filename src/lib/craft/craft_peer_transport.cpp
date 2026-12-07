@@ -129,15 +129,16 @@ std::optional< craft::JournalSlot > to_wire(JournalSlot const& s, uint32_t lba_s
             auto const* p = static_cast< uint8_t const* >(iov.iov_base);
             w.owned_data->insert(w.owned_data->end(), p, p + iov.iov_len);
         }
-        w.data = sisl::sg_list{.size = w.owned_data->size(), .iovs = {iovec{w.owned_data->data(), w.owned_data->size()}}};
+        w.data =
+            sisl::sg_list{.size = w.owned_data->size(), .iovs = {iovec{w.owned_data->data(), w.owned_data->size()}}};
     } else {
         w.data = s.data;
     }
     return w;
 }
 
-// A slot from a peer's reply, in this member's units. Its bytes stay in the reply, which owned_data keeps alive. Nullopt
-// if its position or length doesn't fit in bytes here.
+// A slot from a peer's reply, in this member's units. Its bytes stay in the reply, which owned_data keeps alive.
+// Nullopt if its position or length doesn't fit in bytes here.
 std::optional< JournalSlot > from_wire(craft::JournalSlot const& w, uint32_t lba_size,
                                        std::shared_ptr< std::vector< uint8_t > > const& reply) {
     if (w.lba > std::numeric_limits< lba_t >::max() / lba_size) return std::nullopt;
@@ -199,7 +200,10 @@ public:
         co_return out;
     }
 
-    // One reply, from the first member that answers, the leader first. The caller follows `next`.
+    // One reply, the leader asked first. The caller follows `next`, and a later pass asks again for what stays
+    // missing, so a member that holds none of the request (no slot, nothing reclaimed) doesn't end the call: the next
+    // member is asked, and the first such empty reply is returned only if no member has more. Otherwise a member
+    // lacking the slots, asked first on every pass, would leave them missing for good.
     async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
                                                  uint32_t timeout_ms) override {
         // One request carries at most k_fetch_max_ranges ranges. The rest of a longer request is the continuation:
@@ -213,16 +217,23 @@ public:
         if (asked.empty()) co_return FetchRangeResult{};
         Deadline const deadline{timeout_ms};
         std::error_condition last = std::make_error_condition(std::errc::host_unreachable);
+        std::optional< FetchRangeResult > empty;
         for (auto const& member : leader_first()) {
-            if (deadline.passed()) co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
-            auto r = co_await fetch_once(member, asked, max_bytes);
+            if (deadline.passed()) break;
+            auto r = co_await fetch_once(member, asked, max_bytes, deadline);
             if (!r) {
                 last = r.error();
                 continue;
             }
             if (r->next < 0) r->next = unsent;
+            if (r->slots.empty() && r->reclaimed_below < 0) {
+                if (!empty) empty = std::move(*r);
+                continue;
+            }
             co_return std::move(*r);
         }
+        if (empty) co_return std::move(*empty);
+        if (deadline.passed()) co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
         co_return std::unexpected(last);
     }
 
@@ -283,16 +294,22 @@ private:
     }
 
     // One FetchData round trip to `member` for `asked` (at most k_fetch_max_ranges ranges). A reply that doesn't
-    // decode, breaks the continuation contract, or holds a slot that doesn't fit here is refused whole: its omissions
-    // read as "not held", so none of it can be trusted.
+    // decode, breaks the continuation contract, carries a sentinel other than -1 or a retention floor above the
+    // request, or holds a slot that doesn't fit here is refused whole: its omissions read as "not held", so none of it
+    // can be trusted. So is one that arrives after `deadline`: the group RPC takes no timeout of its own, so a call
+    // can overrun the deadline by the transport's, but its reply isn't used.
     async_result< FetchRangeResult > fetch_once(craft::peer_id_t member, std::vector< craft::lsn_range > const& asked,
-                                                uint64_t max_bytes) {
+                                                uint64_t max_bytes, Deadline const& deadline) {
         auto const who = boost::uuids::to_string(member);
         auto rsp = co_await rpc_->call(member, craft::peer::k_fetch_data,
                                        craft::peer::encode_fetch_data_req(ctx(), asked, max_bytes));
         if (!rsp) {
             LOGW("peer fetch: member {} didn't answer: {}", who, rsp.error().message());
             co_return std::unexpected(rsp.error());
+        }
+        if (deadline.passed()) {
+            LOGW("peer fetch: member {} answered after the deadline -- not using its reply", who);
+            co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
         }
         auto const reply = std::make_shared< std::vector< uint8_t > >(std::move(*rsp));
         auto const decoded = craft::peer::decode_fetch_data_rsp(
@@ -301,9 +318,11 @@ private:
             LOGW("peer fetch: member {} sent an undecodable reply ({})", who, static_cast< int >(decoded.error()));
             co_return std::unexpected(bad_message());
         }
-        if (!craft::peer::valid_continuation(asked, *decoded)) {
-            LOGW("peer fetch: member {} sent slots outside the request or an invalid continuation (next={})", who,
-                 decoded->next);
+        if (decoded->next < -1 || decoded->reclaimed_below < -1 || decoded->reclaimed_below > asked.back().hi + 1 ||
+            !craft::peer::valid_continuation(asked, *decoded)) {
+            LOGW("peer fetch: member {} sent slots outside the request or an invalid continuation (next={}, "
+                 "reclaimed_below={})",
+                 who, decoded->next, decoded->reclaimed_below);
             co_return std::unexpected(bad_message());
         }
         FetchRangeResult out{.slots = {}, .next = decoded->next, .reclaimed_below = decoded->reclaimed_below};
@@ -323,9 +342,8 @@ private:
     // Every slot `member` holds in `ranges`, following its continuations. A member that reclaimed part of the request
     // fails the call, as CraftReplDev::fetch_data() does: its omissions there aren't "not held", and a caller counting
     // members that lack a slot must not count it.
-    async_result< std::vector< JournalSlot > > fetch_every(craft::peer_id_t member,
-                                                           std::vector< craft::lsn_range > const& ranges,
-                                                           Deadline const& deadline) {
+    async_result< std::vector< JournalSlot > >
+    fetch_every(craft::peer_id_t member, std::vector< craft::lsn_range > const& ranges, Deadline const& deadline) {
         std::vector< JournalSlot > out;
         size_t next_range = 0;
         std::vector< craft::lsn_range > batch;
@@ -338,7 +356,7 @@ private:
                 next_range = end;
             }
             if (deadline.passed()) co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
-            auto r = co_await fetch_once(member, batch, 0);
+            auto r = co_await fetch_once(member, batch, 0, deadline);
             if (!r) co_return std::unexpected(r.error());
             if (r->reclaimed_below >= 0) {
                 LOGW("peer fetch: member {} reclaimed below {} -- not counting its reply",
@@ -352,9 +370,8 @@ private:
         co_return out;
     }
 
-    sisl::async::task< std::optional< QuorumSlotResponse > > fetch_member(craft::peer_id_t member,
-                                                                          std::vector< craft::lsn_range > ranges,
-                                                                          Deadline deadline) {
+    sisl::async::task< std::optional< QuorumSlotResponse > >
+    fetch_member(craft::peer_id_t member, std::vector< craft::lsn_range > ranges, Deadline deadline) {
         auto r = co_await fetch_every(member, ranges, deadline);
         if (!r) co_return std::nullopt;
         co_return QuorumSlotResponse{.member = member, .slots = std::move(*r)};
