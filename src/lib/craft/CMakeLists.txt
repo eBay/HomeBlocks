@@ -6,6 +6,8 @@ target_sources(${PROJECT_NAME}_craft PRIVATE
     craft_api.cpp
     craft_exposure.cpp
     craft_peer_transport.cpp
+    craft_snapshot.cpp
+    craft_snapshot_reader.cpp
 )
 target_link_libraries(${PROJECT_NAME}_craft
     ${COMMON_DEPS}
