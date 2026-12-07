@@ -236,8 +236,7 @@ protected:
     }
 
     // Real write() call -- the only way to populate the overlay (write()'s post-flight block does
-    // it unconditionally, regardless of indx_tbl_). Backed by a shared static buffer since write()
-    // computes a per-LBA CRC over it.
+    // it unconditionally, regardless of indx_tbl_). Each call writes its own nlbas pages of `fill`.
     auto do_write_data(uint64_t term, int64_t dlsn, lba_t lba, uint32_t nlbas, uint8_t fill = 0xAB) {
         std::vector< uint8_t > buf(nlbas * k_page_size, fill);
         sisl::sg_list data;
