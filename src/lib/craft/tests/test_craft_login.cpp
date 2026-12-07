@@ -1318,8 +1318,8 @@ TEST_F(CraftLoginTest, AFillInFlightAtOrBelowTheWatermarkIsKept) {
 }
 
 // Writes 0, 3 and 5 hit the same LBA, with 1, 2 and 4 missing, so none is indexed. A login at 4 drops 5, the LBA's
-// newest overlay entry, at commit; its apply makes 3 readable again.
-TEST_F(CraftLoginTest, ALoginRepublishesTheWriteItsTruncationUncovered) {
+// newest overlay version, at commit; 3 stays readable.
+TEST_F(CraftLoginTest, ALoginKeepsTheOlderWriteBelowItsWatermarkReadable) {
     for (int64_t dlsn : {0, 3, 5}) {
         auto w = homeblocks::detail::sync_get(
             dev_->write(craft::client_hdr{0, -1, -1}, dlsn, /*addr=*/0, k_page_size, sisl::sg_list{}));
@@ -1329,28 +1329,12 @@ TEST_F(CraftLoginTest, ALoginRepublishesTheWriteItsTruncationUncovered) {
     dev_->pause_apply();
 
     commit_login(/*term=*/1, /*rs_commit_lsn=*/4);
-    EXPECT_EQ(dev_->overlay_lsn_for(0), -1); // dropped at commit
+    EXPECT_EQ(dev_->overlay_lsn_for(0), 3);
 
     dev_->resume_apply();
 
     EXPECT_EQ(dev_->overlay_lsn_for(0), 3);
     EXPECT_EQ(dev_->term(), 1u);
-}
-
-// The same login, but the journal read of slot 3 fails while it re-publishes: the overlay can't be trusted to hold an
-// LBA's surviving write, so the partition faults and the session isn't started.
-TEST_F(CraftLoginTest, ALoginWhoseRepublishFailsFaultsThePartition) {
-    for (int64_t dlsn : {0, 3, 5}) {
-        auto w = homeblocks::detail::sync_get(
-            dev_->write(craft::client_hdr{0, -1, -1}, dlsn, /*addr=*/0, k_page_size, sisl::sg_list{}));
-        ASSERT_TRUE(w.has_value());
-    }
-    journal_->fail_on_read = 3;
-
-    commit_login(/*term=*/1, /*rs_commit_lsn=*/4);
-
-    EXPECT_TRUE(dev_->is_faulted());
-    EXPECT_EQ(dev_->term(), 0u);
 }
 
 // ── the write drain ───────────────────────────────────────────────────────────
