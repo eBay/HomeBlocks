@@ -140,7 +140,7 @@ std::optional< snapshot_object > decode_meta(reader& r) {
           r.get(m.region_lbas) && r.get(m.region_count) && r.get(def_len) && r.get_bytes(m.volume_def, def_len) &&
           r.done()))
         return std::nullopt;
-    if (!valid_tuple(m.tuple) || tuple_digest(m.tuple) != m.digest) return std::nullopt;
+    if (m.raft_idx < 0 || !valid_tuple(m.tuple) || tuple_digest(m.tuple) != m.digest) return std::nullopt;
     // A volume with blocks needs a region size: region_count() is 0 for region_lbas == 0, so the count check alone
     // would accept a meta whose regions the receiver can never ask for.
     if (m.lba_size == 0 || (m.total_lbas > 0 && m.region_lbas == 0) ||
@@ -165,6 +165,9 @@ std::optional< snapshot_object > decode_batch(reader& r) {
         last > 1 || b.lba_size == 0 || (b.batch == k_max_batch && last != 1))
         return std::nullopt;
     b.last_in_region = last == 1;
+    // The donor's cap (k_max_batch_bytes), held here too before anything is allocated: the install copies a batch's
+    // runs into buffers of their own, so a larger one costs a multiple of what came.
+    if (static_cast< uint64_t >(n) * b.lba_size > k_max_batch_bytes) return std::nullopt;
     if (r.left() / (sizeof(lba_t) + sizeof(homestore::csum_t)) < n) return std::nullopt;
     b.lbas.resize(n);
     lba_t next = b.start;

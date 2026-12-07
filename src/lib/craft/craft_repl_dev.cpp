@@ -3528,6 +3528,11 @@ async_result< craft::resolution_result > CraftReplDev::append(int64_t sync_to, u
         }
         return std::nullopt;
     };
+    // Admitted as a client op is, for the whole round (the periodic and watchdog rounds are detached): its fills
+    // journal slots, and the install barrier's drain waits for it. One that landed behind the barrier would be live
+    // over a slot the barrier didn't void, and the install would free its blocks under a record a restart reads.
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     if (auto const e = refused()) co_return std::unexpected(*e);
 
     // Triggers detach this; keep the device alive across the awaits below.
@@ -6872,12 +6877,23 @@ void CraftReplDev::pin_retain(int64_t raft_idx, uint32_t digest, int64_t w, int6
 }
 
 void CraftReplDev::unpin_retain(int64_t raft_idx, uint32_t digest, int64_t entry) {
-    std::lock_guard lk{state_mu_};
-    auto const it = retain_pins_.find({raft_idx, digest});
-    if (it == retain_pins_.end() || (entry >= 0 && it->second.entry != entry)) return; // another round's
-    retain_pins_.erase(it);
-    sync_durable_pins_locked();
+    {
+        std::lock_guard lk{state_mu_};
+        auto const it = retain_pins_.find({raft_idx, digest});
+        if (it == retain_pins_.end() || (entry >= 0 && it->second.entry != entry)) return; // another round's
+        retain_pins_.erase(it);
+        sync_durable_pins_locked();
+    }
     LOGI("retain: dropped the pin of the snapshot at raft lsn {} (its RetainFrom rolled back)", raft_idx);
+    // Saved now, not with the next image: a checkpoint may have saved the pin, taken at pre-commit, and a restart
+    // before the next save would restore it with its entry gone from the log, so nothing would ever release it (with
+    // no retention limits set, it would hold the journal forever). A save that fails is logged; the next one writes it.
+    detail::detach([](shared< CraftReplDev > self, int64_t raft_idx) -> async_status {
+        if (auto r = co_await self->persist_state(); !r)
+            LOGW("retain: saving the rolled-back pin's removal (snapshot at raft lsn {}) failed: {}", raft_idx,
+                 r.error().message());
+        co_return ok();
+    }(shared_from_this(), raft_idx));
 }
 
 void CraftReplDev::release_retain(int64_t raft_idx, uint32_t digest, int64_t at) {

@@ -447,6 +447,25 @@ TEST_F(CraftVolumeTest, AMalformedCreateVolumeEntryIsRefused) {
 }
 #endif
 
+// One local replica per volume: a snapshot that arrives once a CreateVolume made the replica creates none, rather than
+// a second whose records would outlive its dropped vol_map_ entry. (The same gate holds while either is still making
+// it.)
+TEST_F(CraftVolumeTest, ASnapshotCreatesNoReplicaOverOneACreateVolumeMade) {
+    auto info = craft_vol_info("craft_vol_snap_over_create");
+    auto const id = info.id;
+    auto const vol = create(clone(info));
+    ASSERT_TRUE(vol);
+    auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(g_helper->inst());
+    auto const st = impl->create_craft_volume_from_snapshot_for_test(clone(info));
+    ASSERT_FALSE(st);
+    EXPECT_EQ(st.error(), std::errc::operation_in_progress);
+    auto const again = hb()->get_volume(id);
+    ASSERT_TRUE(again);
+    EXPECT_EQ(again->get(), vol->get()) << "the replica the CreateVolume made";
+    EXPECT_FALSE((*again)->craft_dev()->snapshot_installing()) << "not held for an install";
+    remove(id);
+}
+
 TEST_F(CraftVolumeTest, LegacyOpsRejected) {
     auto vol = create(craft_vol_info("craft_vol_legacy_ops"));
     ASSERT_TRUE(vol);

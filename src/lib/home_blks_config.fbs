@@ -80,7 +80,7 @@ table HomeBlksSettings{
     craft_snapshot_batch_mb: uint32 = 16;
     // Whether a leader serves snapshots at all. Off, a member behind the log compaction stays behind until a partition
     // move replaces it. Off by default until every member of a group runs a version that installs snapshots: one that
-    // doesn't (6.0.44 and older) stops its process when sent one, so a rolling upgrade turns it on once it is done.
+    // doesn't (6.0.45 and older) stops its process when sent one, so a rolling upgrade turns it on once it is done.
     craft_snapshot_enabled: bool = false;
     craft_snapshot_region_mb: uint32 = 1024;
     // RetainFrom (resync.md 4.8): a pin a snapshot transfer holds on every member's journal is dropped by the member

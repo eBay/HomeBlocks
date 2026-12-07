@@ -13,8 +13,6 @@ namespace {
 // A block whose checksum is wrong is looked up again this many times: a concurrent overwrite may have freed and reused
 // it after the index was read. One that stays wrong under the same block id is corruption.
 constexpr int k_reread_attempts = 3;
-// The fewest LBAs one index read covers while a batch is collected.
-constexpr uint64_t k_min_window = 16 * 1024;
 } // namespace
 
 snapshot_reader::snapshot_reader(snapshot_meta meta, snapshot_source& source, uint64_t batch_bytes,
@@ -113,13 +111,17 @@ std::optional< region_batch > snapshot_reader::build_batch(uint64_t region, uint
     auto const served_end = ends_.size() >= batch ? std::optional< lba_t >{ends_[batch - 1]} : std::nullopt;
     lba_t const read_end = served_end.value_or(region_end);
 
-    // Read the index in windows, so a batch costs about what it carries, not the rest of its region; at least
-    // k_min_window LBAs each, so a sparse region isn't swept a few LBAs at a time.
+    // Read the index in windows, so a batch costs about what it carries, not the rest of its region. The first window
+    // covers one LBA past the budget (a dense region fills the batch from it, and over-reads nothing), and each next
+    // one at least what is still wanted and at least twice the last (a sparse region isn't swept a few LBAs at a time).
     std::vector< index_entry > entries;
     lba_t cursor = start;
-    auto const window = std::max< uint64_t >(std::min< uint64_t >(max_lbas, read_end), k_min_window);
+    uint64_t window = 0;
     while (entries.size() <= max_lbas && cursor < read_end) {
-        auto const window_end = std::min< lba_t >(read_end, cursor + window);
+        uint64_t const wanted =
+            max_lbas == std::numeric_limits< uint64_t >::max() ? max_lbas : max_lbas + 1 - entries.size();
+        window = std::max(wanted, window > std::numeric_limits< uint64_t >::max() / 2 ? window : window * 2);
+        auto const window_end = cursor + static_cast< lba_t >(std::min< uint64_t >(window, read_end - cursor));
         auto found = source_.read_index(cursor, window_end);
         if (!found) return std::nullopt;
         entries.insert(entries.end(), found->begin(), found->end());

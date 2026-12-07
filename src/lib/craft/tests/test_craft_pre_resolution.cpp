@@ -1767,6 +1767,33 @@ TEST_F(CraftAppendTest, ResolveProposesSessionClientToken) {
     EXPECT_EQ(decode(proposer_.proposed[0]).client_token, 99u);
 }
 
+// A round's fills journal slots: the install barrier waits for a round in progress (here, held in its quorum fetch,
+// where a fill would come from), and admits none behind it.
+TEST_F(CraftAppendTest, TheInstallBarrierWaitsForARoundAndAdmitsNone) {
+    dev_->seed_lsns(5, {3});
+    fetcher_.hold_quorum_fetch = true;
+    bool round_done = false;
+    homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev, bool& done) -> async_status {
+        (void)co_await dev->append(/*sync_to=*/5, /*client_token=*/0, /*term=*/0);
+        done = true;
+        co_return ok();
+    }(dev_, round_done));
+    ASSERT_FALSE(round_done); // held in its quorum fetch
+
+    auto const held = dev_->begin_snapshot_install(std::chrono::milliseconds{200}, 100);
+    ASSERT_FALSE(held) << "the barrier went up over a round in progress";
+    EXPECT_EQ(held.error(), std::errc::timed_out);
+    EXPECT_FALSE(dev_->snapshot_installing()) << "lowered again";
+
+    fetcher_.quorum_gate.complete(true);
+    ASSERT_TRUE(round_done);
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    auto const behind = homeblocks::detail::sync_get(dev_->append(/*sync_to=*/5, /*client_token=*/0, /*term=*/0));
+    ASSERT_FALSE(behind);
+    EXPECT_EQ(behind.error(), make_error_condition(volume_error::OFFLINE)) << "no round behind the barrier";
+}
+
 // A Resolve that arrives while a round is running waits its turn, rather than failing operation_in_progress and
 // leaving the client's failed slot unresolved until its next failed write.
 TEST_F(CraftAppendTest, ResolveWaitsForARunningRound) {

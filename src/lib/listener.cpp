@@ -833,6 +833,13 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
 
     if (std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) {
         auto const& meta = std::get< craft_snapshot::snapshot_meta >(*obj);
+        // The meta is the snapshot nuraft is installing: the completion takes its L as the last applied log index, so
+        // one naming another L would skip the entries between, or apply them twice.
+        if (meta.raft_idx != lsn) {
+            LOGE("group={}: refusing the snapshot at raft lsn {}: its meta is for raft lsn {}", group, lsn,
+                 meta.raft_idx);
+            return; // asked again
+        }
         auto dev = craft_device();
         if (!dev && hb_->get_volume(group_id_)) {
             // The volume is here, its device not yet published (a restart still recovering it): asked again.
@@ -897,6 +904,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             if (!dev) { return; }
             LOGI("group={}: volume created from the snapshot at raft lsn {}", group, lsn);
         }
+        if (HomeBlocksImpl::snapshot_bootstrap_held_for_test()) return; // asked again
         auto const regions = meta.region_count;
         // Resume (requirement 6): the same transfer continues after the cursor. The whole object 0 | 0 must match, not
         // only {L, digest}: the cursor is a region number, and a donor with another region geometry would make it

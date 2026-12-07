@@ -172,6 +172,11 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
     }
 
     m = sample_meta();
+    m.raft_idx = -1;
+    buf = encode(m);
+    EXPECT_FALSE(decode(buf.data(), buf.size())) << "a negative raft lsn";
+
+    m = sample_meta();
     m.region_count += 1;
     buf = encode(m);
     EXPECT_FALSE(decode(buf.data(), buf.size())) << "region count doesn't match the geometry";
@@ -268,6 +273,7 @@ struct fake_volume : snapshot_source {
     std::map< lba_t, index_entry > index;
     homestore::blk_num_t next_blk{100};
     int block_reads{0};
+    uint64_t index_lbas_read{0}; // LBAs the index reads covered
     bool fail_reads{false};
     std::function< void() > before_read{};
     uint64_t epoch{0};
@@ -278,6 +284,7 @@ struct fake_volume : snapshot_source {
     int64_t last_append_lsn() const override { return append_lsn; }
     uint64_t free_epoch() const override { return epoch; }
     std::optional< std::vector< index_entry > > read_index(lba_t start, lba_t end) override {
+        index_lbas_read += end - start;
         std::vector< index_entry > out;
         for (auto it = index.lower_bound(start); it != index.end() && it->first < end; ++it)
             out.push_back(it->second);
@@ -388,6 +395,41 @@ TEST(CraftSnapshotReader, AWholeTransferCarriesTheVolume) {
     }
     EXPECT_EQ(rebuilt(objs), contents(v));
     EXPECT_LT(v.block_reads, 10) << "contiguous blocks are read as one run";
+}
+
+// A batch reads about the index it carries: in a dense region, the budget and one LBA past it; in a sparse one, windows
+// that grow, so it isn't swept a few LBAs at a time, and none reaching far past the batch's end.
+TEST(CraftSnapshotReader, ABatchReadsAboutTheIndexItCarries) {
+    fake_volume v;
+    v.lbas = 1 << 20;
+    for (lba_t l = 0; l < 4096; ++l)
+        v.write(l, 0x1); // dense
+    for (lba_t l = 4096; l < v.lbas; l += 1000)
+        v.write(l, 0x2);                                           // sparse
+    snapshot_reader rd{meta_for(v, v.lbas), v, 8 * k_lba, k_seed}; // one region, batches of 8 LBAs
+    ASSERT_EQ(rd.serve(id(0, 0)).st, snapshot_reader::status::ok);
+
+    auto const dense = rd.serve(id(1, 1));
+    ASSERT_EQ(dense.st, snapshot_reader::status::ok);
+    auto const d = std::get< region_batch >(*decode(dense.blob.data(), dense.blob.size()));
+    EXPECT_EQ(d.lbas.size(), 8u);
+    EXPECT_EQ(v.index_lbas_read, 9u) << "the budget and one LBA past it";
+
+    // Batches up to the dense run's end, then the first sparse one.
+    uint32_t batch = 2;
+    lba_t end = d.end;
+    while (end < 4096) {
+        auto const r = rd.serve(id(1, batch++));
+        ASSERT_EQ(r.st, snapshot_reader::status::ok);
+        end = std::get< region_batch >(*decode(r.blob.data(), r.blob.size())).end;
+    }
+    v.index_lbas_read = 0;
+    auto const sparse = rd.serve(id(1, batch));
+    ASSERT_EQ(sparse.st, snapshot_reader::status::ok);
+    auto const s = std::get< region_batch >(*decode(sparse.blob.data(), sparse.blob.size()));
+    EXPECT_EQ(s.lbas.size(), 8u);
+    auto const span = s.end - s.start; // about 8000 LBAs
+    EXPECT_LE(v.index_lbas_read, 4 * span) << "windows grow, and none reaches far past the batch";
 }
 
 TEST(CraftSnapshotReader, AnEmptyVolumeIsMetaThenTrailer) {

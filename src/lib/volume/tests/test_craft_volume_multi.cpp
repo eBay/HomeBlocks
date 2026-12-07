@@ -21,6 +21,8 @@
 // test creates its own volume.
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <filesystem>
 #include <thread>
 #include <spawn.h>
@@ -143,11 +145,11 @@ static peer_id_t member_id(uint32_t i) {
 static std::string test_volume_name(uint32_t n) { return fmt::format("craft_multi_{}", n); }
 static volume_id_t test_volume_id(uint32_t n) { return craft_volume_id(test_volume_name(n)); }
 
-// An InternalLogin's key: a new session with this token and term, on a volume no Sync has committed to (an empty
-// watermark).
-static std::vector< uint8_t > login_key(uint64_t client_token, uint64_t term) {
+// An InternalLogin's key: a new session with this token and term, at the watermark the group committed (by default,
+// none: a volume no Sync has committed to).
+static std::vector< uint8_t > login_key(uint64_t client_token, uint64_t term, int64_t rs_commit_lsn = -1) {
     std::vector< uint8_t > key(sizeof(InternalLoginPayload));
-    serialize_internal_login(key.data(), client_token, term, /*rs_commit_lsn=*/-1);
+    serialize_internal_login(key.data(), client_token, term, rs_commit_lsn);
     return key;
 }
 static sisl::blob as_blob(std::vector< uint8_t >& bytes) {
@@ -167,6 +169,33 @@ protected:
             info.members.push_back(member_id(i));
         }
         return info;
+    }
+
+    static constexpr uint64_t k_page = 4096;
+
+    // Writes slot dlsn: one page at page `page`, every byte the slot's own.
+    static status write_slot(volume_handle const& vol, craft::client_hdr const& hdr, int64_t dlsn, uint64_t page) {
+        sisl::io_blob_safe data(k_page, 512);
+        std::memset(data.bytes(), 'a' + dlsn % 26, k_page);
+        auto const w = homeblocks::detail::sync_get(
+            homeblocks::async_write(vol, hdr, dlsn, page * k_page, k_page,
+                                    sisl::sg_list{.size = k_page, .iovs = {iovec{data.bytes(), k_page}}}));
+        if (!w) return std::unexpected(w.error());
+        return ok();
+    }
+
+    // Whether page `page` reads back as write_slot() wrote slot dlsn there, at horizon read_lsn.
+    static bool reads_back(volume_handle const& vol, craft::client_hdr const& hdr, int64_t read_lsn, int64_t dlsn,
+                           uint64_t page) {
+        sisl::io_blob_safe dest(k_page, 512);
+        auto const r = homeblocks::detail::sync_get(
+            homeblocks::async_read(vol, hdr, read_lsn, page * k_page, k_page,
+                                   sisl::sg_list{.size = k_page, .iovs = {iovec{dest.bytes(), k_page}}}));
+        if (!r) {
+            LOGERROR("read of page {} (slot {}) failed: {}", page, dlsn, r.error().message());
+            return false;
+        }
+        return std::all_of(dest.cbytes(), dest.cbytes() + k_page, [dlsn](uint8_t b) { return b == 'a' + dlsn % 26; });
     }
 
     static shared< homestore::repl_dev > group(volume_id_t const& id) {
@@ -396,18 +425,38 @@ TEST_F(CraftVolumeMultiTest, CreateOnMemberWithoutReplicaKeepsTheGroup) {
 #endif
 
 // HomeStore compacts a group's RAFT log. A member that falls behind the compaction catches up through a RAFT snapshot
-// (resync.md 4.9): the leader serves it, the member installs it, and it ends with the group's commit and session. So
-// it does from a leader that restarted since the compaction: the tuple it serves is the one its record kept.
+// (resync.md 4.9): the leader serves it, the member installs it, and it ends with the group's commit, session and data,
+// which it serves and keeps across a restart. So it does from a leader that restarted since the compaction: the tuple
+// it serves is the one its record kept.
 TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot) {
     // Off by default (a rolling upgrade's members may not install snapshots): on here, on every member, and back as it
     // was on every way out, so later tests don't inherit it.
+    // Batches of 1 MiB (256 pages) in regions of 2 MiB, so the data below spans batches and regions.
     struct restore_snapshot_serving {
         bool was{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        uint32_t batch_mb{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)};
+        uint32_t region_mb{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)};
         ~restore_snapshot_serving() {
-            HB_SETTINGS_FACTORY().modifiable_settings([w = was](auto& s) { s.craft_snapshot_enabled = w; });
+            HB_SETTINGS_FACTORY().modifiable_settings([this](auto& s) {
+                s.craft_snapshot_enabled = was;
+                s.craft_snapshot_batch_mb = batch_mb;
+                s.craft_snapshot_region_mb = region_mb;
+            });
         }
     } const restore;
-    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_snapshot_enabled = true; });
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.craft_snapshot_enabled = true;
+        s.craft_snapshot_batch_mb = 1;
+        s.craft_snapshot_region_mb = 2;
+    });
+    // Slot k's page: a dense run over two batches of region 1 into region 2, then a few pages far apart, the
+    // volume's last one included.
+    auto const page_of = [](int64_t k) -> uint64_t {
+        constexpr std::array< uint64_t, 3 > sparse{4096, 100000, 262143};
+        return k < 520 ? static_cast< uint64_t >(k) : sparse[k - 520];
+    };
+    constexpr int64_t k_slots = 523;
+    constexpr int64_t k_w = k_slots - 1;
     ASSERT_TRUE(sync());
     auto const id = test_volume_id(5);
     if (me() == 0) {
@@ -435,6 +484,29 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
                 proposer->propose(sisl::blob{reinterpret_cast< uint8_t* >(&hdr), sizeof(hdr)}, as_blob(login)));
             ASSERT_TRUE(st) << st.error().message();
         }
+    }
+    ASSERT_TRUE(sync());
+
+    // And data in session 10, which the client writes to each member it reaches, and the group commits.
+    craft::client_hdr const hdr10{10 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    if (me() != 2) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 10; }));
+        for (int64_t k = 0; k < k_slots; ++k) {
+            auto const w = write_slot(*vol, hdr10, k, page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr10, k_w));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_w);
+        EXPECT_TRUE(res->empty_slots.empty());
+        auto const rd = group(id);
         rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
         g_barrier->publish(rd->get_last_commit_lsn());
     }
@@ -455,7 +527,7 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
         // carries takes the group's. A receiver without a replica would refuse an empty list.
         auto const proposer = make_homestore_raft_proposer(rd, member_id(0));
         CraftEntryHeader hdr{CraftEntryType::InternalLogin};
-        auto login = login_key(11 /* client_token */, 11 /* term */);
+        auto login = login_key(11 /* client_token */, 11 /* term */, k_w /* the data the group committed */);
         auto const st = homeblocks::detail::sync_get(
             proposer->propose(sisl::blob{reinterpret_cast< uint8_t* >(&hdr), sizeof(hdr)}, as_blob(login)));
         ASSERT_TRUE(st) << st.error().message();
@@ -487,6 +559,21 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
         EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 11; }))
             << "the session the snapshot carried (logins 1..11, compacted away)";
         EXPECT_FALSE((*vol)->craft_dev()->snapshot_installing());
+        EXPECT_EQ((*vol)->craft_dev()->commit_lsn(), k_w);
+        // The data the snapshot carried, which this member never received as writes: every batch of every region.
+        craft::client_hdr const hdr11{11 /* term */, k_w /* commit_lsn */, -1 /* all_committed_lsn */};
+        for (int64_t k = 0; k < k_slots; ++k) {
+            EXPECT_TRUE(reads_back(*vol, hdr11, k_w, k, page_of(k))) << "slot " << k << " at page " << page_of(k);
+        }
+        // And it stays this member's own across a restart.
+        g_helper->restart();
+        auto again = hb()->get_volume(id);
+        ASSERT_TRUE(again);
+        ASSERT_TRUE(wait_until([&again] { return (*again)->craft_dev()->term() == 11; }));
+        for (int64_t k = 0; k < k_slots; ++k) {
+            EXPECT_TRUE(reads_back(*again, hdr11, k_w, k, page_of(k)))
+                << "slot " << k << " at page " << page_of(k) << ", after the restart";
+        }
     }
     ASSERT_TRUE(sync());
 
@@ -496,13 +583,142 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
         EXPECT_GT(COUNTER_VALUE(impl->metrics(), craft_snapshot_objects_sent), 0);
     }
     // The leader pinned the snapshot's W on every journal source before it sent anything (resync.md 4.8), and releases
-    // it once every receiver reports, through the members' poll, that it committed past W_hi (-1 here: nothing was
-    // written). The release commits on every member.
+    // it once every receiver reports, through the members' poll, that it committed past W_hi. The release commits
+    // on every member.
     {
         auto vol = hb()->get_volume(id);
         ASSERT_TRUE(vol);
         EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->retain_pins().empty(); }))
             << "the pin released once the receiver caught up";
+    }
+    ASSERT_TRUE(sync());
+}
+
+// A member without a replica (its CreateVolume apply failed) that falls behind the compaction gets its replica from
+// the snapshot (resync.md 4.9): the receiver makes it from the volume definition the snapshot carries, behind the
+// install barrier from before it's published, so no client or peer takes the empty replica for the volume. Its intent
+// (k_volume_pending), saved before the replica, brings it back held after a restart that came before the install
+// began, and the install then completes: the replica has the group's session and data, and keeps them across a
+// restart.
+TEST_F(CraftVolumeMultiTest, AMemberWithoutAReplicaGetsOneFromASnapshot) {
+    struct restore_snapshot_serving {
+        bool was{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        ~restore_snapshot_serving() {
+            HB_SETTINGS_FACTORY().modifiable_settings([w = was](auto& s) { s.craft_snapshot_enabled = w; });
+            HomeBlocksImpl::hold_snapshot_bootstrap_for_test(false);
+        }
+    } const restore;
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_snapshot_enabled = true; });
+    auto const impl = [] { return std::dynamic_pointer_cast< HomeBlocksImpl >(hb()); };
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(29);
+    if (me() == 2) { impl()->fail_craft_create_applies_for_test(1); }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(29)));
+        ASSERT_TRUE(vol) << vol.error().message();
+        g_barrier->publish(group(id)->get_last_append_lsn());
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 2) {
+        auto const created_at = g_barrier->published();
+        ASSERT_TRUE(wait_until([&id, created_at] {
+            auto const rd = group(id);
+            return rd != nullptr && rd->get_last_commit_lsn() >= created_at;
+        }));
+        ASSERT_FALSE(hb()->get_volume(id)) << "its apply failed";
+        // Checkpointed, so the restart doesn't commit CreateVolume again (and make the replica after all).
+        ASSERT_TRUE(homeblocks::detail::sync_get(homestore::hs()->cp_mgr().trigger_cp_flush(true /* force */)));
+        g_helper->stop();
+    } else {
+        ASSERT_TRUE(wait_until([&id] { return hb()->get_volume(id).has_value(); }));
+    }
+    ASSERT_TRUE(sync());
+
+    // While member 2 is down: a session, data, and a compaction past all of it.
+    constexpr int64_t k_slots = 8;
+    constexpr int64_t k_w = k_slots - 1;
+    auto const page_of = [](int64_t k) -> uint64_t { return static_cast< uint64_t >(k) * 1000; };
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    if (me() == 0) {
+        auto const rd = group(id);
+        ASSERT_TRUE(rd->is_leader());
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(42 /* client_token */, 7 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            make_homestore_raft_proposer(rd, member_id(0))
+                ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+    }
+    ASSERT_TRUE(sync());
+    if (me() != 2) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; }));
+        for (int64_t k = 0; k < k_slots; ++k) {
+            auto const w = write_slot(*vol, hdr, k, page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_w));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_w);
+        auto const rd = group(id);
+        rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
+        g_barrier->publish(rd->get_last_commit_lsn());
+    }
+    ASSERT_TRUE(sync());
+
+    // Member 2 comes back, its receiver held once it made the replica: the replica is published behind the barrier,
+    // and the intent is saved.
+    if (me() == 2) {
+        HomeBlocksImpl::hold_snapshot_bootstrap_for_test(true);
+        g_helper->start();
+        bool exposed = false; // published, not installed, and not behind the barrier
+        ASSERT_TRUE(wait_until([&id, &exposed] {
+            auto const vol = hb()->get_volume(id);
+            if (!vol || (*vol)->craft_dev() == nullptr) return false;
+            if (!(*vol)->craft_dev()->snapshot_installing() && (*vol)->craft_dev()->commit_lsn() < k_w) exposed = true;
+            return true;
+        })) << "a replica made from the snapshot";
+        EXPECT_FALSE(exposed);
+        auto vol = hb()->get_volume(id);
+        EXPECT_TRUE((*vol)->craft_dev()->snapshot_installing()) << "published without its barrier";
+        EXPECT_TRUE(impl()->has_craft_snapshot_receive(id)) << "the install's intent";
+        EXPECT_FALSE(write_slot(*vol, hdr, 0, 0)) << "the barrier admits no write";
+
+        // A restart before the install began: the intent holds the empty replica behind the barrier again.
+        g_helper->restart();
+        vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol) << "the replica the snapshot made, recovered";
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev() != nullptr; }));
+        EXPECT_TRUE((*vol)->craft_dev()->snapshot_installing()) << "the intent held it at the restart";
+        EXPECT_FALSE(write_slot(*vol, hdr, 0, 0)) << "the barrier admits no write";
+
+        // Released, the receiver installs the snapshot nuraft sends again.
+        HomeBlocksImpl::hold_snapshot_bootstrap_for_test(false);
+        EXPECT_TRUE(wait_until([&id] { return group(id)->get_last_commit_lsn() >= g_barrier->published(); }))
+            << "caught up past the compaction";
+        EXPECT_TRUE(wait_until([&vol] {
+            return !(*vol)->craft_dev()->snapshot_installing() && (*vol)->craft_dev()->commit_lsn() == k_w;
+        }));
+        EXPECT_EQ((*vol)->craft_dev()->term(), 7u);
+        EXPECT_TRUE(wait_until([&id, &impl] { return !impl()->has_craft_snapshot_receive(id); })) << "the record stays";
+        craft::client_hdr const read_hdr{7 /* term */, k_w /* commit_lsn */, -1 /* all_committed_lsn */};
+        for (int64_t k = 0; k < k_slots; ++k) {
+            EXPECT_TRUE(reads_back(*vol, read_hdr, k_w, k, page_of(k))) << "slot " << k;
+        }
+        g_helper->restart();
+        auto again = hb()->get_volume(id);
+        ASSERT_TRUE(again);
+        ASSERT_TRUE(wait_until([&again] { return (*again)->craft_dev() != nullptr; }));
+        EXPECT_FALSE((*again)->craft_dev()->snapshot_installing());
+        for (int64_t k = 0; k < k_slots; ++k) {
+            EXPECT_TRUE(reads_back(*again, read_hdr, k_w, k, page_of(k))) << "slot " << k << ", after the restart";
+        }
     }
     ASSERT_TRUE(sync());
 }

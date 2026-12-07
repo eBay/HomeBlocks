@@ -4813,6 +4813,22 @@ TEST_F(CraftRaftEntriesTest, RetainEntriesPinAndUnpin) {
     EXPECT_TRUE(dev_->retain_pins().empty()) << "never committed: holds nothing";
 }
 
+// A RetainFrom's pin, taken at pre-commit, may be saved by a checkpoint before the entry rolls back. The rollback saves
+// its removal at once: a restart restores the pins of the saved image, and the rolled-back entry won't release one.
+TEST_F(CraftRaftEntriesTest, ARolledBackPinIsSavedGone) {
+    auto* store = with_store();
+    dev_->pin_retain(41, 1, 5, 53); // as pre-commit does
+    ASSERT_TRUE(homeblocks::detail::sync_get(persist()));
+    ASSERT_TRUE(store->saved);
+    ASSERT_EQ(store->saved->retain_pins.size(), 1u) << "saved by a checkpoint";
+    auto const h = retain_header(CraftEntryType::RetainFrom);
+    auto const k = serialize_retain_from(41, 1, 5);
+    cintrusive< homestore::repl_req_ctx > ctx{};
+    dev_->raft_listener().on_rollback(53, sisl::blob{h.data(), static_cast< uint32_t >(h.size())},
+                                      sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
+    EXPECT_TRUE(store->saved->retain_pins.empty()) << "the removal is saved";
+}
+
 // A snapshot pinned again by a newer round (a RetainFrom later in the log) keeps that pin through an older round's
 // ReleaseRetain, whichever reaches this member first: the release takes only the pins taken before it. A rollback takes
 // only its own entry's.

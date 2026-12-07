@@ -147,6 +147,13 @@ private:
     // CRAFT creates, and CreateVolume applies, in flight on this node: an entry each, so one that ends never clears
     // another's (guarded by vol_lock_)
     std::unordered_multiset< volume_id_t > creating_vols_;
+    // A local CRAFT replica being made, by a CreateVolume apply or from a snapshot (guarded by vol_lock_): one at a
+    // time per volume, because both write the replica's durable records, and the second's vol_map_ entry would be
+    // dropped with its records left behind. NuRaft saves a snapshot's objects while the commit thread still applies, so
+    // the two can overlap. Taken together with a check of vol_map_, so neither makes a replica the other published.
+    std::unordered_set< volume_id_t > craft_replica_creating_;
+    std::atomic< int > craft_create_apply_failures_{0};                // see fail_craft_create_applies_for_test()
+    static inline std::atomic< bool > snapshot_bootstrap_held_{false}; // see hold_snapshot_bootstrap_for_test()
     // Failed CRAFT creates here whose rollback's DeleteVolume may delete the group without having applied here yet
     // (forwarded, or timed out), one mark each from before it proposes: a create retry here doesn't hand back the
     // replica it would remove, until the group goes. OM never creates a volume it deleted again, so its own deletes
@@ -279,6 +286,19 @@ public:
 
     // CRAFT: applies a committed CreateVolume entry on this member, creating its local replica of the volume. Runs on
     // the RAFT commit thread. `replaying`: the commit is a log replay at restart.
+    // For a test: the snapshot path's creation (create_craft_volume_from_snapshot(), private), compiled always because
+    // the volume tests link the library built without _PRERELEASE.
+    status create_craft_volume_from_snapshot_for_test(volume_info&& info) {
+        return create_craft_volume_from_snapshot(std::move(info));
+    }
+    // For a test, compiled always as above: this member's next `n` CreateVolume applies fail before their local create,
+    // leaving its group here without a replica.
+    void fail_craft_create_applies_for_test(int n) { craft_create_apply_failures_.store(n); }
+    // For a test: while set, a snapshot's receiver installs nothing, so a replica it made for the snapshot stays empty
+    // behind the install's intent (k_volume_pending), and a restart finds it so. Process-wide, so it holds across a
+    // restart of HomeBlocks and from the moment one starts.
+    static void hold_snapshot_bootstrap_for_test(bool hold) { snapshot_bootstrap_held_.store(hold); }
+    static bool snapshot_bootstrap_held_for_test() { return snapshot_bootstrap_held_.load(); }
     void on_create_volume_commit(int64_t lsn, sisl::blob const& key, cintrusive< homestore::repl_req_ctx > const& ctx,
                                  bool replaying);
     // CRAFT: a CreateVolume entry about to commit here. Warns if this node may lack the space for the replica's data

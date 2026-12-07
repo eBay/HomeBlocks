@@ -1109,12 +1109,36 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
         LOGW("vol={} lsn={}: this member left the group already, no replica created here", vol_str, lsn);
         st = std::unexpected(std::errc::operation_in_progress);
     } else {
+        enum class gate { taken, published, busy } g;
         {
             auto lg = std::scoped_lock(vol_lock_);
-            // In flight like a create, on every member, with an entry of its own beside a create of the volume running
-            // here: until the replica is published, its group isn't one without a replica, a leadership won meanwhile
-            // stays here, and a create of the volume sent here answers operation_in_progress.
-            creating_vols_.insert(id);
+            // A snapshot made the replica since the check above, or is making it now (see craft_replica_creating_).
+            if (vol_map_.contains(id)) {
+                g = gate::published;
+            } else if (!craft_replica_creating_.insert(id).second) {
+                g = gate::busy;
+            } else {
+                g = gate::taken;
+                // In flight like a create, on every member, with an entry of its own beside a create of the volume
+                // running here: until the replica is published, its group isn't one without a replica, a leadership
+                // won meanwhile stays here, and a create of the volume sent here answers operation_in_progress.
+                creating_vols_.insert(id);
+            }
+        }
+        if (g != gate::taken) {
+            dec_ref();
+            if (g == gate::published) {
+                LOGI("vol={} lsn={}: its replica was created from a snapshot here, CreateVolume already applied",
+                     vol_str, lsn);
+                create_volume_ctx::complete(ctx, ok());
+            } else {
+                // The snapshot covers this entry: its replica, once published, is the one this would have made. If it
+                // fails, nuraft sends the snapshot again.
+                LOGW("vol={} lsn={}: its replica is being created from a snapshot here, CreateVolume makes none",
+                     vol_str, lsn);
+                create_volume_ctx::complete(ctx, std::unexpected(std::errc::operation_in_progress));
+            }
+            return;
         }
 #ifdef _PRERELEASE
         // Holds this apply before its local create: for a test, a CreateVolume that applies past its create's deadline.
@@ -1122,13 +1146,19 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
             std::this_thread::sleep_for(std::chrono::milliseconds{*ms});
         }
 #endif
-        st = create_craft_volume_local(std::move(*entry));
+        if (craft_create_apply_failures_.load() > 0 && craft_create_apply_failures_.fetch_sub(1) > 0) {
+            LOGI("vol={} lsn={}: failing the local create, for a test", vol_str, lsn);
+            st = std::unexpected(volume_error::INTERNAL_ERROR);
+        } else {
+            st = create_craft_volume_local(std::move(*entry));
+        }
         if (st) {
             if (auto const vol = get_volume(id)) { notify_craft_volume_created(*vol); }
         }
         {
             auto lg = std::scoped_lock(vol_lock_);
             creating_vols_.erase(creating_vols_.find(id));
+            craft_replica_creating_.erase(id);
         }
         // An election meanwhile was dropped, so leadership is checked again whatever the outcome, because each needs
         // its follow-up: failed, whether to hand leadership off; succeeded, the unfinished-login cleanup.
@@ -1176,7 +1206,16 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
     // In flight like a create (see on_create_volume_commit()): until the replica is published, its group isn't one
     // without a replica, and a create of the volume sent here waits.
     {
-        auto lg = std::scoped_lock(vol_lock_);
+        std::unique_lock lg{vol_lock_};
+        // A CreateVolume apply made the replica since the listener looked, or is making it now (see
+        // craft_replica_creating_): none made here. nuraft sends the object again, and the install goes into that one.
+        if (vol_map_.contains(id) || !craft_replica_creating_.insert(id).second) {
+            lg.unlock();
+            end_creation();
+            LOGW("vol={}: its replica is being created by its CreateVolume here, none created from the snapshot",
+                 boost::uuids::to_string(id));
+            return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+        }
         creating_vols_.insert(id);
     }
     // The install barrier goes up before the replica is published, and before its peers are served: until then it's
@@ -1189,6 +1228,7 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
     {
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.erase(creating_vols_.find(id));
+        craft_replica_creating_.erase(id);
     }
     // The group may have left while the replica was made. Its teardown (on_craft_group_left()) records itself, then
     // looks for the replica; this looks for that record once the replica is published. Whichever erases the record
