@@ -101,6 +101,7 @@ class ClusterRpc : public CraftGroupRpc {
 public:
     ClusterRpc(MockCluster& cluster, uint32_t self) : cluster_{cluster}, self_{self} {}
     std::vector< craft::peer_id_t > others() const override;
+    craft::peer_id_t leader() const override;
     async_result< std::vector< uint8_t > > call(craft::peer_id_t to, std::string_view verb,
                                                 std::vector< uint8_t > request) override;
 
@@ -136,7 +137,7 @@ public:
             m.proposer.leader = i == 0;
             m.proposer.leader_hint = test_member_id(0);
             if (over_wire)
-                m.fetcher = make_craft_peer_fetcher(std::make_unique< ClusterRpc >(*this, i), volume_id_t{});
+                m.fetcher = make_craft_peer_fetcher(std::make_unique< ClusterRpc >(*this, i), volume_id_t{}, k_page_size);
             else
                 m.fetcher = std::make_unique< ClusterFetcher >(*this, i);
             m.dev->set_raft_proposer(&m.proposer);
@@ -163,9 +164,11 @@ public:
     }
 
     Member& operator[](uint32_t i) { return members_[i]; }
-    bool fail_fetches{false};          // a pre-resolution broadcast gets no answer
-    bool fail_polls{false};            // a GetRSCommitLSN broadcast fails
+    bool fail_fetches{false};          // a slot fetch gets no answer
+    bool fail_polls{false};            // a GetRSCommitLSN broadcast fails (over a ClusterRpc: nobody answers)
     std::optional< uint32_t > garbled; // this member's replies over a ClusterRpc arrive truncated
+    // This member's fetch replies over a ClusterRpc report its journal reclaimed below the given dLSN.
+    std::optional< std::pair< uint32_t, int64_t > > reclaims;
     CraftReplDev& dev(uint32_t i) { return *members_[i].dev; }
 
     void down(uint32_t i) { members_[i].up = false; }
@@ -284,29 +287,56 @@ std::vector< craft::peer_id_t > ClusterRpc::others() const {
     return out;
 }
 
+craft::peer_id_t ClusterRpc::leader() const {
+    for (uint32_t j = 0; j < k_members; ++j)
+        if (j != self_ && cluster_[j].proposer.leader) return test_member_id(j);
+    return {};
+}
+
 async_result< std::vector< uint8_t > > ClusterRpc::call(craft::peer_id_t to, std::string_view verb,
                                                         std::vector< uint8_t > request) {
-    EXPECT_EQ(verb, craft::peer::k_get_rs_commit_lsn);
+    auto const unreachable = std::make_error_condition(std::errc::host_unreachable);
     for (uint32_t j = 0; j < k_members; ++j) {
         if (test_member_id(j) != to) continue;
         if (!cluster_[j].up) break;
-        auto r = co_await serve_get_rs_commit_lsn(cluster_.dev(j), volume_id_t{}, request);
+        result< std::vector< uint8_t > > r = std::unexpected(unreachable);
+        if (verb == craft::peer::k_get_rs_commit_lsn) {
+            if (cluster_.fail_polls) co_return std::unexpected(unreachable);
+            r = co_await serve_get_rs_commit_lsn(cluster_.dev(j), volume_id_t{}, request);
+        } else if (verb == craft::peer::k_fetch_data) {
+            if (cluster_.fail_fetches) co_return std::unexpected(unreachable);
+            auto reply = co_await serve_fetch_data(cluster_.dev(j), volume_id_t{}, request);
+            if (reply && cluster_.reclaims && cluster_.reclaims->first == j) {
+                (*reply)->result.reclaimed_below = cluster_.reclaims->second;
+                (*reply)->encoded = craft::peer::encode_fetch_data_rsp((*reply)->result);
+            }
+            if (reply)
+                r = (*reply)->bytes();
+            else
+                r = std::unexpected(reply.error());
+        } else {
+            ADD_FAILURE() << "unknown verb " << verb;
+        }
         if (r && cluster_.garbled == j) r->resize(1);
         co_return r;
     }
-    co_return std::unexpected(std::make_error_condition(std::errc::host_unreachable));
+    co_return std::unexpected(unreachable);
 }
 
-class CraftLoginClusterTest : public ::testing::Test {
+// Each test runs over the in-process fetcher and over the production fetcher on a ClusterRpc (the peer-plane codec).
+class CraftLoginClusterTest : public ::testing::TestWithParam< bool > {
 protected:
-    MockCluster cluster_;
+    MockCluster cluster_{GetParam()};
 };
+
+INSTANTIATE_TEST_SUITE_P(Transports, CraftLoginClusterTest, ::testing::Values(false, true),
+                         [](auto const& info) { return info.param ? std::string{"OverTheWire"} : std::string{"InProcess"}; });
 
 std::error_condition no_quorum() { return craft::make_error_condition(craft::craft_error::NO_QUORUM); }
 
 // The leader (0) is behind, member 1 has a hole, member 2 has only the head: the watermark is member 1's 5. The leader
 // fills 4 and 5 from member 1 before its Sync, and each follower's apply of that Sync fetches what it lacks.
-TEST_F(CraftLoginClusterTest, DivergentMembersConvergeOnTheWatermark) {
+TEST_P(CraftLoginClusterTest, DivergentMembersConvergeOnTheWatermark) {
     for (int64_t l : {0, 1, 2, 3})
         cluster_.write(0, l, /*lba=*/l);
     for (int64_t l : {0, 1, 3, 4, 5})
@@ -328,7 +358,7 @@ TEST_F(CraftLoginClusterTest, DivergentMembersConvergeOnTheWatermark) {
 }
 
 // No member holds 2 (its write never landed): a quorum lacks it, so it is Empty on all three. Member 1's 3 is live.
-TEST_F(CraftLoginClusterTest, ASlotNoMemberHoldsIsEmptyEverywhere) {
+TEST_P(CraftLoginClusterTest, ASlotNoMemberHoldsIsEmptyEverywhere) {
     for (auto i : {0u, 1u, 2u})
         for (int64_t l : {0, 1})
             cluster_.write(i, l, /*lba=*/l);
@@ -345,7 +375,7 @@ TEST_F(CraftLoginClusterTest, ASlotNoMemberHoldsIsEmptyEverywhere) {
 }
 
 // Two of three is a quorum: login succeeds without member 2, which catches up when RAFT replays the login's entries.
-TEST_F(CraftLoginClusterTest, LoginSucceedsWithOneMemberDown) {
+TEST_P(CraftLoginClusterTest, LoginSucceedsWithOneMemberDown) {
     for (int64_t l : {0, 1, 2, 3})
         cluster_.write(0, l, /*lba=*/l);
     for (int64_t l : {0, 1, 2, 3, 4})
@@ -368,7 +398,7 @@ TEST_F(CraftLoginClusterTest, LoginSucceedsWithOneMemberDown) {
 // The leader alone is no quorum: the poll fails, and the session stays. The poll fenced the leader itself, so it
 // proposes LoginAborted, and nothing else. (This mock commits it at once; a real group commits it once a quorum is
 // back, the trade-off resync.md Case 5 accepts.)
-TEST_F(CraftLoginClusterTest, LoginFailsNoQuorumWithTwoMembersDown) {
+TEST_P(CraftLoginClusterTest, LoginFailsNoQuorumWithTwoMembersDown) {
     for (auto i : {0u, 1u, 2u})
         cluster_.write(i, 0, /*lba=*/0);
     cluster_.down(1);
@@ -388,7 +418,7 @@ TEST_F(CraftLoginClusterTest, LoginFailsNoQuorumWithTwoMembersDown) {
 // Member 2 acked 4..6 for the old session but was down for the login, so the watermark (3) doesn't cover them. When
 // it comes back and applies the InternalLogin, it drops them: the new session's dLSN 4 is free for the client's next
 // write, here as everywhere.
-TEST_F(CraftLoginClusterTest, AMemberThatMissedTheLoginDropsItsStaleTail) {
+TEST_P(CraftLoginClusterTest, AMemberThatMissedTheLoginDropsItsStaleTail) {
     for (auto i : {0u, 1u})
         for (int64_t l : {0, 1, 2, 3})
             cluster_.write(i, l, /*lba=*/l);
@@ -412,7 +442,7 @@ TEST_F(CraftLoginClusterTest, AMemberThatMissedTheLoginDropsItsStaleTail) {
 
 // Back to back: the second login replaces the first at T + 1 = 2 and converges again, after the client wrote in the
 // first session on two members only.
-TEST_F(CraftLoginClusterTest, ASecondLoginConvergesAgain) {
+TEST_P(CraftLoginClusterTest, ASecondLoginConvergesAgain) {
     for (auto i : {0u, 1u, 2u})
         cluster_.write(i, 0, /*lba=*/0);
     auto first = cluster_.login(0, /*client_token=*/42);
@@ -432,7 +462,7 @@ TEST_F(CraftLoginClusterTest, ASecondLoginConvergesAgain) {
 
 // A login that gives up after its poll (here: no member answers its pre-resolution fetch) commits LoginAborted: every
 // member lifts the fence, and the old session writes again. The next login goes above the aborted term and converges.
-TEST_F(CraftLoginClusterTest, AnAbortedLoginLiftsTheFenceEverywhere) {
+TEST_P(CraftLoginClusterTest, AnAbortedLoginLiftsTheFenceEverywhere) {
     for (int64_t l : {0, 1})
         cluster_.write(0, l, /*lba=*/l);
     for (auto i : {1u, 2u})
@@ -459,7 +489,7 @@ TEST_F(CraftLoginClusterTest, AnAbortedLoginLiftsTheFenceEverywhere) {
 
 // The leader fences every member for a login, then "crashes" before committing anything. The old session is refused
 // everywhere until the new leader, once elected, finds the fence above the session and commits LoginAborted for it.
-TEST_F(CraftLoginClusterTest, ANewLeaderEndsALoginTheOldOneLeftUnfinished) {
+TEST_P(CraftLoginClusterTest, ANewLeaderEndsALoginTheOldOneLeftUnfinished) {
     for (auto i : {0u, 1u, 2u})
         cluster_.write(i, 0, /*lba=*/0);
     for (auto i : {0u, 1u, 2u})
@@ -484,7 +514,7 @@ TEST_F(CraftLoginClusterTest, ANewLeaderEndsALoginTheOldOneLeftUnfinished) {
 
 // Two interrupted logins left the members fenced at different terms ({1, 2, 1}). The new leader aborts every one of
 // them, not only the highest: an abort lowers only its own term's fence.
-TEST_F(CraftLoginClusterTest, ANewLeaderEndsEveryUnfinishedLogin) {
+TEST_P(CraftLoginClusterTest, ANewLeaderEndsEveryUnfinishedLogin) {
     for (auto i : {0u, 1u, 2u})
         cluster_.write(i, 0, /*lba=*/0);
     for (auto [i, fence] : {std::pair{0u, 1u}, std::pair{1u, 2u}, std::pair{2u, 1u}})
@@ -502,7 +532,10 @@ TEST_F(CraftLoginClusterTest, ANewLeaderEndsEveryUnfinishedLogin) {
 }
 
 // The new leader's cleanup can't poll at first: it stays pending, and HomeBlocks' timer retries it until it succeeds.
-TEST_F(CraftLoginClusterTest, ANewLeadersCleanupIsRetriedUntilItSucceeds) {
+TEST_P(CraftLoginClusterTest, ANewLeadersCleanupIsRetriedUntilItSucceeds) {
+    // A failed poll is the in-process fetcher's: over the wire, a poll nobody answers is a poll with no replies, as for
+    // members that are down (ACleanupLooksAgainForAMemberThatDidntReply).
+    if (GetParam()) GTEST_SKIP() << "a poll over the wire doesn't fail as a whole";
     for (auto i : {0u, 1u, 2u})
         ASSERT_TRUE(
             homeblocks::detail::sync_get(cluster_.dev(i).get_rs_commit_lsn(/*term=*/1, /*is_login=*/true)).has_value());
@@ -521,7 +554,7 @@ TEST_F(CraftLoginClusterTest, ANewLeadersCleanupIsRetriedUntilItSucceeds) {
 
 // A member that misses the cleanup's poll may be fenced at a term no reply showed: the cleanup stays pending, and once
 // the member is back the retry finds and ends that fence too.
-TEST_F(CraftLoginClusterTest, ACleanupLooksAgainForAMemberThatDidntReply) {
+TEST_P(CraftLoginClusterTest, ACleanupLooksAgainForAMemberThatDidntReply) {
     for (auto [i, fence] : {std::pair{0u, 1u}, std::pair{1u, 1u}, std::pair{2u, 2u}})
         ASSERT_TRUE(
             homeblocks::detail::sync_get(cluster_.dev(i).get_rs_commit_lsn(fence, /*is_login=*/true)).has_value());
@@ -544,7 +577,7 @@ TEST_F(CraftLoginClusterTest, ACleanupLooksAgainForAMemberThatDidntReply) {
 }
 
 // A follower answers with a redirect to the leader.
-TEST_F(CraftLoginClusterTest, LoginOnAFollowerRedirects) {
+TEST_P(CraftLoginClusterTest, LoginOnAFollowerRedirects) {
     auto r = cluster_.login(1, /*client_token=*/42);
 
     ASSERT_TRUE(r.has_value()) << r.error().message();
@@ -665,18 +698,167 @@ TEST_F(CraftPeerWireTest, AResponderRefusesAnUndecodableRequest) {
     EXPECT_EQ(r.error(), std::make_error_condition(std::errc::bad_message));
 }
 
-TEST_F(CraftPeerWireTest, TheSlotFetchesAreNotSupported) {
-    auto const error_of = [](auto task) {
-        auto const r = homeblocks::detail::sync_get(std::move(task));
-        return r ? std::error_condition{} : r.error();
-    };
-    auto const not_supported = std::make_error_condition(std::errc::not_supported);
-    auto& f = fetcher(0);
+// Slots one reply can't carry (more than k_fetch_max_slots) come in several replies; fetch_range returns one at a time
+// and its `next` says where the next one starts.
+TEST_F(CraftPeerWireTest, ARangeFetchEndsEachReplyWithItsContinuation) {
+    int64_t const n = craft::wire::k_fetch_max_slots + 100;
+    for (int64_t l = 0; l < n; ++l)
+        cluster_.write(1, l, /*lba=*/l);
 
-    EXPECT_EQ(error_of(f.get_rs_commit_lsn(0, false)), not_supported);
-    EXPECT_EQ(error_of(f.fetch_data({0}, 0)), not_supported);
-    EXPECT_EQ(error_of(f.fetch_from_quorum({0}, 0)), not_supported);
-    EXPECT_EQ(error_of(f.fetch_range({{0, 0}}, 0, 0)), not_supported);
+    auto first = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, n - 1}}, 0, 0));
+    ASSERT_TRUE(first.has_value()) << first.error().message();
+    ASSERT_EQ(first->slots.size(), size_t{craft::wire::k_fetch_max_slots});
+    EXPECT_EQ(first->next, int64_t{craft::wire::k_fetch_max_slots});
+    for (size_t i = 0; i < first->slots.size(); ++i) {
+        auto const& slot = first->slots[i];
+        EXPECT_EQ(slot.lsn, static_cast< int64_t >(i));
+        EXPECT_TRUE(slot.all_zeros);
+        EXPECT_EQ(slot.lba_off_bytes, i * k_page_size) << "lsn " << i;
+        EXPECT_EQ(slot.len_bytes, k_page_size);
+    }
+
+    auto rest = homeblocks::detail::sync_get(fetcher(0).fetch_range({{first->next, n - 1}}, 0, 0));
+    ASSERT_TRUE(rest.has_value()) << rest.error().message();
+    EXPECT_EQ(rest->slots.size(), size_t{100});
+    EXPECT_EQ(rest->next, -1);
+    EXPECT_EQ(rest->slots.back().lsn, n - 1);
+}
+
+// A request with more ranges than one message carries is sent in part; the reply continues at the first range not
+// sent, not at "done".
+TEST_F(CraftPeerWireTest, ARangeFetchContinuesAtTheRangesItDidntSend) {
+    std::vector< LsnRange > ranges;
+    for (int64_t i = 0; i <= int64_t{craft::wire::k_fetch_max_ranges}; ++i)
+        ranges.emplace_back(2 * i, 2 * i);
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range(ranges, 0, 0));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_TRUE(r->slots.empty());
+    EXPECT_EQ(r->next, ranges[craft::wire::k_fetch_max_ranges].first);
+}
+
+// A single-member fetch asks the RAFT leader first: it holds every slot at or below the watermarks it proposed.
+TEST_F(CraftPeerWireTest, ARangeFetchAsksTheLeaderFirst) {
+    cluster_.write(2, 0, /*lba=*/7);
+    cluster_.elect(2);
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->slots.size(), size_t{1});
+    EXPECT_EQ(r->slots[0].lba_off_bytes, 7u * k_page_size);
+}
+
+// A member that doesn't answer is skipped: the next one serves the request.
+TEST_F(CraftPeerWireTest, ARangeFetchFallsBackToAnotherMember) {
+    cluster_.write(2, 0, /*lba=*/7);
+    cluster_.down(1);
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->slots.size(), size_t{1});
+    EXPECT_EQ(r->slots[0].lba_off_bytes, 7u * k_page_size);
+}
+
+// A broadcast gets every member's whole answer, however many replies it takes; a member that is down is left out, and
+// one that holds nothing answers with nothing.
+TEST_F(CraftPeerWireTest, AQuorumFetchCollectsEachMembersWholeAnswer) {
+    int64_t const n = craft::wire::k_fetch_max_slots + 100;
+    std::vector< int64_t > lsns;
+    for (int64_t l = 0; l < n; ++l) {
+        cluster_.write(1, l, /*lba=*/l);
+        lsns.push_back(l);
+    }
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_from_quorum(lsns, 0));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->size(), size_t{2});
+    std::map< craft::peer_id_t, size_t > held;
+    for (auto const& reply : *r)
+        held[reply.member] = reply.slots.size();
+    EXPECT_EQ(held.at(test_member_id(1)), static_cast< size_t >(n));
+    EXPECT_EQ(held.at(test_member_id(2)), size_t{0});
+
+    cluster_.down(2);
+    auto one = homeblocks::detail::sync_get(fetcher(0).fetch_from_quorum({0}, 0));
+    ASSERT_TRUE(one.has_value());
+    EXPECT_EQ(one->size(), size_t{1});
+}
+
+// A member that reclaimed part of the request isn't counted: its omissions there aren't "not held".
+TEST_F(CraftPeerWireTest, AQuorumFetchLeavesOutAMemberThatReclaimed) {
+    cluster_.reclaims = {{1, 0}};
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_from_quorum({0, 1}, 0));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->size(), size_t{1});
+    EXPECT_EQ(r->front().member, test_member_id(2));
+}
+
+// Until payload transfer, a data slot has no bytes to serve. It ends the reply rather than being left out of it, which
+// would read as "not held here": a reply starting at it is refused, and the member isn't counted in a broadcast.
+TEST_F(CraftPeerWireTest, ADataSlotWithoutItsPayloadIsNotReportedAbsent) {
+    cluster_.write(1, 0, /*lba=*/0);
+    std::vector< uint8_t > bytes(k_page_size, 0xab);
+    auto w = homeblocks::detail::sync_get(cluster_.dev(1).write(
+        craft::client_hdr{0, -1, -1}, 1, /*addr=*/k_page_size, k_page_size,
+        sisl::sg_list{.size = bytes.size(), .iovs = {iovec{bytes.data(), bytes.size()}}}));
+    ASSERT_TRUE(w.has_value()) << w.error().message();
+
+    auto const ended = homeblocks::detail::sync_get(serve_fetch_data(
+        cluster_.dev(1), volume_id_t{},
+        craft::peer::encode_fetch_data_req(craft::peer_ctx{}, {{0, 1}}, /*max_bytes=*/0)));
+    ASSERT_TRUE(ended.has_value()) << ended.error().message();
+    ASSERT_EQ((*ended)->result.slots.size(), size_t{1});
+    EXPECT_EQ((*ended)->result.next, 1);
+
+    auto const refused = homeblocks::detail::sync_get(serve_fetch_data(
+        cluster_.dev(1), volume_id_t{},
+        craft::peer::encode_fetch_data_req(craft::peer_ctx{}, {{1, 1}}, /*max_bytes=*/0)));
+    ASSERT_FALSE(refused.has_value());
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_from_quorum({0, 1}, 0));
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->size(), size_t{1});
+    EXPECT_EQ(r->front().member, test_member_id(2));
+}
+
+TEST_F(CraftPeerWireTest, AResponderRefusesAnotherPartitionsFetch) {
+    auto const request = craft::peer::encode_fetch_data_req(craft::peer_ctx{.partition_id = test_member_id(7)},
+                                                            {{0, 0}}, /*max_bytes=*/0);
+
+    auto r = homeblocks::detail::sync_get(serve_fetch_data(cluster_.dev(1), volume_id_t{}, request));
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::invalid_argument));
+}
+
+// A reply that doesn't decode is refused whole, and the fetch moves on to another member.
+TEST_F(CraftPeerWireTest, AnUndecodableFetchReplyIsNotUsed) {
+    cluster_.write(1, 0, /*lba=*/3);
+    cluster_.write(2, 0, /*lba=*/5);
+    cluster_.garbled = 1;
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->slots.size(), size_t{1});
+    EXPECT_EQ(r->slots[0].lba_off_bytes, 5u * k_page_size);
+}
+
+// The single-member poll answers with the first member that replies.
+TEST_F(CraftPeerWireTest, ASingleMemberPollAnswers) {
+    cluster_.write(1, 0, /*lba=*/0);
+    cluster_.down(2);
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).get_rs_commit_lsn(0, /*is_login=*/false));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(r->lsns.last_append_lsn, 0);
 }
 
 } // namespace

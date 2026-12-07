@@ -92,6 +92,9 @@ struct JournalSlot {
     lba_t lba_off_bytes{0};
     lba_count_t len_bytes{0};
     sisl::sg_list data{};
+    // The owning reference to `data`'s bytes, when the producer has one: a slot fetched from a peer points `data` into
+    // it, since the reply it was decoded from is gone by the time the slot is installed.
+    std::shared_ptr< std::vector< uint8_t > > owned_data{};
     homestore::multi_blk_id blkid{};          // block reference (empty for all_zeros slots)
     std::vector< homestore::csum_t > csums{}; // one per LBA in range; empty for all_zeros
 };
@@ -755,13 +758,15 @@ public:
     // k_fetch_range_max_scan dLSNs are examined per call, so a huge sparse range is also served in pieces. Slots at or
     // below the journal reclaim point are skipped and reported through reclaimed_below, rather than failing the whole
     // request as fetch_data does, because a catch-up can't use them anyway and still wants the rest of its request
-    // (fetch_data's caller, a leader's resolution, must not read a reclaimed slot as not held).
-    async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes);
+    // (fetch_data's caller, a leader's resolution, must not read a reclaimed slot as not held). At most max_slots slots
+    // are returned, because a reply on the peer wire carries at most craft::wire::k_fetch_max_slots descriptors.
+    async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
+                                                 size_t max_slots = std::numeric_limits< size_t >::max());
     static constexpr int64_t k_fetch_range_max_scan = 65536;
 
 private:
     // fetch_range()'s scan; fetch_range() fails it if the partition faulted meanwhile.
-    async_result< FetchRangeResult > scan_range(std::vector< LsnRange > ranges, uint64_t max_bytes);
+    async_result< FetchRangeResult > scan_range(std::vector< LsnRange > ranges, uint64_t max_bytes, size_t max_slots);
 
 public:
     // Reconstructs the journal-tail overlay from the journal after a restart (a fresh instance's

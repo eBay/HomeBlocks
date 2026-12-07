@@ -401,7 +401,14 @@ async_result< std::vector< uint8_t > > answer_peer_poll(std::weak_ptr< volume > 
     co_return co_await serve_peer_poll(vol, std::span{request.cbytes(), request.size()});
 }
 
-void refuse_peer_poll(boost::intrusive_ptr< sisl::GenericRpcData > const& rpc, std::string const& why) {
+async_result< shared< PeerFetchReply > > answer_peer_fetch(std::weak_ptr< volume > const& weak,
+                                                           sisl::io_blob const& request) {
+    auto const vol = weak.lock();
+    if (!vol) co_return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+    co_return co_await serve_peer_fetch(vol, std::span{request.cbytes(), request.size()});
+}
+
+void refuse_peer_request(boost::intrusive_ptr< sisl::GenericRpcData > const& rpc, std::string const& why) {
     grpc::Status status{grpc::StatusCode::UNAVAILABLE, why};
     rpc->set_status(status);
     rpc->send_response();
@@ -411,7 +418,7 @@ sisl::async::task< void > respond_to_peer_poll(std::weak_ptr< volume > weak,
                                                boost::intrusive_ptr< sisl::GenericRpcData > rpc) {
     auto reply = co_await answer_peer_poll(weak, rpc->request_blob());
     if (!reply) {
-        refuse_peer_poll(rpc, reply.error().message());
+        refuse_peer_request(rpc, reply.error().message());
         co_return;
     }
     // Sent from the buffer in place, so it lives until gRPC is done with it.
@@ -419,6 +426,30 @@ sisl::async::task< void > respond_to_peer_poll(std::weak_ptr< volume > weak,
     rpc->set_comp_cb([bytes](boost::intrusive_ptr< sisl::GenericRpcData >&) {});
     rpc->send_response(
         sisl::io_blob_list_t{sisl::io_blob{bytes->data(), static_cast< uint32_t >(bytes->size()), false}});
+}
+
+sisl::async::task< void > respond_to_peer_fetch(std::weak_ptr< volume > weak,
+                                                boost::intrusive_ptr< sisl::GenericRpcData > rpc) {
+    auto reply = co_await answer_peer_fetch(weak, rpc->request_blob());
+    if (!reply) {
+        refuse_peer_request(rpc, reply.error().message());
+        co_return;
+    }
+    // Sent in place from the reply, which references the slots' bytes: both live until gRPC is done with them.
+    auto const held = *reply;
+    rpc->set_comp_cb([held](boost::intrusive_ptr< sisl::GenericRpcData >&) {});
+    rpc->send_response(held->blobs());
+}
+
+// Registers `verb` on rd's data RPC, answered on a worker reactor by `respond`.
+template < typename Respond >
+bool serve_peer_verb(homestore::repl_dev& rd, std::weak_ptr< volume > weak, std::string_view verb, Respond respond) {
+    auto const answer = [weak = std::move(weak), respond](boost::intrusive_ptr< sisl::GenericRpcData >& rpc) {
+        if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                    [weak, rpc, respond] { detail::detach(respond(weak, rpc)); }) == 0)
+            refuse_peer_request(rpc, "no worker reactor");
+    };
+    return rd.add_data_rpc_service(std::string{verb}, answer);
 }
 } // namespace
 
@@ -436,19 +467,17 @@ shared< CraftReplDev > volume::make_craft_dev(shared< homestore::home_log_store 
     dev->set_checkpoint_trigger(make_homestore_checkpoint_trigger_fn());
     dev->set_peer_fetch_timeout_ms(HB_DYNAMIC_CONFIG(peer_fetch_timeout_ms));
     dev->set_checkpoint_lsn_interval(HB_DYNAMIC_CONFIG(sync_rs_commit_lsn_interval));
-    dev->adopt_peer_fetcher(make_craft_peer_fetcher(make_homestore_group_rpc(rd_, my_id), id()));
+    dev->adopt_peer_fetcher(make_craft_peer_fetcher(make_homestore_group_rpc(rd_, my_id), id(), lba_size));
     return dev;
 }
 
 void volume::serve_craft_peers() {
-    // A peer's poll arrives on a gRPC thread, and its answer may persist a login fence.
-    auto const answer = [weak = weak_from_this()](boost::intrusive_ptr< sisl::GenericRpcData >& rpc) {
-        if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
-                                    [weak, rpc] { detail::detach(respond_to_peer_poll(weak, rpc)); }) == 0)
-            refuse_peer_poll(rpc, "no worker reactor");
-    };
-    if (!rd_->add_data_rpc_service(std::string{craft::peer::k_get_rs_commit_lsn}, answer))
+    // A peer's request arrives on a gRPC thread; its answer may persist a login fence (a poll) or read the journal (a
+    // fetch), so it runs on a worker reactor.
+    if (!serve_peer_verb(*rd_, weak_from_this(), craft::peer::k_get_rs_commit_lsn, respond_to_peer_poll))
         LOGW("CRAFT volume: {} uuid: {}: its group already serves peer polls", vol_info_->name, id_str());
+    if (!serve_peer_verb(*rd_, weak_from_this(), craft::peer::k_fetch_data, respond_to_peer_fetch))
+        LOGW("CRAFT volume: {} uuid: {}: its group already serves peer fetches", vol_info_->name, id_str());
 }
 
 // Runs once, by the removal that claimed it (try_start_destroy).

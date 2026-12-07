@@ -126,6 +126,13 @@ async_result< std::vector< uint8_t > > serve_peer_poll(volume_handle const& vol,
     co_return co_await serve_get_rs_commit_lsn(*vol->craft_dev(), vol->id(), request);
 }
 
+async_result< shared< PeerFetchReply > > serve_peer_fetch(volume_handle const& vol, std::span< uint8_t const > request) {
+    if (!vol) co_return no_craft_backend();
+    vol_io_guard const guard{vol};
+    if (auto const err = craft_unavailable(vol, "peer fetch")) co_return std::unexpected(*err);
+    co_return co_await serve_fetch_data(*vol->craft_dev(), vol->id(), request);
+}
+
 async_status logout(volume_handle const& vol, craft::client_hdr hdr) {
     if (!vol) co_return no_craft_backend();
     vol_io_guard const guard{vol};
