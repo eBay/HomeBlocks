@@ -1269,9 +1269,9 @@ TEST_F(CraftCommitTest, TruncateRemovesOverlayEntriesAboveLsn) {
     EXPECT_EQ(dev_->overlay_lsn_for(1), -1); // pruned: 5 > truncation point 4, rolled back
 }
 
-// truncate() runs the login's sequence: dropping an LBA's newest overlay entry re-publishes the older write at or below
-// the truncation point, which a read would otherwise skip for the index's value.
-TEST_F(CraftCommitTest, TruncateRepublishesTheWriteItUncovered) {
+// Dropping an LBA's newest overlay version leaves the older write at or below the truncation point readable, rather
+// than falling through to the index's value.
+TEST_F(CraftCommitTest, TruncateKeepsTheWriteItUncoveredReadable) {
     ASSERT_TRUE(do_write_data(0, /* dlsn = */ 0, /* lba = */ 0, /* nlbas = */ 1).has_value());
     ASSERT_TRUE(do_write_data(0, /* dlsn = */ 1, /* lba = */ 0, /* nlbas = */ 1).has_value());
     ASSERT_EQ(dev_->overlay_lsn_for(0), 1);

@@ -1337,22 +1337,6 @@ TEST_F(CraftLoginTest, ALoginKeepsTheOlderWriteBelowItsWatermarkReadable) {
     EXPECT_EQ(dev_->term(), 1u);
 }
 
-// The same login, but the journal read of slot 3 fails while it re-publishes: the overlay can't be trusted to hold an
-// LBA's surviving write, so the partition faults and the session isn't started.
-TEST_F(CraftLoginTest, ALoginWhoseRepublishFailsFaultsThePartition) {
-    for (int64_t dlsn : {0, 3, 5}) {
-        auto w = homeblocks::detail::sync_get(
-            dev_->write(craft::client_hdr{0, -1, -1}, dlsn, /*addr=*/0, k_page_size, sisl::sg_list{}));
-        ASSERT_TRUE(w.has_value());
-    }
-    journal_->fail_on_read = 3;
-
-    commit_login(/*term=*/1, /*rs_commit_lsn=*/4);
-
-    EXPECT_TRUE(dev_->is_faulted());
-    EXPECT_EQ(dev_->term(), 0u);
-}
-
 // ── the write drain ───────────────────────────────────────────────────────────
 
 // The leader's resolution and a login's apply both wait for the same write; when it lands, both go on. The login

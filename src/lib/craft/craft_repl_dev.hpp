@@ -725,8 +725,8 @@ public:
     async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t term, bool is_login);
 
     // Drops every slot above lsn: clamps last_append_lsn and the Sync baselines, clears the missing and Empty marks
-    // above lsn and prunes the overlay above it, then waits for writes in flight, frees the dropped slots' blocks and
-    // re-publishes an older surviving write for an LBA whose newest entry it dropped. commit_lsn is not changed, and an
+    // above lsn and prunes the overlay versions above it (an LBA's older version at or below lsn stays readable), then
+    // waits for writes in flight and frees the dropped slots' blocks. commit_lsn is not changed, and an
     // lsn below a slot already indexed fails with invalid_argument, changing nothing. The journal records stay, as
     // HomeStore's rollback assumes in-order appends: nothing reads past last_append_lsn, and a new write to the dLSN
     // replaces the record. Recovery (S8) must skip them using every login's (term, rs_commit_lsn), as rpcs.md #10
@@ -1449,7 +1449,6 @@ private:
         // Slots whose blocks the apply frees. SyncRSCommitLSN: held slots its verdicts voided. InternalLogin: journaled
         // slots its truncation dropped.
         std::vector< int64_t > to_free{};
-        bool republish{false}; // InternalLogin: its truncation dropped overlay entries
         // InternalLogin: its new term. SyncRSCommitLSN: the session it was proposed in.
         uint64_t term{0};
         uint64_t login_term{0}; // SyncRSCommitLSN: the login attempt's term, for a login's Sync (decided at commit)
@@ -1575,28 +1574,24 @@ private:
     // Both halves back to back, for tests that apply a Sync without the queue.
     async_status apply_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint64_t client_token,
                                           std::vector< int64_t > empty_slots);
-    // What truncate_tail_locked() dropped: the journaled slots, whose blocks the caller frees, and whether overlay
-    // entries went with them (an older write to one of their LBAs may then need re-publishing).
+    // What truncate_tail_locked() dropped: the journaled slots, whose blocks the caller frees.
     struct TailTruncation {
         std::vector< int64_t > slots;
-        bool overlay_dropped{false};
     };
     // truncate()'s state change, under state_mu_: InternalLogin's at its commit, so it lands in log order before a
     // later Sync's install. Also marks writes in flight above lsn in truncated_in_flight_. Fails with
     // invalid_argument, changing nothing, below a slot already indexed or being indexed. Install cleanup may bypass
     // this guard only while the install barrier is up, to repeat a truncation after a failed completion save.
     result< TailTruncation > truncate_tail_locked(int64_t lsn, bool install_cleanup = false);
-    // truncate()'s I/O, after truncate_tail_locked(): waits for writes in flight, frees the dropped slots (to_free),
-    // and re-publishes the overlay if entries were dropped from it (republish). If that fails it faults the partition
-    // and returns INTERNAL_ERROR. `who` prefixes its logs.
-    async_status finish_tail_truncation(std::vector< int64_t > const& to_free, bool republish, std::string_view who);
+    // truncate()'s I/O, after truncate_tail_locked(): waits for writes in flight and frees the dropped slots (to_free).
+    // `who` prefixes its logs.
+    async_status finish_tail_truncation(std::vector< int64_t > const& to_free, std::string_view who);
     // Frees each slot's blocks; a failure is logged, and the blocks leak.
     sisl::async::task< void > free_slots(std::vector< int64_t > const& lsns, std::string_view who);
     // InternalLogin's apply, run by the apply queue: makes the new session durable, then finish_tail_truncation() for
-    // what its commit dropped (to_free, republish), then admits the session. STALE_TERM if the entry's term isn't
-    // newer, and it was ignored.
-    async_status apply_internal_login(uint64_t client_token, uint64_t term, std::vector< int64_t > const& to_free,
-                                      bool republish);
+    // what its commit dropped (to_free), then admits the session. STALE_TERM if the entry's term isn't newer, and it
+    // was ignored.
+    async_status apply_internal_login(uint64_t client_token, uint64_t term, std::vector< int64_t > const& to_free);
 
     // Advance commit_lsn toward upto_lsn by applying each committable slot to the index (internal
     // helper; never a wire op -- there is no standalone commit verb on the CRAFT wire). Stalls

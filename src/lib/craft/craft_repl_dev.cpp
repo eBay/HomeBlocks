@@ -1232,10 +1232,8 @@ result< CraftReplDev::TailTruncation > CraftReplDev::truncate_tail_locked(int64_
     std::lock_guard lk{overlay_mu_};
     for (auto it = overlay_.begin(); it != overlay_.end();) {
         auto& versions = it->second;
-        for (auto v = versions.upper_bound(lsn); v != versions.end();) {
+        for (auto v = versions.upper_bound(lsn); v != versions.end();)
             v = drop_overlay_version_locked(versions, v);
-            dropped.overlay_dropped = true;
-        }
         it = versions.empty() ? overlay_.erase(it) : std::next(it);
     }
     return dropped;
@@ -1249,25 +1247,14 @@ async_status CraftReplDev::truncate(int64_t lsn) {
         if (!r) co_return std::unexpected(r.error());
         dropped = std::move(*r);
     }
-    auto r = co_await finish_tail_truncation(dropped.slots, dropped.overlay_dropped, "truncate");
+    auto r = co_await finish_tail_truncation(dropped.slots, "truncate");
     co_return r;
 }
 
-async_status CraftReplDev::finish_tail_truncation(std::vector< int64_t > const& to_free, bool republish,
-                                                  std::string_view who) {
+async_status CraftReplDev::finish_tail_truncation(std::vector< int64_t > const& to_free, std::string_view who) {
     // A write caught in flight above the truncation point discards itself as it lands.
     co_await drain_writes();
     co_await free_slots(to_free, who);
-    if (republish) {
-        // The truncation dropped the newest overlay entry of each LBA it touched; an older write to one, at or below
-        // the truncation point and not yet indexed, must be readable again. No commit run may retire entries meanwhile.
-        auto const commit_lock = co_await commit_mu_.lock();
-        if (auto r = co_await rebuild_overlay(); !r) {
-            LOGE("{}: re-publishing the overlay failed: {} -- faulting the partition", who, r.error().message());
-            fault();
-            co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
-        }
-    }
     co_return ok();
 }
 
@@ -3827,8 +3814,8 @@ async_result< FetchRangeResult > CraftReplDev::scan_range(std::vector< LsnRange 
 // (CraftJournalBackend::commit_data()). A record a committed login dropped isn't live: the login's truncation is
 // logical, so the record stays in the log, but its blocks were freed and may belong to someone else by now. It reads as
 // missing, as before the restart, until a write or catch-up replaces it. Walks (commit_lsn, last_append_lsn], skipping
-// missing/ Empty-verdicted lsns (nothing to read for those), and applies the exact same highest-dLSN-wins rule
-// write()'s own post-flight update uses via the shared populate_overlay() helper. Missing lsns are skipped, not a stop
+// missing/ Empty-verdicted lsns (nothing to read for those), and adds each slot's version of its LBAs to the overlay
+// through populate_overlay(), as write()'s post-flight update does. Missing lsns are skipped, not a stop
 // condition (unlike commit_impl(), which must stall at the first gap since it advances a CONTIGUOUS prefix): a hole
 // only means that ONE lsn's entry isn't locally present; later lsns in the same range can still hold real,
 // out-of-order-appended entries that must not be skipped too.
@@ -4088,7 +4075,6 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                     // truncated tail instead of being undone by it. The blocks are freed at apply.
                     if (auto dropped = truncate_tail_locked(entry.rs_commit_lsn); dropped) {
                         entry.to_free = std::move(dropped->slots);
-                        entry.republish = dropped->overlay_dropped;
                         // The old session can't write while the login waits for its turn; the login applies in order.
                         login_fence_term_ = entry.term;
                         // Its own poll's fence, on a member it reached, is now satisfied; one it missed takes it here.
@@ -4261,7 +4247,7 @@ async_status CraftReplDev::apply_one(PendingApply const& entry) {
     case CraftEntryType::InternalLogin:
         // Its fence and truncation were made at commit. An ignored login fails STALE_TERM, which tells its proposer
         // that it lost the term.
-        co_return co_await apply_internal_login(entry.client_token, entry.term, entry.to_free, entry.republish);
+        co_return co_await apply_internal_login(entry.client_token, entry.term, entry.to_free);
     case CraftEntryType::InternalLogout:
         // Its effects were made at commit; applied, the image records them (logged_out_term, the cleared token).
         co_return ok();
@@ -6162,7 +6148,7 @@ sisl::async::task< void > CraftReplDev::stop_catch_up() {
 // would admit one at this term that every other replica ignores.
 
 async_status CraftReplDev::apply_internal_login(uint64_t client_token, uint64_t term,
-                                                std::vector< int64_t > const& to_free, bool republish) {
+                                                std::vector< int64_t > const& to_free) {
     {
         std::lock_guard lk{state_mu_};
         if (term <= state_.term) {
@@ -6184,7 +6170,7 @@ async_status CraftReplDev::apply_internal_login(uint64_t client_token, uint64_t 
     }
     // The old session's writes still in flight land first: one above the watermark discards itself, one at or below it
     // is kept unacked.
-    if (auto r = co_await finish_tail_truncation(to_free, republish, "apply_internal_login"); !r)
+    if (auto r = co_await finish_tail_truncation(to_free, "apply_internal_login"); !r)
         co_return std::unexpected(r.error());
     std::lock_guard lk{state_mu_};
     // Still newer: the session changes only here, one entry at a time, and at restore before the queue runs.
@@ -6599,7 +6585,7 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         empty_lsns_.insert(own_empty_lsns.begin(), own_empty_lsns.end());
         durable_.empty_lsns.insert(own_empty_lsns.begin(), own_empty_lsns.end());
     }
-    if (auto r = detail::sync_get(finish_tail_truncation(dropped.slots, dropped.overlay_dropped, "truncate")); !r)
+    if (auto r = detail::sync_get(finish_tail_truncation(dropped.slots, "truncate")); !r)
         return std::unexpected(r.error());
     if (!control_only) release_snapshot_frees();
     int64_t commit, last_append, gate;
