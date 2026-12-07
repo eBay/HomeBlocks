@@ -3084,6 +3084,7 @@ TEST(CraftRetainEntries, KeysRoundTripAndRejectOtherFormats) {
     EXPECT_TRUE(at(-1)) << "no data yet";
     EXPECT_FALSE(at(-2)) << "a watermark below -1";
     EXPECT_FALSE(at(std::numeric_limits< int64_t >::min()));
+    EXPECT_FALSE(at(std::numeric_limits< int64_t >::max())) << "the reserved install-in-progress sentinel";
 }
 
 // v5 carries the RetainFrom pins, after the pending entries.

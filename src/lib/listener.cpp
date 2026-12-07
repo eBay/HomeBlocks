@@ -854,6 +854,11 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                      group, lsn, meta.total_lbas, meta.lba_size);
                 return; // asked again
             }
+            if (def->id != group_id_) {
+                LOGE("group={}: refusing the snapshot at raft lsn {}: its volume definition names group {}", group, lsn,
+                     boost::uuids::to_string(def->id));
+                return; // asked again
+            }
             if (auto const v = hb_->get_volume(group_id_);
                 v && !fits((*v)->info()->size_bytes, (*v)->info()->page_size)) {
                 LOGE("group={}: refusing the snapshot at raft lsn {}: {} LBAs of {} bytes don't match the replica here",

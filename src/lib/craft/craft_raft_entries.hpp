@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -454,8 +455,10 @@ inline std::optional< RetainFromEntry > parse_retain_from(sisl::blob const& key)
     if (key.size() != sizeof(RetainFromPayload)) { return std::nullopt; }
     RetainFromPayload p;
     std::memcpy(&p, key.cbytes(), sizeof(p));
-    // W >= -1, as the other entries' watermarks: the pin is measured from the journal's tail by subtracting it.
-    if (p.version != RetainFromPayload::VERSION || p.w < -1) { return std::nullopt; }
+    // W is a valid watermark: the pin is measured from the journal's tail by subtracting it, and INT64_MAX is reserved.
+    if (p.version != RetainFromPayload::VERSION || p.w < -1 || p.w == std::numeric_limits< int64_t >::max()) {
+        return std::nullopt;
+    }
     return RetainFromEntry{p.raft_idx, p.digest, p.w};
 }
 inline std::optional< ReleaseRetainEntry > parse_release_retain(sisl::blob const& key) {
