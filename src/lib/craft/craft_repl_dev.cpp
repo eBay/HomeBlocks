@@ -27,6 +27,7 @@
 #include <homestore/checkpoint/cp_mgr.hpp>  // cp_mgr(), CPManager::trigger_cp_flush()
 #include <thread>                           // snapshot install: the barrier drain polls
 #include <homestore/logstore/log_store.hpp> // home_log_store, logstore_seq_num_t, log_write_comp_cb_t
+#include <homestore/logstore_service.hpp>   // logstore_service().flush_reactor()
 #include <iomgr/iomgr.hpp>                  // iomanager singleton, reactor_regex
 #include <iomgr/timer.hpp>                  // iomgr::schedule_recurring -- the watchdog's RAII timer
 #include <sisl/async/value_awaitable.hpp>   // value_awaitable<T>: lock-free completion-before-suspend-safe bridge
@@ -320,10 +321,12 @@ public:
         DEBUG_ASSERT_EQ(blkid_blob.size(), blkid_sz, "multi_blk_id::serialize() size mismatch");
         std::memcpy(blob->bytes() + blkid_offset(nlbas), blkid_blob.cbytes(), blkid_sz);
         // Bridge write_async (callback) to co_await via value_awaitable<bool>.
-        //   • Deadlock-safe: the callback posts va->complete() to an iomgr reactor via run_on_forget,
-        //     decoupling coroutine resume from LogDev::m_flush_mtx. In production HomeBlocks always has
-        //     the repl data service (homeblks_impl.cpp:310,317), so the callback fires synchronously
-        //     inside flush() -> on_flush_completion(), which executes under flush_guard() (non-recursive
+        //   • Deadlock-safe: the callback posts va->complete() to a worker reactor via run_on_forget,
+        //     decoupling coroutine resume from LogDev::m_flush_mtx. Workers only: the flush runs on
+        //     HomeStore's log flush reactor, and iomgr runs a message bound for the caller's own reactor
+        //     inline (LogDev::on_flush_completion hands off to random_worker for the same reason). In production
+        //     HomeBlocks always has the repl data service (homeblks_impl.cpp:310,317), so the callback fires
+        //     synchronously inside flush() -> on_flush_completion(), which executes under flush_guard() (non-recursive
         //     std::unique_lock on m_flush_mtx, log_dev.hpp:718). LogDev::read(), rollback(), and
         //     truncate() all take flush_guard() unconditionally, so any journal op issued from the
         //     continuation would self-deadlock without this dispatch.
@@ -350,9 +353,17 @@ public:
         auto w = std::make_shared< JournalWriteDeadlines::Wait >();
         auto write_ret = logstore_->write_async(
             static_cast< homestore::logstore_seq_num_t >(lsn), *blob, nullptr,
-            [w, blob](homestore::logstore_seq_num_t, sisl::io_blob&, homestore::logdev_key, void*) mutable {
-                iomanager.run_on_forget(iomgr::reactor_regex::least_busy_io,
-                                        [w = std::move(w)]() mutable { w->complete(true); });
+            [w, blob, lsn](homestore::logstore_seq_num_t, sisl::io_blob&, homestore::logdev_key, void*) mutable {
+                DEBUG_ASSERT(!iomanager.am_i_worker_reactor(),
+                             "journal write lsn={} completed by a flush on a worker reactor, which the hand-off below "
+                             "can pick and run inline under the flush lock",
+                             lsn);
+                if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                            [w = std::move(w)]() mutable { w->complete(true); }) == 0) {
+                    LOGE("journal write lsn={} written, but no worker reactor took its resume: its deadline ends the "
+                         "wait",
+                         lsn);
+                }
             });
         if (write_ret < 0) {
             LOGE("write_async rejected lsn={}: log store or logdev is stopping; callback will not fire", lsn);
@@ -366,6 +377,8 @@ public:
             LOGE("journal write lsn={} not completed within its deadline -- it may still land", lsn);
             co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
         }
+        DEBUG_ASSERT(iomanager.this_reactor() != homestore::logstore_service().flush_reactor(),
+                     "journal write lsn={} resumed on the log flush reactor, under its flush lock", lsn);
         co_return ok();
     }
 
@@ -548,8 +561,26 @@ public:
     async_status reclaim_upto(int64_t upto) override {
         upto = std::min< int64_t >(upto, logstore_->tail_lsn());
         if (upto <= static_cast< int64_t >(logstore_->truncated_upto())) co_return ok();
-        if (!logstore_->truncate(static_cast< homestore::logstore_seq_num_t >(upto)))
-            co_return std::unexpected(std::make_error_condition(std::errc::io_error));
+        // truncate() flushes on the calling thread, completing journal writes there: on the log flush reactor, as
+        // every other flush, so their hand-off (write_slot) never lands back on this thread under the flush lock.
+        auto const truncated = std::make_shared< sisl::async::value_awaitable< bool > >();
+        auto const sent = iomanager.run_on_forget(
+            homestore::logstore_service().flush_reactor(), [logstore = logstore_, upto, truncated] {
+                // Off run_reclaim()'s own handler: a throw here would end this message and leave the reclaim waiting.
+                bool ok = false;
+                try {
+                    ok = logstore->truncate(static_cast< homestore::logstore_seq_num_t >(upto));
+                } catch (std::exception const& e) { LOGE("journal truncate to {} threw: {}", upto, e.what()); }
+                if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                            [truncated, ok]() mutable { truncated->complete(ok); }) == 0) {
+                    // The reclaim has no deadline to end its wait; truncate() has released the flush lock by now.
+                    LOGW("journal reclaim to {}: no worker reactor took its resume, resuming on the log flush reactor",
+                         upto);
+                    truncated->complete(ok);
+                }
+            });
+        if (sent == 0) co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
+        if (!co_await *truncated) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
         co_return ok();
     }
     int64_t reclaimed_upto() const override { return static_cast< int64_t >(logstore_->truncated_upto()); }
@@ -3015,12 +3046,10 @@ async_result< craft::read_result > CraftReplDev::read_impl(int64_t read_lsn, uin
              max_io_len);
         co_return std::unexpected(make_error_condition(std::errc::invalid_argument));
     }
-    // Unlike commit_lsn/all_committed_lsn on the write path, read_lsn has no "-1 means unset"
-    // convention -- it is always a horizon the caller must have a real value for. A negative value
-    // here would silently make every overlay entry's `it->second.lsn <= read_lsn` clamp check false
-    // (since no real lsn is negative), serving a read that looks committed-only rather than the
-    // explicit rejection a malformed request deserves.
-    if (read_lsn < 0) {
+    // read_lsn=-1 means nothing is committed yet: the overlay clamp (lsn <= read_lsn) skips every in-flight write,
+    // and the horizon check below rejects it as HORIZON_STALE once the index holds anything, so it only ever serves
+    // zeros for a never-committed volume.
+    if (read_lsn < -1) {
         LOGW("read rejected: negative read_lsn={}", read_lsn);
         co_return std::unexpected(make_error_condition(std::errc::invalid_argument));
     }
