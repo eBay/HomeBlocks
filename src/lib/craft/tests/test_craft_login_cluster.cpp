@@ -314,7 +314,13 @@ async_result< std::vector< uint8_t > > ClusterRpc::call(craft::peer_id_t to, std
             r = co_await serve_get_rs_commit_lsn(cluster_.dev(j), volume_id_t{}, request);
         } else if (verb == craft::peer::k_fetch_data) {
             if (cluster_.fail_fetches) co_return std::unexpected(unreachable);
-            auto reply = co_await serve_fetch_data(cluster_.dev(j), volume_id_t{}, request);
+            // Served on a thread of its own, as a worker serves it in production: a responder's slots are read one
+            // at a time, each completing inline, and with every call nested on this stack a multi-page fetch from
+            // several members would grow it without bound (and overflow under ASAN).
+            result< std::shared_ptr< PeerFetchReply > > reply = std::unexpected(unreachable);
+            std::thread{[&] {
+                reply = homeblocks::detail::sync_get(serve_fetch_data(cluster_.dev(j), volume_id_t{}, request));
+            }}.join();
             if (reply && cluster_.reclaims && cluster_.reclaims->first == j) {
                 (*reply)->result.reclaimed_below = cluster_.reclaims->second;
                 (*reply)->encoded = craft::peer::encode_fetch_data_rsp((*reply)->result);
@@ -713,17 +719,17 @@ TEST_F(CraftPeerWireTest, AResponderRefusesAnUndecodableRequest) {
     EXPECT_EQ(r.error(), std::make_error_condition(std::errc::bad_message));
 }
 
-// Slots one reply can't carry (more than k_fetch_max_slots) come in several replies; fetch_range returns one at a time
-// and its `next` says where the next one starts.
+// Slots one reply can't carry (more than k_peer_fetch_max_slots) come in several replies; fetch_range returns one at a
+// time and its `next` says where the next one starts.
 TEST_F(CraftPeerWireTest, ARangeFetchEndsEachReplyWithItsContinuation) {
-    int64_t const n = craft::wire::k_fetch_max_slots + 100;
+    int64_t const n = static_cast< int64_t >(k_peer_fetch_max_slots) + 100;
     for (int64_t l = 0; l < n; ++l)
         cluster_.write(1, l, /*lba=*/l);
 
     auto first = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, n - 1}}, 0, 0));
     ASSERT_TRUE(first.has_value()) << first.error().message();
-    ASSERT_EQ(first->slots.size(), size_t{craft::wire::k_fetch_max_slots});
-    EXPECT_EQ(first->next, int64_t{craft::wire::k_fetch_max_slots});
+    ASSERT_EQ(first->slots.size(), k_peer_fetch_max_slots);
+    EXPECT_EQ(first->next, static_cast< int64_t >(k_peer_fetch_max_slots));
     for (size_t i = 0; i < first->slots.size(); ++i) {
         auto const& slot = first->slots[i];
         EXPECT_EQ(slot.lsn, static_cast< int64_t >(i));
@@ -796,30 +802,60 @@ TEST_F(CraftPeerWireTest, AnEmptyReplyAsksAnotherMember) {
     EXPECT_EQ(none->next, -1);
 }
 
-// When no other member leads (here, this member does), the donors take turns: a caller that discards what one sent
-// (catch-up drops the slots a login dropped, from a donor that missed the login) gets another donor's copy on its
-// next pass, not the same one again.
-TEST_F(CraftPeerWireTest, ARangeFetchRotatesTheDonorsAfterTheLeader) {
-    cluster_.write(1, 0, /*lba=*/3);
-    cluster_.write(2, 0, /*lba=*/5);
-
-    std::set< uint64_t > seen;
-    for (int pass = 0; pass < 2; ++pass) {
-        auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
-        ASSERT_TRUE(r.has_value()) << r.error().message();
-        ASSERT_EQ(r->slots.size(), size_t{1});
-        seen.insert(r->slots[0].lba_off_bytes);
+// When no other member leads (here, this member does), the donors take turns from pass to pass: a caller that
+// discarded what one sent (catch-up drops the slots a login dropped, from a donor that missed the login) gets another
+// donor's copy when it asks again, not the same one. A continuation (a request starting above the previous one) stays
+// with the pass's donor, so its pages don't alternate between donors.
+TEST_F(CraftPeerWireTest, ARangeFetchRotatesTheDonorsFromPassToPass) {
+    for (int64_t l : {0, 1}) {
+        cluster_.write(1, l, /*lba=*/3 + l);
+        cluster_.write(2, l, /*lba=*/5 + l);
     }
-    EXPECT_EQ(seen, (std::set< uint64_t >{3u * k_page_size, 5u * k_page_size}));
+    auto const donor_of = [](JournalSlot const& s) { return s.lba_off_bytes / k_page_size - s.lsn; };
+    auto const fetch = [this](int64_t lsn) {
+        auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{lsn, lsn}}, 0, 0));
+        EXPECT_TRUE(r.has_value());
+        EXPECT_EQ(r->slots.size(), size_t{1});
+        return r->slots.at(0);
+    };
+
+    auto const first = donor_of(fetch(0));
+    EXPECT_EQ(donor_of(fetch(1)), first) << "a continuation stays with the pass's donor";
+    auto const second = donor_of(fetch(0));
+    EXPECT_NE(second, first) << "a new pass moves to the other donor";
+    EXPECT_EQ(donor_of(fetch(1)), second);
+    EXPECT_EQ(donor_of(fetch(0)), first) << "and back";
 
     // A member that leads stays first on every pass.
     cluster_.elect(2);
-    for (int pass = 0; pass < 3; ++pass) {
-        auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
-        ASSERT_TRUE(r.has_value()) << r.error().message();
-        ASSERT_EQ(r->slots.size(), size_t{1});
-        EXPECT_EQ(r->slots[0].lba_off_bytes, 5u * k_page_size) << "pass " << pass;
+    for (int pass = 0; pass < 3; ++pass)
+        EXPECT_EQ(donor_of(fetch(0)), 5u) << "pass " << pass;
+}
+
+// A member whose CRAFT session changes between the replies of one answer (a login there, between pages, can drop
+// slots) isn't counted: its replies before and after don't make one answer, and an omission in either isn't "not
+// held".
+TEST_F(CraftPeerWireTest, AQuorumFetchLeavesOutAMemberWhoseSessionChangedBetweenPages) {
+    int64_t const n = static_cast< int64_t >(k_peer_fetch_max_slots) + 10;
+    std::vector< int64_t > lsns;
+    for (int64_t l = 0; l < n; ++l) {
+        cluster_.write(1, l, /*lba=*/l);
+        cluster_.write(2, l, /*lba=*/l);
+        lsns.push_back(l);
     }
+    std::map< uint32_t, uint64_t > replies;
+    cluster_.rewrite = [&replies](uint32_t member, craft::fetch_result& r) {
+        auto const page = replies[member]++;
+        if (member == 1) r.session_term = page; // a login between its first and second page
+    };
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_from_quorum(lsns, 0));
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->size(), size_t{1});
+    EXPECT_EQ(r->front().member, test_member_id(2));
+    EXPECT_EQ(r->front().slots.size(), static_cast< size_t >(n));
+    EXPECT_EQ(replies[1], 2u);
 }
 
 // A reply whose `next` or retention floor is a sentinel other than -1, or whose floor is above the request, is refused
@@ -856,7 +892,7 @@ TEST_F(CraftPeerWireTest, AReplyAfterTheDeadlineIsNotUsed) {
 // A broadcast gets every member's whole answer, however many replies it takes; a member that is down is left out, and
 // one that holds nothing answers with nothing.
 TEST_F(CraftPeerWireTest, AQuorumFetchCollectsEachMembersWholeAnswer) {
-    int64_t const n = craft::wire::k_fetch_max_slots + 100;
+    int64_t const n = 2 * static_cast< int64_t >(k_peer_fetch_max_slots) + 100;
     std::vector< int64_t > lsns;
     for (int64_t l = 0; l < n; ++l) {
         cluster_.write(1, l, /*lba=*/l);

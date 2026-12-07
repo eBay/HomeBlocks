@@ -19,6 +19,7 @@
 #include <chrono>
 #include <coroutine>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <craft/peer.hpp>
 #include <iomgr/iomgr.hpp>
@@ -176,9 +177,10 @@ public:
     async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >& lsns,
                                                           uint32_t timeout_ms) override {
         auto const ranges = ranges_of(lsns);
+        if (ranges.empty()) co_return std::vector< JournalSlot >{};
         Deadline const deadline{timeout_ms};
         std::error_condition last = std::make_error_condition(std::errc::host_unreachable);
-        for (auto const& member : donors()) {
+        for (auto const& member : donors(ranges.front().lo)) {
             auto r = co_await fetch_every(member, ranges, deadline);
             if (r) co_return std::move(*r);
             last = r.error();
@@ -219,7 +221,7 @@ public:
         Deadline const deadline{timeout_ms};
         std::error_condition last = std::make_error_condition(std::errc::host_unreachable);
         std::optional< FetchRangeResult > empty;
-        for (auto const& member : donors()) {
+        for (auto const& member : donors(asked.front().lo)) {
             if (deadline.passed()) break;
             auto r = co_await fetch_once(member, asked, max_bytes, deadline);
             if (!r) {
@@ -266,16 +268,25 @@ private:
         return members;
     }
 
-    // The donors of a slot fetch: the RAFT leader first, then the others in an order that rotates with each call. A
+    // The donors of a slot fetch: the RAFT leader first, then the others in an order that rotates once per pass. A
     // caller may discard what a donor sends (catch-up drops the slots a login dropped, from a donor that missed the
-    // login) and ask again later; with a fixed order the same donor would answer every pass, and those slots would
-    // stay missing although another donor holds them.
-    std::vector< craft::peer_id_t > donors() {
+    // login) and ask again on a later pass; with a fixed order the same donor would answer every pass, and those slots
+    // would stay missing although another donor holds them. A request starting above the previous one continues a
+    // pass and keeps the order, so all of one pass's pages come from the same donors; one starting at or below it is a
+    // new pass (or a retry) and moves to the next donor. Rotating per call instead could fall back into the same
+    // order on every pass, its pages alternating between donors.
+    std::vector< craft::peer_id_t > donors(int64_t start) {
         auto members = leader_first();
         auto const first = members.begin() + (!members.empty() && members.front() == rpc_->leader() ? 1 : 0);
+        size_t turn;
+        {
+            std::lock_guard lk{donors_mu_};
+            if (start <= last_start_) ++rotation_;
+            last_start_ = start;
+            turn = rotation_;
+        }
         if (auto const n = members.end() - first; n > 1)
-            std::rotate(first, first + static_cast< std::ptrdiff_t >(rotation_++ % static_cast< size_t >(n)),
-                        members.end());
+            std::rotate(first, first + static_cast< std::ptrdiff_t >(turn % static_cast< size_t >(n)), members.end());
         return members;
     }
 
@@ -311,9 +322,11 @@ private:
     // decode, breaks the continuation contract, carries a sentinel other than -1 or a retention floor above the
     // request, or holds a slot that doesn't fit here is refused whole: its omissions read as "not held", so none of it
     // can be trusted. So is one that arrives after `deadline`: the group RPC takes no timeout of its own, so a call
-    // can overrun the deadline by the transport's, but its reply isn't used.
+    // can overrun the deadline by the transport's, but its reply isn't used. `session_term`, if given, gets the CRAFT
+    // session the responder answered in.
     async_result< FetchRangeResult > fetch_once(craft::peer_id_t member, std::vector< craft::lsn_range > const& asked,
-                                                uint64_t max_bytes, Deadline const& deadline) {
+                                                uint64_t max_bytes, Deadline const& deadline,
+                                                uint64_t* session_term = nullptr) {
         auto const who = boost::uuids::to_string(member);
         auto rsp = co_await rpc_->call(member, craft::peer::k_fetch_data,
                                        craft::peer::encode_fetch_data_req(ctx(), asked, max_bytes));
@@ -350,17 +363,21 @@ private:
             }
             out.slots.push_back(std::move(*slot));
         }
+        if (session_term) *session_term = decoded->session_term;
         co_return out;
     }
 
     // Every slot `member` holds in `ranges`, following its continuations. A member that reclaimed part of the request
     // fails the call, as CraftReplDev::fetch_data() does: its omissions there aren't "not held", and a caller counting
-    // members that lack a slot must not count it.
+    // members that lack a slot must not count it. So does one whose CRAFT session changes between replies, as
+    // craft::peer::fetch_all() does: a login there between pages can drop slots, so the replies before it and after it
+    // don't make one answer, and an omission in either isn't "not held".
     async_result< std::vector< JournalSlot > >
     fetch_every(craft::peer_id_t member, std::vector< craft::lsn_range > const& ranges, Deadline const& deadline) {
         std::vector< JournalSlot > out;
         size_t next_range = 0;
         std::vector< craft::lsn_range > batch;
+        std::optional< uint64_t > session;
         while (true) {
             if (batch.empty()) {
                 if (next_range == ranges.size()) break;
@@ -370,8 +387,15 @@ private:
                 next_range = end;
             }
             if (deadline.passed()) co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
-            auto r = co_await fetch_once(member, batch, 0, deadline);
+            uint64_t term = 0;
+            auto r = co_await fetch_once(member, batch, 0, deadline, &term);
             if (!r) co_return std::unexpected(r.error());
+            if (session && *session != term) {
+                LOGW("peer fetch: member {} moved from session {} to {} between replies -- not counting its reply",
+                     boost::uuids::to_string(member), *session, term);
+                co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
+            }
+            session = term;
             if (r->reclaimed_below >= 0) {
                 LOGW("peer fetch: member {} reclaimed below {} -- not counting its reply",
                      boost::uuids::to_string(member), r->reclaimed_below);
@@ -394,7 +418,9 @@ private:
     unique< CraftGroupRpc > rpc_;
     volume_id_t partition_;
     uint32_t lba_size_;
-    std::atomic< size_t > rotation_{0};
+    std::mutex donors_mu_;
+    int64_t last_start_{std::numeric_limits< int64_t >::min()}; // the previous fetch's first dLSN
+    size_t rotation_{0};
 };
 
 } // namespace
@@ -452,7 +478,7 @@ async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, vol
         ranges.emplace_back(r.lo, r.hi);
     uint64_t const max_bytes =
         req->max_bytes == 0 ? k_peer_fetch_max_bytes : std::min(req->max_bytes, k_peer_fetch_max_bytes);
-    auto r = co_await dev.fetch_range(std::move(ranges), max_bytes, craft::wire::k_fetch_max_slots);
+    auto r = co_await dev.fetch_range(std::move(ranges), max_bytes, k_peer_fetch_max_slots);
     if (!r) co_return std::unexpected(r.error());
 
     auto reply = std::make_shared< PeerFetchReply >();

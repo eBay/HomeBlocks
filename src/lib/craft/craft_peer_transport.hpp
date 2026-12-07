@@ -45,6 +45,10 @@ unique< CraftGroupRpc > make_homestore_group_rpc(shared< homestore::repl_dev > r
 // The most slot data one fetch reply carries, whatever the requester asks for: a reply is one data-RPC message, which
 // must stay well inside the channel's message limit.
 inline constexpr uint64_t k_peer_fetch_max_bytes = 1024 * 1024;
+// The most slots one fetch reply carries, below the wire's k_fetch_max_slots. The responder reads its slots one at a
+// time, and each read can complete inline (the HomeStore journal reads synchronously), so a reply's slots nest on the
+// serving thread's stack; this bounds that depth. The requester continues at `next`.
+inline constexpr size_t k_peer_fetch_max_slots = 256;
 
 // The peer fetcher of `partition`'s replica, over its group's `rpc`. lba_size is the volume's block size: the wire
 // counts blocks where JournalSlot counts bytes.
@@ -73,7 +77,7 @@ struct PeerFetchReply {
 async_result< shared< PeerFetchReply > > serve_peer_fetch(volume_handle const& vol, std::span< uint8_t const > request);
 
 // Answers a peer's encoded FetchData request from `dev`, the replica of `partition` here: as many of the requested
-// slots as fit in one reply (k_peer_fetch_max_bytes of data, craft::wire::k_fetch_max_slots slots), with `next` where
+// slots as fit in one reply (k_peer_fetch_max_bytes of data, k_peer_fetch_max_slots slots), with `next` where
 // the requester continues.
 async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, volume_id_t const& partition,
                                                           std::span< uint8_t const > request);
