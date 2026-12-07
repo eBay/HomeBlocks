@@ -493,6 +493,9 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
         auto vol = hb()->get_volume(id);
         ASSERT_TRUE(vol);
         ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 10; }));
+        // HomeStore hands each committed entry's RAFT term to the device: the peer plane's fence.
+        EXPECT_GE((*vol)->craft_dev()->raft_term(), 1u);
+        if (me() == 0) { EXPECT_EQ((*vol)->craft_dev()->leader_raft_term(), (*vol)->craft_dev()->raft_term()); }
         for (int64_t k = 0; k < k_slots; ++k) {
             auto const w = write_slot(*vol, hdr10, k, page_of(k));
             ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();

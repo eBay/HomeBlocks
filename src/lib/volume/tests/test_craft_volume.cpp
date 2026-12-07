@@ -576,7 +576,8 @@ TEST_F(CraftVolumeTest, HeldPinsAndCommitsReachTheDeviceInOrder) {
     int64_t lsn = 1'000'000; // past anything the group committed: applied, not skipped as a replay
     auto const release = [&] {
         cintrusive< homestore::repl_req_ctx > ctx{};
-        return (*vol)->deliver_craft_entry(++lsn, sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
+        return (*vol)->deliver_craft_entry(++lsn, /*raft_term=*/0,
+                                           sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
                                            sisl::blob{key.data(), static_cast< uint32_t >(key.size())}, {}, ctx);
     };
 

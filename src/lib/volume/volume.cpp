@@ -313,6 +313,7 @@ size_t volume::publish_craft_dev(shared< CraftReplDev > const& dev, bool recover
                 dev->unpin_retain(e.lsn, e.digest, e.entry);
                 break;
             case held_craft_entry::kind::commit:
+                dev->note_raft_term(e.raft_term);
                 dev->raft_listener().on_commit(
                     e.lsn, sisl::blob{e.header.data(), static_cast< uint32_t >(e.header.size())},
                     sisl::blob{e.key.data(), static_cast< uint32_t >(e.key.size())}, {}, e.ctx);
@@ -370,7 +371,7 @@ void volume::fault_unreplayed_craft() {
     craft_unreplayed_ = true;
 }
 
-bool volume::deliver_craft_entry(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
+bool volume::deliver_craft_entry(int64_t lsn, uint64_t raft_term, sisl::blob const& header, sisl::blob const& key,
                                  std::vector< homestore::multi_blk_id > const& blkids,
                                  cintrusive< homestore::repl_req_ctx >& ctx) {
     shared< CraftReplDev > dev;
@@ -383,12 +384,15 @@ bool volume::deliver_craft_entry(int64_t lsn, sisl::blob const& header, sisl::bl
                                    .lsn = lsn,
                                    .header = {header.cbytes(), header.cbytes() + header.size()},
                                    .key = {key.cbytes(), key.cbytes() + key.size()},
-                                   .ctx = ctx});
+                                   .ctx = ctx,
+                                   .raft_term = raft_term});
             return true;
         } else {
             return false;
         }
     }
+    // Before the entry: a peer request answered from here on sees the term of what this member has committed.
+    dev->note_raft_term(raft_term);
     dev->raft_listener().on_commit(lsn, header, key, blkids, ctx);
     return true;
 }
@@ -467,7 +471,12 @@ shared< CraftReplDev > volume::make_craft_dev(shared< homestore::home_log_store 
     dev->set_checkpoint_trigger(make_homestore_checkpoint_trigger_fn());
     dev->set_peer_fetch_timeout_ms(HB_DYNAMIC_CONFIG(peer_fetch_timeout_ms));
     dev->set_checkpoint_lsn_interval(HB_DYNAMIC_CONFIG(sync_rs_commit_lsn_interval));
-    dev->adopt_peer_fetcher(make_craft_peer_fetcher(make_homestore_group_rpc(rd_, my_id), id(), lba_size));
+    // The device owns its fetcher, so the fetcher asks it for the term through a weak reference.
+    dev->adopt_peer_fetcher(make_craft_peer_fetcher(make_homestore_group_rpc(rd_, my_id), id(), lba_size,
+                                                    [weak = std::weak_ptr< CraftReplDev >{dev}] {
+                                                        auto const d = weak.lock();
+                                                        return d ? d->leader_raft_term() : uint64_t{0};
+                                                    }));
     return dev;
 }
 

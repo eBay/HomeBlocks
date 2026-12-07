@@ -124,7 +124,7 @@ void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, si
     } else if (is_delete_volume(header)) {
         hb_->on_delete_volume_commit(group_id_, lsn, key);
     } else if (auto vol = hb_->get_volume(group_id_);
-               !vol || !(*vol)->deliver_craft_entry(lsn, header, key, blkids, ctx)) {
+               !vol || !(*vol)->deliver_craft_entry(lsn, hs_ctx ? hs_ctx->term() : 0, header, key, blkids, ctx)) {
         // No replica here, and none coming (its local create failed, or it is being destroyed): reported once.
         if (!entries_dropped_logged_.test_and_set()) {
             LOGW("group={} lsn={}: no CRAFT replica on this node, the group's committed entries are dropped",
