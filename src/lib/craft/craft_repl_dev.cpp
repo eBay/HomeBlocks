@@ -1231,12 +1231,12 @@ result< CraftReplDev::TailTruncation > CraftReplDev::truncate_tail_locked(int64_
     // A read must not find a dropped slot's data once its blocks are freed.
     std::lock_guard lk{overlay_mu_};
     for (auto it = overlay_.begin(); it != overlay_.end();) {
-        if (it->second.lsn > lsn) {
-            it = drop_overlay_entry_locked(it);
+        auto& versions = it->second;
+        for (auto v = versions.upper_bound(lsn); v != versions.end();) {
+            v = drop_overlay_version_locked(versions, v);
             dropped.overlay_dropped = true;
-        } else {
-            ++it;
         }
+        it = versions.empty() ? overlay_.erase(it) : std::next(it);
     }
     return dropped;
 }
@@ -2721,10 +2721,8 @@ async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::L
 
 void CraftReplDev::retire_overlay_range(lba_t start_lba, lba_t end_lba, int64_t retiring_lsn) {
     std::lock_guard lk{overlay_mu_};
-    for (lba_t l = start_lba; l <= end_lba; ++l) {
-        auto it = overlay_.find(l);
-        if (it != overlay_.end() && it->second.lsn == retiring_lsn) drop_overlay_entry_locked(it);
-    }
+    for (lba_t l = start_lba; l <= end_lba; ++l)
+        drop_overlay_version_locked(l, retiring_lsn);
 }
 
 void CraftReplDev::retire_overlay_slot(int64_t lsn) {
@@ -2733,24 +2731,28 @@ void CraftReplDev::retire_overlay_slot(int64_t lsn) {
     if (extent == overlay_extent_.end()) return; // owns no overlay entry
     auto const start_lba = extent->second.start_lba;
     auto const nlbas = extent->second.nlbas;
-    for (uint32_t i = 0; i < nlbas; ++i) {
-        auto it = overlay_.find(start_lba + i);
-        if (it != overlay_.end() && it->second.lsn == lsn) drop_overlay_entry_locked(it); // the last drops the extent
-    }
+    for (uint32_t i = 0; i < nlbas; ++i)
+        drop_overlay_version_locked(start_lba + i, lsn); // the last drops the extent
 }
 
 void CraftReplDev::set_overlay_entry_locked(lba_t lba, OverlayEntry entry, lba_t start_lba, uint32_t nlbas) {
-    if (auto it = overlay_.find(lba); it != overlay_.end()) drop_overlay_entry_locked(it);
+    if (!overlay_[lba].try_emplace(entry.lsn, entry).second) return;
     ++overlay_extent_.try_emplace(entry.lsn, OverlayExtent{.start_lba = start_lba, .nlbas = nlbas}).first->second.live;
-    overlay_.emplace(lba, entry);
 }
 
-auto CraftReplDev::drop_overlay_entry_locked(std::unordered_map< lba_t, OverlayEntry >::iterator it)
-    -> std::unordered_map< lba_t, OverlayEntry >::iterator {
-    if (auto extent = overlay_extent_.find(it->second.lsn);
-        extent != overlay_extent_.end() && --extent->second.live == 0)
+void CraftReplDev::drop_overlay_version_locked(lba_t lba, int64_t lsn) {
+    auto it = overlay_.find(lba);
+    if (it == overlay_.end()) return;
+    auto& versions = it->second;
+    if (auto v = versions.find(lsn); v != versions.end()) drop_overlay_version_locked(versions, v);
+    if (versions.empty()) overlay_.erase(it);
+}
+
+auto CraftReplDev::drop_overlay_version_locked(OverlayVersions& versions,
+                                               OverlayVersions::iterator it) -> OverlayVersions::iterator {
+    if (auto extent = overlay_extent_.find(it->first); extent != overlay_extent_.end() && --extent->second.live == 0)
         overlay_extent_.erase(extent);
-    return overlay_.erase(it);
+    return versions.erase(it);
 }
 
 CraftReplDev::SlotClaim CraftReplDev::peek_slot_write_locked(int64_t lsn) const {
@@ -2888,12 +2890,8 @@ void CraftReplDev::populate_overlay(int64_t dlsn, lba_t start_lba, uint32_t nlba
     lba_t lba = start_lba;
     std::lock_guard lk{overlay_mu_};
     if (all_zeros) {
-        for (uint32_t i = 0; i < nlbas; ++i, ++lba) {
-            auto it = overlay_.find(lba);
-            if (it == overlay_.end() || dlsn > it->second.lsn) {
-                set_overlay_entry_locked(lba, OverlayEntry{.lsn = dlsn, .all_zeros = true}, start_lba, nlbas);
-            }
-        }
+        for (uint32_t i = 0; i < nlbas; ++i, ++lba)
+            set_overlay_entry_locked(lba, OverlayEntry{.lsn = dlsn, .all_zeros = true}, start_lba, nlbas);
     } else {
         // Decompose blkid's pieces (each a contiguous run of blocks) into single-block blk_ids,
         // one per LBA -- same shape as volume.cpp's non-CRAFT write path (volume.cpp:239-253),
@@ -2913,8 +2911,6 @@ void CraftReplDev::populate_overlay(int64_t dlsn, lba_t start_lba, uint32_t nlba
                          csums.size(), lba, dlsn);
                     return;
                 }
-                auto it = overlay_.find(lba);
-                if (it != overlay_.end() && dlsn <= it->second.lsn) continue;
                 homestore::blk_id single_bid{static_cast< homestore::blk_num_t >(piece->blk_num() + i), 1,
                                              piece->chunk_num()};
                 set_overlay_entry_locked(lba, OverlayEntry{.lsn = dlsn, .blkid = single_bid, .csum = csums[csum_idx]},
@@ -2939,10 +2935,9 @@ void CraftReplDev::populate_overlay_from_slot(int64_t lsn, JournalSlot const& sl
 
 // ─── read() ───────────────────────────────────────────────────────────────────
 //
-// Serves [addr, addr+len) as of read_lsn from the LBA index (committed, <= commit_lsn) merged with
-// the journal-tail overlay (appended but not yet committed, horizon-clamped to (commit_lsn, read_lsn]
-// so an overlay entry above read_lsn is held but never served -- the index's older, still-valid-as-of-
-// read_lsn value is used instead). Never fetches from a peer.
+// Serves [addr, addr+len) as of read_lsn: per LBA, the newest journal-tail overlay version (appended but not yet
+// indexed) at or below read_lsn, else the LBA index. A version above read_lsn is held but never served. Never fetches
+// from a peer.
 
 async_result< craft::read_result > CraftReplDev::read(craft::client_hdr hdr, int64_t read_lsn, uint64_t addr,
                                                       uint64_t len, sisl::sg_list dest) {
@@ -3032,7 +3027,7 @@ async_result< craft::read_result > CraftReplDev::read_with(int64_t read_lsn, uin
 #endif
 
 // Core apply algorithm behind read(): merges committed index state with the journal-tail overlay
-// (horizon-clamped), reads every data-carrying LBA, verifies its checksum, and collapses any
+// (versions <= read_lsn), reads every data-carrying LBA, verifies its checksum, and collapses any
 // all-zero-content LBA to a hole extent -- this scan runs ONLY here, never on the write path.
 async_result< craft::read_result > CraftReplDev::read_impl(int64_t read_lsn, uint64_t addr, uint64_t len,
                                                            sisl::sg_list dest, read_index_fn_t const& read_fn) {
@@ -3064,80 +3059,68 @@ async_result< craft::read_result > CraftReplDev::read_impl(int64_t read_lsn, uin
     }
     lba_t const end_lba = start_lba + nlbas - 1;
 
-    int64_t commit_lsn_snapshot;
-    int64_t index_horizon;
-    {
-        std::lock_guard lk{state_mu_};
-        commit_lsn_snapshot = state_.commit_lsn;
-        // After a restart the index may also hold slots above commit_lsn, up to replay_upto_: a checkpoint flushes the
-        // index whenever it runs, while commit_lsn comes back from the durable commit frontier.
-        index_horizon = std::max(commit_lsn_snapshot, replay_upto_);
-    }
-    // read_lsn and hdr.commit_lsn arrive in the same frame with nothing coupling them: read()'s own
-    // piggyback commit (or a concurrent write()/keep_alive()'s) can advance commit_lsn_snapshot past
-    // read_lsn before this snapshot is even taken. Once that happens the pre-read_lsn version is gone
-    // from the index -- apply is a blind overwrite past commit_lsn by design (see commit()'s doc
-    // comment) -- so there is nothing left on this replica to serve read_lsn correctly. Reject rather
-    // than silently returning the too-new index value (CRAFT-Design: "writes above H are ignored even
-    // if the replica holds them").
-    if (read_lsn < index_horizon) {
-        LOGW("read rejected: read_lsn={} is below what the index may hold ({}, commit_lsn={}) -- horizon already "
-             "advanced, unanswerable",
-             read_lsn, index_horizon, commit_lsn_snapshot);
-        co_return std::unexpected(make_error_condition(volume_error::HORIZON_STALE));
-    }
-
-    // Committed state from the index.
-    index_kv_list_t index_kvs;
-    if (auto r = read_fn(start_lba, end_lba, index_kvs); !r) co_return std::unexpected(r.error());
-    std::unordered_map< lba_t, VolumeIndexValue > index_map;
-    index_map.reserve(index_kvs.size());
-    for (auto const& [key, value] : index_kvs)
-        index_map.emplace(key.lba(), value);
-
-    // read_fn above takes no lock of its own (an index query, not a read of state_mu_-guarded
-    // state) -- a concurrent commit_impl run can apply new LSNs to the index for an LBA in
-    // [start_lba, end_lba] while read_fn is executing, even though the pre-check above passed
-    // against the OLD snapshot. Re-snapshot commit_lsn now and re-check against read_lsn: if it
-    // moved past read_lsn during the query, index_kvs just fetched may already reflect state above
-    // the client's horizon for some LBA in range -- reject rather than silently serve a stale-snapshot
-    // read as if it were still valid. This also narrows commit_lsn_snapshot to the freshest known-safe
-    // value for the overlay clamp just below (a strictly tighter, still-correct bound).
-    {
-        std::lock_guard lk{state_mu_};
-        commit_lsn_snapshot = state_.commit_lsn;
-    }
-    if (read_lsn < commit_lsn_snapshot) {
-        LOGW("read rejected: commit_lsn advanced to {} past read_lsn={} while the index was being "
-             "queried -- horizon already advanced, unanswerable",
-             commit_lsn_snapshot, read_lsn);
-        co_return std::unexpected(make_error_condition(volume_error::HORIZON_STALE));
-    }
-
-    // Per-LBA source: hole (default), or a single-block data reference (blkid + csum) from whichever
-    // of overlay/index wins. Overlay wins over the index for the same LBA (it is strictly newer), but
-    // ONLY within the horizon -- an overlay entry above read_lsn is held but never served here; the
-    // index's value (committed as of commit_lsn <= read_lsn's caller-assumed frontier) is used instead.
+    // Taken in this order with no lock across them. commit_impl() indexes a slot before retiring its overlay
+    // version, so a version <= read_lsn missing from the overlay copy is in the index copy; and it raises
+    // indexing_lsn_ before indexing, so an index copy holding anything newer than read_lsn fails the horizon check.
     struct Source {
         bool hole{true};
         homestore::blk_id blkid{};
         homestore::csum_t csum{0};
     };
-    std::vector< Source > sources(nlbas);
+    std::vector< std::optional< Source > > from_overlay(nlbas);
     {
         std::lock_guard lk{overlay_mu_};
         for (uint32_t i = 0; i < nlbas; ++i) {
-            lba_t const lba = start_lba + i;
-            auto it = overlay_.find(lba);
-            if (it != overlay_.end() && it->second.lsn > commit_lsn_snapshot && it->second.lsn <= read_lsn) {
-                if (!it->second.all_zeros) sources[i] = Source{false, it->second.blkid, it->second.csum};
-                continue; // all_zeros overlay entry -> hole (Source's default)
-            }
-            if (auto idx_it = index_map.find(lba); idx_it != index_map.end())
-                sources[i] = Source{false, idx_it->second.blkid(), idx_it->second.checksum()};
-            // else: absent from both index and overlay -> hole (Source's default)
+            auto it = overlay_.find(start_lba + i);
+            if (it == overlay_.end()) continue;
+            auto v = it->second.upper_bound(read_lsn);
+            if (v == it->second.begin()) continue;
+            auto const& entry = std::prev(v)->second;
+            from_overlay[i] = entry.all_zeros ? Source{} : Source{false, entry.blkid, entry.csum};
         }
     }
+
+    index_kv_list_t index_kvs;
+    if (auto r = read_fn(start_lba, end_lba, index_kvs); !r) co_return std::unexpected(r.error());
+
+    int64_t commit_lsn, index_horizon;
+    {
+        std::lock_guard lk{state_mu_};
+        commit_lsn = state_.commit_lsn;
+        // After a restart the index may also hold slots up to replay_upto_: a checkpoint flushes the index whenever it
+        // runs, while commit_lsn comes back from the durable commit frontier.
+        index_horizon = std::max({commit_lsn, indexing_lsn_, replay_upto_});
+    }
+    // Apply is a blind overwrite, so once the index may hold a slot above read_lsn the older version is gone
+    // (CRAFT-Design: "writes above H are ignored even if the replica holds them").
+    if (read_lsn < index_horizon) {
+        LOGW("read rejected: read_lsn={} is below what the index may hold ({}, commit_lsn={}) -- horizon already "
+             "advanced, unanswerable",
+             read_lsn, index_horizon, commit_lsn);
+        co_return std::unexpected(make_error_condition(volume_error::HORIZON_STALE));
+    }
+
+    std::unordered_map< lba_t, VolumeIndexValue > index_map;
+    index_map.reserve(index_kvs.size());
+    for (auto const& [key, value] : index_kvs)
+        index_map.emplace(key.lba(), value);
+
+    std::vector< Source > sources(nlbas);
+    uint32_t overlay_hits = 0, index_hits = 0, holes = 0;
+    for (uint32_t i = 0; i < nlbas; ++i) {
+        if (from_overlay[i]) {
+            sources[i] = *from_overlay[i];
+            ++overlay_hits;
+        } else if (auto idx_it = index_map.find(start_lba + i); idx_it != index_map.end()) {
+            sources[i] = Source{false, idx_it->second.blkid(), idx_it->second.checksum()};
+            ++index_hits;
+        }
+        if (sources[i].hole) ++holes;
+    }
+    if (holes > 0)
+        LOGD("read: {} hole(s) addr={} len={} read_lsn={} index_horizon={} commit_lsn={} overlay_hits={} "
+             "index_hits={}",
+             holes, addr, len, read_lsn, index_horizon, commit_lsn, overlay_hits, index_hits);
 
     // dest is a single flat iovec -- same assumption write()'s CRC computation already makes; every
     // sg_list CRAFT builds anywhere in this codebase is a single iovec.
@@ -4438,22 +4421,25 @@ std::vector< std::string > CraftReplDev::invariant_violations() {
 
     std::lock_guard ol{overlay_mu_};
     std::unordered_map< int64_t, uint32_t > owned; // overlay entries per lsn
-    for (auto const& [lba, entry] : overlay_) {
-        ++owned[entry.lsn];
-        // A truncation prunes every entry above the new frontier.
-        if (entry.lsn > state_.last_append_lsn)
-            found.push_back(
-                fmt::format("overlay lba {} (lsn {}) is above last_append {}", lba, entry.lsn, state_.last_append_lsn));
-        // Every slot at or below commit_lsn is in the index, so the read path no longer serves it from here.
-        if (entry.lsn <= state_.commit_lsn && !empty_lsns_.contains(entry.lsn))
-            found.push_back(fmt::format("overlay lba {} (lsn {}) is at or below commit_lsn {}, so never indexed", lba,
-                                        entry.lsn, state_.commit_lsn));
-        auto const extent = overlay_extent_.find(entry.lsn);
-        if (extent == overlay_extent_.end()) {
-            found.push_back(fmt::format("overlay lba {} (lsn {}) has no extent", lba, entry.lsn));
-        } else if (lba < extent->second.start_lba || lba >= extent->second.start_lba + extent->second.nlbas) {
-            found.push_back(fmt::format("overlay lba {} (lsn {}) is outside its extent [{}, +{})", lba, entry.lsn,
-                                        extent->second.start_lba, extent->second.nlbas));
+    for (auto const& [lba, versions] : overlay_) {
+        if (versions.empty()) found.push_back(fmt::format("overlay lba {} has no versions", lba));
+        for (auto const& [_, entry] : versions) {
+            ++owned[entry.lsn];
+            // A truncation prunes every entry above the new frontier.
+            if (entry.lsn > state_.last_append_lsn)
+                found.push_back(fmt::format("overlay lba {} (lsn {}) is above last_append {}", lba, entry.lsn,
+                                            state_.last_append_lsn));
+            // Every slot at or below commit_lsn is in the index, so the read path no longer serves it from here.
+            if (entry.lsn <= state_.commit_lsn && !empty_lsns_.contains(entry.lsn))
+                found.push_back(fmt::format("overlay lba {} (lsn {}) is at or below commit_lsn {}, so never indexed",
+                                            lba, entry.lsn, state_.commit_lsn));
+            auto const extent = overlay_extent_.find(entry.lsn);
+            if (extent == overlay_extent_.end()) {
+                found.push_back(fmt::format("overlay lba {} (lsn {}) has no extent", lba, entry.lsn));
+            } else if (lba < extent->second.start_lba || lba >= extent->second.start_lba + extent->second.nlbas) {
+                found.push_back(fmt::format("overlay lba {} (lsn {}) is outside its extent [{}, +{})", lba, entry.lsn,
+                                            extent->second.start_lba, extent->second.nlbas));
+            }
         }
     }
     for (auto const& [lsn, extent] : overlay_extent_) {

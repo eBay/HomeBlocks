@@ -766,7 +766,7 @@ private:
 public:
     // Reconstructs the journal-tail overlay from the journal after a restart (a fresh instance's
     // overlay_ starts empty -- nothing else repopulates it). Walks (commit_lsn, last_append_lsn],
-    // skipping missing/Empty-verdicted lsns, and applies the same highest-dLSN-wins rule write()'s
+    // skipping missing/Empty-verdicted lsns, and publishes each slot the same way write()'s
     // own post-flight overlay population uses; a slot the journal doesn't hold, or holds as a record a committed login
     // dropped, becomes missing (catch-up fills it). Returns the highest slot it found live, -1 if none.
     // Called (via recover(), which also gates client I/O for the duration -- see recovering_) from
@@ -1209,12 +1209,11 @@ public:
         return durable_;
     }
 
-    // Returns the recorded lsn for lba's overlay entry, or -1 if no overlay entry exists for lba.
-    // Test-only observability for overlay retirement / highest-dLSN-wins correctness.
+    // Returns the highest lsn among lba's overlay versions, or -1 if lba has none.
     int64_t overlay_lsn_for(lba_t lba) const {
         std::lock_guard lk{overlay_mu_};
         auto it = overlay_.find(lba);
-        return it == overlay_.end() ? -1 : it->second.lsn;
+        return it == overlay_.end() ? -1 : it->second.rbegin()->first;
     }
 
     // Test seam that exercises the EXACT production restart path (raft_listener_ is otherwise private
@@ -1702,7 +1701,7 @@ private:
     // declared at the top of this class) so tests can exercise it against a fake index instead of a
     // real VolumeIndexTable. read() binds this to indx_tbl_'s real read_from_index; read_with()
     // (test-only) binds a test double. Merges the index's committed state with the journal-tail
-    // overlay (horizon-clamped to (commit_lsn, read_lsn]), reads every data-carrying LBA via
+    // overlay (each LBA's newest version <= read_lsn), reads every data-carrying LBA via
     // journal_->read_data(), verifies each LBA's checksum, and collapses any all-zero-content LBA to
     // a hole extent at read time (never at write time).
     async_result< craft::read_result > read_impl(int64_t read_lsn, uint64_t addr, uint64_t len, sisl::sg_list dest,
@@ -1712,8 +1711,7 @@ private:
                                                        sisl::sg_list dest, read_index_fn_t const& read_fn);
 
     // Core overlay-population rule shared by write()'s post-flight update and rebuild_overlay():
-    // highest-dLSN-wins per LBA -- an entry only replaces whatever's already at that LBA if dlsn is
-    // strictly greater than the recorded one. all_zeros populates the all_zeros marker (no blkid);
+    // adds dlsn's version of each LBA alongside any others. all_zeros populates the all_zeros marker (no blkid);
     // otherwise blkid is decomposed via multi_blk_id::iterate() into one single-block OverlayEntry
     // per LBA, paired with its csums[] entry.
     void populate_overlay(int64_t dlsn, lba_t start_lba, uint32_t nlbas, bool all_zeros,
@@ -1723,11 +1721,10 @@ private:
     // blkid is the peer's). A slot shorter than a page is a malformed record: logged, no entry.
     void populate_overlay_from_slot(int64_t lsn, JournalSlot const& slot, homestore::multi_blk_id const& blkid);
 
-    // Retires the overlay entry for each LBA in [start_lba, end_lba] whose recorded lsn equals retiring_lsn.
-    // A higher-dLSN entry for the same LBA (a later append not yet committed) survives. Used when commit applies
-    // a slot or skips an Empty one, and when apply frees an Empty slot's blocks.
+    // Retires retiring_lsn's overlay version of each LBA in [start_lba, end_lba]; other versions survive.
+    // Used when commit applies a slot or skips an Empty one, and when apply frees an Empty slot's blocks.
     void retire_overlay_range(lba_t start_lba, lba_t end_lba, int64_t retiring_lsn);
-    // Retires every overlay entry lsn still holds, over the range it was published over (no overlay scan, no I/O).
+    // Retires every overlay version lsn still holds, over the range it was published over (no overlay scan, no I/O).
     void retire_overlay_slot(int64_t lsn);
 
     // Claims lsn for one journal write, so pre-resolution, apply catch-up and write() never journal the same slot
@@ -1842,13 +1839,12 @@ private:
                                   // truncated_in_flight_, drain_waiters_, resuming_drains_, last_checkpoint_lsn_,
                                   // client_commit_lsn_, and the durable-state members (durable_ and its bookkeeping)
 
-    // One highest-dLSN-unapplied entry per LBA in (commit_lsn, last_append_lsn]: makes an appended-
-    // but-not-yet-committed write locally readable ahead of commit() applying it to the index.
+    // Every unapplied version of each LBA in (commit_lsn, last_append_lsn], by lsn: makes an appended-
+    // but-not-yet-committed write locally readable ahead of commit() applying it to the index. Older versions
+    // stay because a read at a horizon below a newer, unresolved write must still find them.
     //
-    // Size is bounded by the number of DISTINCT LBAs written since commit_lsn (highest-dLSN-wins
-    // collapses repeats to one entry each), not by write/dLSN count -- so its worst case is the
-    // volume's entire LBA space, reached only if commit() never advances (a permanently missing
-    // journal hole, or a client that stops calling keep_alive()/write() entirely). There is
+    // Size is bounded by the blocks written since commit_lsn, which grows without bound only if commit() never
+    // advances (a permanently missing journal hole, or a client that stops calling keep_alive()/write()). There is
     // deliberately no eviction/cap here: capping would mean either serving stale index data for an
     // evicted LBA that is genuinely only correct in the overlay, or rejecting new writes outright --
     // both are new backpressure semantics outside S3's scope. In practice this is kept in check by
@@ -1860,7 +1856,8 @@ private:
         homestore::csum_t csum{0};
         bool all_zeros{false};
     };
-    std::unordered_map< lba_t, OverlayEntry > overlay_;
+    using OverlayVersions = std::map< int64_t, OverlayEntry >; // by lsn
+    std::unordered_map< lba_t, OverlayVersions > overlay_;
     // The LBA range each lsn was published over, kept while the lsn still owns an overlay entry, so
     // retire_overlay_slot() visits only that range. Bounded by the overlay itself. Guarded by overlay_mu_.
     struct OverlayExtent {
@@ -1871,12 +1868,12 @@ private:
     std::unordered_map< int64_t, OverlayExtent > overlay_extent_;
     mutable std::mutex overlay_mu_; // lock order: state_mu_ before overlay_mu_
 
-    // Every overlay_ insert and erase goes through these two, which keep overlay_extent_'s counts. Caller holds
-    // overlay_mu_. The first publishes entry at lba (an lsn published over [start_lba, start_lba + nlbas)); the second
-    // erases it and returns the next iterator.
+    // Every overlay_ insert and erase goes through these, which keep overlay_extent_'s counts. Caller holds
+    // overlay_mu_. The first publishes entry as a version of lba (an lsn published over [start_lba, start_lba +
+    // nlbas)), keeping a version already published at that lsn; the others erase one version.
     void set_overlay_entry_locked(lba_t lba, OverlayEntry entry, lba_t start_lba, uint32_t nlbas);
-    std::unordered_map< lba_t, OverlayEntry >::iterator
-    drop_overlay_entry_locked(std::unordered_map< lba_t, OverlayEntry >::iterator it);
+    void drop_overlay_version_locked(lba_t lba, int64_t lsn);
+    OverlayVersions::iterator drop_overlay_version_locked(OverlayVersions& versions, OverlayVersions::iterator it);
 
     bool login_in_progress_{false};
     std::mutex login_mu_;

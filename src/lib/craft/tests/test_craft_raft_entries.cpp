@@ -2499,9 +2499,8 @@ TEST_F(CraftRaftEntriesTest, QueuedSyncVerdictStopsServingVoidedSlotAtCommit) {
     held.reset();
 }
 
-// An lsn's extent lasts only while it owns an overlay entry: later writes take over its LBAs, and the extent goes
-// with the last one, so the extents never outnumber the overlay.
-TEST_F(CraftRaftEntriesTest, SupersededWriteDropsItsOverlayExtent) {
+// Later writes to an lsn's LBAs add versions alongside its own, so its extent lasts until its versions are retired.
+TEST_F(CraftRaftEntriesTest, OverwrittenWriteKeepsItsOverlayExtent) {
     auto const write_at = [this](int64_t dlsn, uint64_t lba, uint64_t nlbas) {
         return homeblocks::detail::sync_get(
             dev_->write(craft::client_hdr{.term = 0, .commit_lsn = -1, .all_committed_lsn = -1}, dlsn,
@@ -2509,11 +2508,9 @@ TEST_F(CraftRaftEntriesTest, SupersededWriteDropsItsOverlayExtent) {
     };
     ASSERT_TRUE(write_at(/*dlsn=*/4, /*lba=*/5, /*nlbas=*/2).has_value()); // lbas 5..6
     ASSERT_TRUE(write_at(/*dlsn=*/6, /*lba=*/5, /*nlbas=*/1).has_value());
-    EXPECT_TRUE(dev_->overlay_has_extent(4)); // still owns lba 6
-
     ASSERT_TRUE(write_at(/*dlsn=*/7, /*lba=*/6, /*nlbas=*/1).has_value());
 
-    EXPECT_FALSE(dev_->overlay_has_extent(4));
+    EXPECT_TRUE(dev_->overlay_has_extent(4));
     EXPECT_TRUE(dev_->overlay_has_extent(6));
     EXPECT_TRUE(dev_->overlay_has_extent(7));
 }

@@ -1318,8 +1318,8 @@ TEST_F(CraftLoginTest, AFillInFlightAtOrBelowTheWatermarkIsKept) {
 }
 
 // Writes 0, 3 and 5 hit the same LBA, with 1, 2 and 4 missing, so none is indexed. A login at 4 drops 5, the LBA's
-// newest overlay entry, at commit; its apply makes 3 readable again.
-TEST_F(CraftLoginTest, ALoginRepublishesTheWriteItsTruncationUncovered) {
+// newest overlay version, at commit; 3 stays readable.
+TEST_F(CraftLoginTest, ALoginKeepsTheOlderWriteBelowItsWatermarkReadable) {
     for (int64_t dlsn : {0, 3, 5}) {
         auto w = homeblocks::detail::sync_get(
             dev_->write(craft::client_hdr{0, -1, -1}, dlsn, /*addr=*/0, k_page_size, sisl::sg_list{}));
@@ -1329,7 +1329,7 @@ TEST_F(CraftLoginTest, ALoginRepublishesTheWriteItsTruncationUncovered) {
     dev_->pause_apply();
 
     commit_login(/*term=*/1, /*rs_commit_lsn=*/4);
-    EXPECT_EQ(dev_->overlay_lsn_for(0), -1); // dropped at commit
+    EXPECT_EQ(dev_->overlay_lsn_for(0), 3);
 
     dev_->resume_apply();
 

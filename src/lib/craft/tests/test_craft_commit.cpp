@@ -238,8 +238,8 @@ protected:
     // Real write() call -- the only way to populate the overlay (write()'s post-flight block does
     // it unconditionally, regardless of indx_tbl_). Backed by a shared static buffer since write()
     // computes a per-LBA CRC over it.
-    auto do_write_data(uint64_t term, int64_t dlsn, lba_t lba, uint32_t nlbas) {
-        static std::vector< uint8_t > buf(16 * k_page_size, 0xAB);
+    auto do_write_data(uint64_t term, int64_t dlsn, lba_t lba, uint32_t nlbas, uint8_t fill = 0xAB) {
+        std::vector< uint8_t > buf(nlbas * k_page_size, fill);
         sisl::sg_list data;
         data.size = nlbas * k_page_size;
         data.iovs.push_back(iovec{buf.data(), data.size});
@@ -956,6 +956,47 @@ TEST_F(CraftCommitTest, CommitTransitionsReadFromOverlayToIndex) {
     EXPECT_EQ(dest_buf_, std::vector< uint8_t >(k_page_size, 0xAB)); // same content, now from the index
 }
 
+// An LBA's overwrite above the read horizon leaves its older, still uncommitted version readable at that horizon.
+TEST_F(CraftCommitTest, ReadBelowAnUncommittedOverwriteServesTheOlderVersion) {
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 0, /* lba = */ 0, /* nlbas = */ 1, 0x11).has_value());
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 1, /* lba = */ 0, /* nlbas = */ 1, 0x22).has_value());
+
+    auto r1 = do_read(/* read_lsn = */ 0, /* lba = */ 0, /* nlbas = */ 1);
+    ASSERT_TRUE(r1.has_value());
+    EXPECT_FALSE(r1->extents[0].hole);
+    EXPECT_EQ(dest_buf_, std::vector< uint8_t >(k_page_size, 0x11));
+
+    ASSERT_TRUE(do_commit(1).has_value());
+    EXPECT_EQ(dev_->overlay_lsn_for(0), -1);
+    auto r2 = do_read(/* read_lsn = */ 1, /* lba = */ 0, /* nlbas = */ 1);
+    ASSERT_TRUE(r2.has_value());
+    EXPECT_FALSE(r2->extents[0].hole);
+    EXPECT_EQ(dest_buf_, std::vector< uint8_t >(k_page_size, 0x22));
+}
+
+// The read's index lookup misses the slot, which a commit then indexes and retires from the overlay before the read
+// merges: the read still serves it.
+TEST_F(CraftCommitTest, ReadServesASlotCommittedAfterItsIndexLookup) {
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 0, /* lba = */ 0, /* nlbas = */ 1, 0x11).has_value());
+
+    dest_buf_.assign(k_page_size, 0xFF);
+    sisl::sg_list dest;
+    dest.size = dest_buf_.size();
+    dest.iovs.push_back(iovec{dest_buf_.data(), dest_buf_.size()});
+    auto r = homeblocks::detail::sync_get(dev_->read_with(
+        /* read_lsn = */ 0, 0, k_page_size, std::move(dest),
+        [this](lba_t s, lba_t e, std::vector< std::pair< VolumeIndexKey, VolumeIndexValue > >& out) {
+            auto const looked_up = index_.read_from_index(s, e, out);
+            EXPECT_TRUE(do_commit(0).has_value());
+            EXPECT_EQ(dev_->overlay_lsn_for(0), -1);
+            return looked_up;
+        }));
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r->extents.size(), 1u);
+    EXPECT_FALSE(r->extents[0].hole);
+    EXPECT_EQ(dest_buf_, std::vector< uint8_t >(k_page_size, 0x11));
+}
+
 // read()'s own term fencing -- mirrors write()'s TermRejection. The term check runs before the
 // !indx_tbl_ guard, so this is reachable even with indx_tbl_ == nullptr in this fixture.
 TEST_F(CraftCommitTest, ReadRejectsStaleTerm) {
@@ -1315,7 +1356,7 @@ TEST_F(CraftCommitTest, ALoginCommittingWhileAReadLooksUpTheIndexFailsTheRead) {
     auto const r = do_read_as(/*term=*/0, /*read_lsn=*/2, /*lba=*/0, /*nlbas=*/1,
                               [this] { commit_login(/*term=*/1, /*rs_commit_lsn=*/1); });
 
-    EXPECT_EQ(dev_->overlay_lsn_for(0), -1); // 2 is dropped, and 1 isn't back yet
+    EXPECT_EQ(dev_->overlay_lsn_for(0), 1); // 2 is dropped
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
 
