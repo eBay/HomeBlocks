@@ -1584,8 +1584,9 @@ private:
     };
     // truncate()'s state change, under state_mu_: InternalLogin's at its commit, so it lands in log order before a
     // later Sync's install. Also marks writes in flight above lsn in truncated_in_flight_. Fails with
-    // invalid_argument, changing nothing, below a slot already indexed or being indexed.
-    result< TailTruncation > truncate_tail_locked(int64_t lsn);
+    // invalid_argument, changing nothing, below a slot already indexed or being indexed. Install cleanup may bypass
+    // this guard only while the install barrier is up, to repeat a truncation after a failed completion save.
+    result< TailTruncation > truncate_tail_locked(int64_t lsn, bool install_cleanup = false);
     // truncate()'s I/O, after truncate_tail_locked(): waits for writes in flight, frees the dropped slots (to_free),
     // and re-publishes the overlay if entries were dropped from it (republish). If that fails it faults the partition
     // and returns INTERNAL_ERROR. `who` prefixes its logs.

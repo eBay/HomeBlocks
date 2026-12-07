@@ -1170,10 +1170,11 @@ async_status CraftReplDev::login_install(AsyncMutex::Lock const& lock, int64_t r
 // InternalLogin runs it on the RAFT commit thread under apply_mu_ and state_mu_, so IO waits for it: it costs the
 // dropped range, plus a scan of the overlay. A member with a long, sparse stale tail stalls that long.
 
-result< CraftReplDev::TailTruncation > CraftReplDev::truncate_tail_locked(int64_t lsn) {
+result< CraftReplDev::TailTruncation > CraftReplDev::truncate_tail_locked(int64_t lsn, bool install_cleanup) {
     // Dropping an indexed slot, or one a running commit_impl() has started indexing, would leave the index pointing at
-    // freed blocks.
-    if (lsn < std::max(state_.commit_lsn, indexing_lsn_)) {
+    // freed blocks. Install cleanup may repeat a truncation after a failed completion save has advanced the in-memory
+    // commit frontier; the install barrier and its durable frontier make that repeated cleanup safe.
+    if (lsn < std::max(state_.commit_lsn, indexing_lsn_) && !(install_cleanup && installing_.load())) {
         LOGE("truncate to {} rejected: below commit_lsn {} (indexing_lsn {})", lsn, state_.commit_lsn, indexing_lsn_);
         return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
@@ -6551,9 +6552,11 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     // truncate and reclaim to the commit the barrier voided the tail above, as the first attempt did. Nothing moves the
     // image's frontier while the barrier is up (advance_durable_commit()).
     int64_t own_commit;
+    std::set< int64_t > own_empty_lsns;
     {
         std::lock_guard lk{state_mu_};
         own_commit = durable_.durable_commit_lsn;
+        own_empty_lsns = empty_lsns_;
     }
     // The regions' index entries durable before the state says the volume is the snapshot's. This member's own
     // commits were checkpointed when the barrier went up (begin_snapshot_install()), and nothing has changed since in a
@@ -6567,7 +6570,17 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     // Drop the whole journal. Above this member's own commit_lsn: truncate() frees those slots' blocks (nothing indexed
     // them); their records were voided when the barrier went up. At or below: reclaimed after the state is durable,
     // the blocks staying with whatever the index still maps.
-    if (auto r = detail::sync_get(truncate(own_commit)); !r) return std::unexpected(r.error());
+    TailTruncation dropped;
+    {
+        std::lock_guard lk{state_mu_};
+        auto r = truncate_tail_locked(own_commit, true);
+        if (!r) return std::unexpected(r.error());
+        dropped = std::move(*r);
+        empty_lsns_.insert(own_empty_lsns.begin(), own_empty_lsns.end());
+        durable_.empty_lsns.insert(own_empty_lsns.begin(), own_empty_lsns.end());
+    }
+    if (auto r = detail::sync_get(finish_tail_truncation(dropped.slots, dropped.overlay_dropped, "truncate")); !r)
+        return std::unexpected(r.error());
     if (!control_only) release_snapshot_frees();
     int64_t commit, last_append, gate;
     uint64_t term;

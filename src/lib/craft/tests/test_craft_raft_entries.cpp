@@ -3893,6 +3893,11 @@ TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApp
         EXPECT_TRUE(dev_->is_missing(l)) << "slot " << l;
     EXPECT_FALSE(dev_->is_missing(7));
     EXPECT_TRUE(dev_->durable_state().empty_lsns.contains(7));
+    auto const w = homeblocks::detail::sync_get(
+        dev_->write(craft::client_hdr{.term = 0, .commit_lsn = -1, .all_committed_lsn = -1}, /*dlsn=*/7,
+                    /*addr=*/0, /*len=*/k_page_size, sisl::sg_list{}));
+    ASSERT_FALSE(w.has_value());
+    EXPECT_EQ(w.error(), make_error_condition(volume_error::EMPTY_SLOT));
 }
 
 // A queued entry the snapshot covers still frees the slots it chose at commit (a Sync's voided ones here): truncate()
