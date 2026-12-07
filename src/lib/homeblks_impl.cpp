@@ -26,6 +26,7 @@
 #include <homestore/index_service.hpp>
 #include <sisl/async/when_all.hpp>
 #include <sisl/options/options.h>
+#include <sisl/settings/settings.hpp>
 #include "homeblks_impl.hpp"
 #include "listener.hpp"
 #include "coro_helpers.hpp"
@@ -365,15 +366,19 @@ void HomeBlocksImpl::init_homestore() {
                                                index_chunk_selector_) // custom index chunk selector
                           .with_fault_containment(std::make_unique< HBFCSvcCB >(this))
                           .with_repl_data_service(repl_app, volume_chunk_selector_) // custom volume chunk selector
-                          .start(hs_input_params{.devices = device_info, .app_mem_size = app_mem_size},
-                                 [this]() { register_metablk_cb(); });
+                          .start(hs_input_params{.devices = device_info, .app_mem_size = app_mem_size}, [this]() {
+                              check_craft_journal_flush_settings();
+                              register_metablk_cb();
+                          });
     } else {
         need_format = homestore::hs()
                           ->with_index_service(std::make_unique< HBIndexSvcCB >(this),
                                                index_chunk_selector_)               // custom index chunk selector
                           .with_repl_data_service(repl_app, volume_chunk_selector_) // custom volume chunk selector
-                          .start(hs_input_params{.devices = device_info, .app_mem_size = app_mem_size},
-                                 [this]() { register_metablk_cb(); });
+                          .start(hs_input_params{.devices = device_info, .app_mem_size = app_mem_size}, [this]() {
+                              check_craft_journal_flush_settings();
+                              register_metablk_cb();
+                          });
     }
 
     auto const hs_chunk_sz = get_chunk_size();
@@ -486,6 +491,19 @@ void HomeBlocksImpl::on_hb_meta_blk_found(sisl::byte_view const& buf, void* cook
 
     // avoid doing sb meta blk write in callback which will cause deadlock;
     // the 1st CP should flush all dirty SB before taking traffic;
+}
+
+// A CRAFT journal write completes under the log flush lock on the flushing thread, and write_slot hands its resume to a
+// worker: a worker that flushed could be handed its own resume and deadlock. Read through sisl's registry: HomeStore
+// doesn't export its settings schema.
+void HomeBlocksImpl::check_craft_journal_flush_settings() const {
+    if (!is_craft()) return;
+    auto const settings = sisl::SettingsFactoryRegistry::instance().get_json();
+    auto const hs = settings.find("homestore_config");
+    RELEASE_ASSERT(hs != settings.end(), "CRAFT mode: HomeStore's settings are not registered");
+    auto const logstore = hs->find("logstore");
+    bool const dedicated = logstore == hs->end() || logstore->value("flush_only_in_dedicated_thread", true);
+    RELEASE_ASSERT(dedicated, "CRAFT mode needs HomeStore's logstore.flush_only_in_dedicated_thread");
 }
 
 void HomeBlocksImpl::register_metablk_cb() {

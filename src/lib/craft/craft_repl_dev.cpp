@@ -357,8 +357,12 @@ public:
                              "journal write lsn={} completed by a flush on a worker reactor, which the hand-off below "
                              "can pick and run inline under the flush lock",
                              lsn);
-                iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
-                                        [w = std::move(w)]() mutable { w->complete(true); });
+                if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                            [w = std::move(w)]() mutable { w->complete(true); }) == 0) {
+                    LOGE("journal write lsn={} written, but no worker reactor took its resume: its deadline ends the "
+                         "wait",
+                         lsn);
+                }
             });
         if (write_ret < 0) {
             LOGE("write_async rejected lsn={}: log store or logdev is stopping; callback will not fire", lsn);
@@ -562,8 +566,13 @@ public:
         auto const sent = iomanager.run_on_forget(
             homestore::logstore_service().flush_reactor(), [logstore = logstore_, upto, truncated] {
                 bool const ok = logstore->truncate(static_cast< homestore::logstore_seq_num_t >(upto));
-                iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
-                                        [truncated, ok]() mutable { truncated->complete(ok); });
+                if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                            [truncated, ok]() mutable { truncated->complete(ok); }) == 0) {
+                    // The reclaim has no deadline to end its wait; truncate() has released the flush lock by now.
+                    LOGW("journal reclaim to {}: no worker reactor took its resume, resuming on the log flush reactor",
+                         upto);
+                    truncated->complete(ok);
+                }
             });
         if (sent == 0) co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
         if (!co_await *truncated) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
@@ -2962,8 +2971,9 @@ async_result< craft::read_result > CraftReplDev::read_impl(int64_t read_lsn, uin
              max_io_len);
         co_return std::unexpected(make_error_condition(std::errc::invalid_argument));
     }
-    // read_lsn=-1 means nothing is committed yet: the horizon check below rejects it as HORIZON_STALE
-    // once the index holds anything, so it only ever serves zeros for a never-committed volume.
+    // read_lsn=-1 means nothing is committed yet: the overlay clamp (lsn <= read_lsn) skips every in-flight write,
+    // and the horizon check below rejects it as HORIZON_STALE once the index holds anything, so it only ever serves
+    // zeros for a never-committed volume.
     if (read_lsn < -1) {
         LOGW("read rejected: negative read_lsn={}", read_lsn);
         co_return std::unexpected(make_error_condition(std::errc::invalid_argument));

@@ -378,6 +378,7 @@ public:
 private:
     // Should only be called for first-time-boot
     void superblk_init();
+    void check_craft_journal_flush_settings() const;
     void register_metablk_cb();
 
     void get_dev_info(std::vector< homestore::dev_info >& device_info, bool& has_data_dev, bool& has_fast_dev);

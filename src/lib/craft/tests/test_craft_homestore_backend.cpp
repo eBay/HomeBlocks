@@ -76,7 +76,7 @@ void write_raw_blob(shared< homestore::home_log_store > const& logstore, int64_t
     auto write_ret = logstore->write_async(
         static_cast< homestore::logstore_seq_num_t >(lsn), blob, nullptr,
         [va](homestore::logstore_seq_num_t, sisl::io_blob&, homestore::logdev_key, void*) mutable {
-            iomanager.run_on_forget(iomgr::reactor_regex::least_busy_io,
+            iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
                                     [va = std::move(va)]() mutable { va->complete(true); });
         });
     ASSERT_GE(write_ret, 0);
@@ -213,7 +213,7 @@ TEST_F(CraftHomeStoreBackendTest, AReclaimOnAWorkerCompletesPendingWritesOffIt) 
     }
     homeblocks::detail::detach(write_then_read(backend, 3, out));
 
-    iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [backend, out] {
+    auto const sent = iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [backend, out] {
         homeblocks::detail::detach(
             [](std::shared_ptr< CraftJournalBackend > b, std::shared_ptr< Outcome > o) -> async_status {
                 auto const r = co_await b->reclaim_upto(2);
@@ -221,6 +221,7 @@ TEST_F(CraftHomeStoreBackendTest, AReclaimOnAWorkerCompletesPendingWritesOffIt) 
                 co_return homestore::ok();
             }(backend, out));
     });
+    ASSERT_NE(sent, 0) << "no worker reactor took the reclaim";
 
     std::unique_lock lk{out->mu};
     ASSERT_TRUE(out->cv.wait_for(lk, std::chrono::seconds{20}, [&] {
