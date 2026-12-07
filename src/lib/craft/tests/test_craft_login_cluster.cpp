@@ -31,6 +31,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <thread>
 #include <vector>
 #include <sisl/logging/logging.h>
@@ -793,6 +794,32 @@ TEST_F(CraftPeerWireTest, AnEmptyReplyAsksAnotherMember) {
     ASSERT_TRUE(none.has_value()) << none.error().message();
     EXPECT_TRUE(none->slots.empty());
     EXPECT_EQ(none->next, -1);
+}
+
+// When no other member leads (here, this member does), the donors take turns: a caller that discards what one sent
+// (catch-up drops the slots a login dropped, from a donor that missed the login) gets another donor's copy on its
+// next pass, not the same one again.
+TEST_F(CraftPeerWireTest, ARangeFetchRotatesTheDonorsAfterTheLeader) {
+    cluster_.write(1, 0, /*lba=*/3);
+    cluster_.write(2, 0, /*lba=*/5);
+
+    std::set< uint64_t > seen;
+    for (int pass = 0; pass < 2; ++pass) {
+        auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
+        ASSERT_TRUE(r.has_value()) << r.error().message();
+        ASSERT_EQ(r->slots.size(), size_t{1});
+        seen.insert(r->slots[0].lba_off_bytes);
+    }
+    EXPECT_EQ(seen, (std::set< uint64_t >{3u * k_page_size, 5u * k_page_size}));
+
+    // A member that leads stays first on every pass.
+    cluster_.elect(2);
+    for (int pass = 0; pass < 3; ++pass) {
+        auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
+        ASSERT_TRUE(r.has_value()) << r.error().message();
+        ASSERT_EQ(r->slots.size(), size_t{1});
+        EXPECT_EQ(r->slots[0].lba_off_bytes, 5u * k_page_size) << "pass " << pass;
+    }
 }
 
 // A reply whose `next` or retention floor is a sentinel other than -1, or whose floor is above the request, is refused

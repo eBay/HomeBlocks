@@ -15,6 +15,7 @@
 #include "craft_peer_transport.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <limits>
@@ -177,7 +178,7 @@ public:
         auto const ranges = ranges_of(lsns);
         Deadline const deadline{timeout_ms};
         std::error_condition last = std::make_error_condition(std::errc::host_unreachable);
-        for (auto const& member : leader_first()) {
+        for (auto const& member : donors()) {
             auto r = co_await fetch_every(member, ranges, deadline);
             if (r) co_return std::move(*r);
             last = r.error();
@@ -218,7 +219,7 @@ public:
         Deadline const deadline{timeout_ms};
         std::error_condition last = std::make_error_condition(std::errc::host_unreachable);
         std::optional< FetchRangeResult > empty;
-        for (auto const& member : leader_first()) {
+        for (auto const& member : donors()) {
             if (deadline.passed()) break;
             auto r = co_await fetch_once(member, asked, max_bytes, deadline);
             if (!r) {
@@ -262,6 +263,19 @@ private:
         auto const leader = rpc_->leader();
         if (auto it = std::find(members.begin(), members.end(), leader); it != members.end())
             std::rotate(members.begin(), it, it + 1);
+        return members;
+    }
+
+    // The donors of a slot fetch: the RAFT leader first, then the others in an order that rotates with each call. A
+    // caller may discard what a donor sends (catch-up drops the slots a login dropped, from a donor that missed the
+    // login) and ask again later; with a fixed order the same donor would answer every pass, and those slots would
+    // stay missing although another donor holds them.
+    std::vector< craft::peer_id_t > donors() {
+        auto members = leader_first();
+        auto const first = members.begin() + (!members.empty() && members.front() == rpc_->leader() ? 1 : 0);
+        if (auto const n = members.end() - first; n > 1)
+            std::rotate(first, first + static_cast< std::ptrdiff_t >(rotation_++ % static_cast< size_t >(n)),
+                        members.end());
         return members;
     }
 
@@ -380,6 +394,7 @@ private:
     unique< CraftGroupRpc > rpc_;
     volume_id_t partition_;
     uint32_t lba_size_;
+    std::atomic< size_t > rotation_{0};
 };
 
 } // namespace
