@@ -565,7 +565,11 @@ public:
         auto const truncated = std::make_shared< sisl::async::value_awaitable< bool > >();
         auto const sent = iomanager.run_on_forget(
             homestore::logstore_service().flush_reactor(), [logstore = logstore_, upto, truncated] {
-                bool const ok = logstore->truncate(static_cast< homestore::logstore_seq_num_t >(upto));
+                // Off run_reclaim()'s own handler: a throw here would end this message and leave the reclaim waiting.
+                bool ok = false;
+                try {
+                    ok = logstore->truncate(static_cast< homestore::logstore_seq_num_t >(upto));
+                } catch (std::exception const& e) { LOGE("journal truncate to {} threw: {}", upto, e.what()); }
                 if (iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
                                             [truncated, ok]() mutable { truncated->complete(ok); }) == 0) {
                     // The reclaim has no deadline to end its wait; truncate() has released the flush lock by now.
