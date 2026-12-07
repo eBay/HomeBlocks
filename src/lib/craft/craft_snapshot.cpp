@@ -110,6 +110,11 @@ bool valid_tuple(control_tuple const& t) {
     for (size_t i = 1; i < t.logins.size(); ++i) {
         if (t.logins[i].first <= t.logins[i - 1].first || t.logins[i].second < t.logins[i - 1].second) return false;
     }
+    // A logout ends a session the tuple has: its own, or one in its login history. The receiver's image requires it of
+    // the merged state (decode_durable_state()), and the merge only raises the terms on both sides, so a tuple that
+    // holds it keeps it; one that doesn't would install an image the restart refuses, faulting the replica.
+    if (t.logged_out_term > std::max(t.session_term, t.logins.empty() ? uint64_t{0} : t.logins.back().first))
+        return false;
     return true;
 }
 

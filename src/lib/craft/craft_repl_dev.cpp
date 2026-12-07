@@ -2338,6 +2338,10 @@ async_status CraftReplDev::advance_durable_commit(int64_t lsn) {
     {
         std::lock_guard lk{state_mu_};
         if (lsn <= durable_.durable_commit_lsn) co_return ok();
+        // Not behind an install barrier: its image keeps the frontier the barrier saved, the commit its install voids
+        // the tail above (complete_snapshot_install()); a failed completion leaves the snapshot's W in memory, which a
+        // shutdown's checkpoint (advance_frontier_to_commit()) would otherwise save. The completion moves it.
+        if (installing_.load()) co_return ok();
         // The verdicts at or below it stay: a client that lost a resolution reply asks again, and a late write to a
         // voided slot must still be refused, not acked as already written.
         durable_.durable_commit_lsn = lsn;
@@ -6279,13 +6283,10 @@ bool CraftReplDev::snapshot_read_blocks(homestore::blk_id const& blocks, uint8_t
 // ─── snapshot install, the receiver's side (resync.md 4.9) ──────────────────
 
 shared< void > CraftReplDev::admit_snapshot_read() {
-    active_ops_.fetch_add(1);
-    if (installing_.load()) {
-        active_ops_.fetch_sub(1);
-        return nullptr;
-    }
+    auto admission = admit_op();
+    if (!admission) return nullptr;
     // The caller holds the device (the transfer's source does) for as long as it holds this.
-    return shared< void >(this, [](CraftReplDev* dev) { dev->active_ops_.fetch_sub(1); });
+    return std::make_shared< OpAdmission >(std::move(admission));
 }
 
 bool CraftReplDev::snapshot_drained() {
@@ -6545,10 +6546,14 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
                                                bool control_only) {
     if (!installing_.load()) return std::unexpected(make_error_condition(std::errc::operation_not_permitted));
     auto const& t = meta.tuple;
+    // This member's own commit_lsn as the barrier saved it (begin_snapshot_install()), not as memory has it: a
+    // completion whose save failed left the snapshot's W in memory and restored the barrier's image, and its retry must
+    // truncate and reclaim to the commit the barrier voided the tail above, as the first attempt did. Nothing moves the
+    // image's frontier while the barrier is up (advance_durable_commit()).
     int64_t own_commit;
     {
         std::lock_guard lk{state_mu_};
-        own_commit = state_.commit_lsn;
+        own_commit = durable_.durable_commit_lsn;
     }
     // The regions' index entries durable before the state says the volume is the snapshot's. This member's own
     // commits were checkpointed when the barrier went up (begin_snapshot_install()), and nothing has changed since in a

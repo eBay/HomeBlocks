@@ -142,6 +142,21 @@ TEST(CraftSnapshotFormat, InvalidPayloadsAreRefused) {
         EXPECT_FALSE(decode(buf.data(), buf.size()));
     }
 
+    // A logout of a session the tuple doesn't have: an image the receiver's restart would refuse.
+    m = sample_meta();
+    m.tuple.logged_out_term = 8; // session 7, logins through 7
+    m.digest = tuple_digest(m.tuple);
+    buf = encode(m);
+    EXPECT_FALSE(decode(buf.data(), buf.size())) << "logout of a session the tuple doesn't have";
+    m.tuple.logged_out_term = 7;
+    m.digest = tuple_digest(m.tuple);
+    buf = encode(m);
+    EXPECT_TRUE(decode(buf.data(), buf.size())) << "logout of its own session";
+    m.tuple.session_term = 5;
+    m.digest = tuple_digest(m.tuple);
+    buf = encode(m);
+    EXPECT_TRUE(decode(buf.data(), buf.size())) << "logout of a login in its history";
+
     // A watermark below -1, the first login's included (the RAFT parsers refuse them, and the merge doesn't parse), or
     // INT64_MAX (reserved, and the completion computes a watermark + 1).
     for (int64_t const bad : {int64_t{-2}, std::numeric_limits< int64_t >::max()}) {

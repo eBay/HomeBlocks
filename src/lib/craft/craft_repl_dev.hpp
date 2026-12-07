@@ -2074,6 +2074,7 @@ private:
     class OpAdmission {
     public:
         explicit OpAdmission(CraftReplDev* dev) : dev_{dev} {}
+        OpAdmission(OpAdmission&& o) noexcept : dev_{std::exchange(o.dev_, nullptr)} {}
         OpAdmission(OpAdmission const&) = delete;
         OpAdmission& operator=(OpAdmission const&) = delete;
         ~OpAdmission() {

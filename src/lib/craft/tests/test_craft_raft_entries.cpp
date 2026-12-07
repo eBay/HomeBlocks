@@ -3940,6 +3940,58 @@ TEST_F(CraftRaftEntriesTest, ARetriedCompletionStillFreesTheSlotsOfTheEntriesItC
     EXPECT_GT(journal_->free_data_calls, after_failed) << "slot 5, the covered Sync's, freed by the retry";
 }
 
+// A full install whose save failed leaves the snapshot's W in memory. Its retry truncates and reclaims to this
+// member's own commit, as the barrier saved it, not to W.
+TEST_F(CraftRaftEntriesTest, ARetriedFullCompletionReclaimsToTheCommitTheBarrierSaved) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    ASSERT_EQ(dev_->durable_state().durable_commit_lsn, 3);
+
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 8, .sync_watermark = 8}};
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->complete_snapshot_install(meta, /*w_hi=*/8, *p, /*control_only=*/false));
+    store->fail_persist = false;
+    EXPECT_EQ(dev_->commit_lsn(), 8) << "the failed attempt's W, in memory";
+    EXPECT_EQ(dev_->durable_state().durable_commit_lsn, 3) << "the barrier's image";
+    EXPECT_EQ(journal_->reclaimed, -1) << "nothing reclaimed before the save";
+
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/8, *p, /*control_only=*/false);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_EQ(journal_->reclaimed, 3) << "this member's own commit, not W";
+    EXPECT_EQ(dev_->commit_lsn(), 8);
+    EXPECT_EQ(store->saved->durable_commit_lsn, 8);
+}
+
+// Behind the barrier, a shutdown's checkpoint doesn't save the W a failed completion left in memory as the frontier:
+// the restart comes back behind the barrier with this member's own commit, which the retried install truncates to.
+TEST_F(CraftRaftEntriesTest, AShutdownBehindTheBarrierKeepsTheFrontierItSaved) {
+    auto* store = with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 8, .sync_watermark = 8}};
+    store->fail_persist = true;
+    EXPECT_FALSE(dev_->complete_snapshot_install(meta, /*w_hi=*/8, *p, /*control_only=*/false));
+    store->fail_persist = false;
+
+    homeblocks::detail::sync_get([](CraftReplDev* dev) -> async_status {
+        (void)co_await dev->stop(/*keep_queued=*/true);
+        co_return ok();
+    }(dev_.get()));
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->durable_commit_lsn, 3);
+    EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
+}
+
 // The Sync watermark can be above the journal tail: the slots up to it were never received here.
 TEST_F(CraftRaftEntriesTest, RestartRaisesLastAppendToTheSyncWatermark) {
     restart(sample_state(), page_slots({0, 1, 2}));

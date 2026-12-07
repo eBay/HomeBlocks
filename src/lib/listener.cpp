@@ -840,10 +840,11 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         }
         // The regions' geometry, checked against the volume it installs into before anything is replaced: the meta's
         // own checks only see it is consistent with itself, and a meta of zero regions for a non-empty volume would
-        // replace nothing, then certify W over an index that never got the data.
+        // replace nothing, then certify W over an index that never got the data. Parsed once: a replica created below
+        // from the snapshot is created from this definition.
+        auto def = parse_create_volume(sisl::blob{const_cast< uint8_t* >(meta.volume_def.data()),
+                                                  static_cast< uint32_t >(meta.volume_def.size())});
         {
-            auto const def = parse_create_volume(sisl::blob{const_cast< uint8_t* >(meta.volume_def.data()),
-                                                            static_cast< uint32_t >(meta.volume_def.size())});
             auto const fits = [&meta](uint64_t size_bytes, uint64_t page_size) {
                 return page_size > 0 && meta.lba_size == page_size && meta.total_lbas == size_bytes / page_size;
             };
@@ -867,16 +868,10 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         }
         if (!dev) {
             // No replica here: a learner, or a member that lost it. The snapshot compacted the CreateVolume entry away.
-            auto info = parse_create_volume(sisl::blob{const_cast< uint8_t* >(meta.volume_def.data()),
-                                                       static_cast< uint32_t >(meta.volume_def.size())});
-            if (!info) {
-                LOGE("group={}: the snapshot's volume definition doesn't parse", group);
-                return;
-            }
             // The members are the receiving group's, not the definition's: a member that joined after the snapshot
             // was taken isn't in the definition, which validate_craft_volume() would then refuse here every time.
             if (auto const rd = device(); rd && !is_going_away(*rd)) {
-                if (auto members = rd->get_replication_quorum(); !members.empty()) info->members = std::move(members);
+                if (auto members = rd->get_replication_quorum(); !members.empty()) def->members = std::move(members);
             }
             // The install's intent, saved before the volume's first record: a restart that finds the volume finds this
             // too, and holds the empty replica behind the barrier before publishing it
@@ -888,7 +883,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             intent.next_region = craft_snapshot::snapshot_receive_sb_t::k_volume_pending;
             recv_ = receive_state{.hdr = intent, .meta = meta};
             save_receive_state();
-            if (auto r = hb_->create_craft_volume_from_snapshot(std::move(*info)); !r) {
+            if (auto r = hb_->create_craft_volume_from_snapshot(std::move(*def)); !r) {
                 LOGE("group={}: creating the volume for the snapshot failed: {}", group, r.error().message());
                 return;
             }
