@@ -1514,6 +1514,36 @@ TEST_F(CraftCommitTest, ReadRejectsHorizonAdvancedDuringIndexQuery) {
     EXPECT_EQ(r.error(), make_error_condition(volume_error::HORIZON_STALE));
 }
 
+// A commit run has put slot 2 in the index but not yet published commit_lsn: a read at 1 over slot 2's LBA would find
+// slot 2's value in the index, so it must be rejected.
+TEST_F(CraftCommitTest, ReadRejectsASlotIndexedAboveItBeforeCommitLsnAdvances) {
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 0, /* lba = */ 1, /* nlbas = */ 1).has_value());
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 1, /* lba = */ 2, /* nlbas = */ 1).has_value());
+    ASSERT_TRUE(do_write_data(0, /* dlsn = */ 2, /* lba = */ 0, /* nlbas = */ 1).has_value());
+    bool read_ran = false;
+
+    auto r = homeblocks::detail::sync_get(dev_->commit_with(
+        /* upto_lsn = */
+        2,
+        [&](lba_t s, lba_t e, std::unordered_map< lba_t, BlockInfo >& info) {
+            auto const put = index_.write_to_index(s, e, info);
+            if (s == 0) {
+                read_ran = true;
+                auto const read = do_read(/* read_lsn = */ 1, /* lba = */ 0, /* nlbas = */ 1);
+                EXPECT_FALSE(read.has_value());
+                if (!read) { EXPECT_EQ(read.error(), make_error_condition(volume_error::HORIZON_STALE)); }
+                EXPECT_LE(dev_->commit_lsn(), 1);
+            }
+            return put;
+        },
+        [this](lba_t s, lba_t e, std::vector< homestore::blk_id >& freed) {
+            return index_.delete_lba_range(s, e, freed);
+        }));
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(read_ran);
+    EXPECT_EQ(dev_->commit_lsn(), 2);
+}
+
 // ── read() negative read_lsn ──────────────────────────────────────────────────
 
 TEST_F(CraftCommitTest, ReadBeforeFirstCommitIsAHole) {
