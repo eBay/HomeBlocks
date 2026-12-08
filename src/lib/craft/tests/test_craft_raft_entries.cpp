@@ -52,6 +52,7 @@
 
 #include <boost/uuid/random_generator.hpp>
 #include <gtest/gtest.h>
+#include <homestore/crc.hpp>
 #include <cstring>
 #include <deque>
 #include <future>
@@ -151,8 +152,16 @@ public:
 
     async_status free_slot(int64_t lsn) override { return mock_free_slot(*this, lsn); }
 
-    async_status read_data(homestore::multi_blk_id, sisl::sg_list&) override {
-        co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    // Every byte a read returns, if set; reads aren't supported otherwise. on_read runs once a read has filled its
+    // buffer, before it returns (a free that lands during the read).
+    std::optional< uint8_t > read_fill;
+    std::function< void() > on_read;
+    async_status read_data(homestore::multi_blk_id, sisl::sg_list& sg) override {
+        if (!read_fill) co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+        for (auto const& v : sg.iovs)
+            std::memset(v.iov_base, *read_fill, v.iov_len);
+        if (on_read) std::exchange(on_read, nullptr)();
+        co_return ok();
     }
 
     // The blocks committed, as {first block, recovering}.
@@ -194,10 +203,20 @@ public:
 
 // A peer serves a data slot's bytes with it (catch-up and pre-resolution refuse a data slot without them): a slot a
 // test built without any gets a zero-filled buffer of its length. Shared and never written, so slots can be copied.
+// Its checksums are made to match, as a requester checks them (one per page), with the seed craft_repl_dev.cpp sums
+// with.
+static constexpr homestore::csum_t k_test_crc16_seed = 0x8005;
+inline void seal_payload(JournalSlot& slot) {
+    auto const* bytes = static_cast< uint8_t const* >(slot.data.iovs.at(0).iov_base);
+    slot.csums.clear();
+    for (uint32_t off = 0; off < slot.len_bytes; off += k_page_size)
+        slot.csums.push_back(crc16_t10dif(k_test_crc16_seed, bytes + off, k_page_size));
+}
 inline void attach_payload(JournalSlot& slot) {
     if (slot.is_empty || slot.all_zeros || slot.len_bytes == 0 || slot.data.size != 0) return;
     static std::vector< uint8_t > zeros(1 << 20, 0);
     slot.data = sisl::sg_list{.size = slot.len_bytes, .iovs = {iovec{zeros.data(), slot.len_bytes}}};
+    seal_payload(slot);
 }
 
 // ── peer fetcher mock ─────────────────────────────────────────────────────────
@@ -2668,7 +2687,10 @@ JournalSlot page_slot(int64_t lsn, bool zeros = false) {
                      .lba_off_bytes = static_cast< lba_t >(lsn) * k_page_size,
                      .len_bytes = k_page_size,
                      .csums = zeros ? std::vector< homestore::csum_t >{} : std::vector< homestore::csum_t >{1}};
-    if (!zeros) slot.data = sisl::sg_list{.size = k_page_size, .iovs = {iovec{page.data(), k_page_size}}};
+    if (!zeros) {
+        slot.data = sisl::sg_list{.size = k_page_size, .iovs = {iovec{page.data(), k_page_size}}};
+        seal_payload(slot);
+    }
     return slot;
 }
 
@@ -2687,6 +2709,11 @@ CraftDurableState sample_state() {
                              .durable_commit_lsn = 1,
                              .sync_watermark = 6,
                              .empty_lsns = {4}};
+}
+
+// A keep_alive reporting the set-wide committed prefix: it drives the journal reclaim.
+auto keep_alive_with(CraftReplDev& dev, int64_t all_committed_lsn) {
+    return homeblocks::detail::sync_get(dev.keep_alive(craft::client_hdr{dev.term(), -1, all_committed_lsn}));
 }
 
 // An index that maps each LBA to its block, and reports what each write replaces and each delete unmaps.
@@ -3001,9 +3028,10 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
 
 // ── codec ──
 
-// v7 carries the RAFT term of the entries committed, v6 a snapshot install's journal floor, read gate and snapshot
-// index and the RetainFrom pins, v5 logged_out_term, v4 the fence and aborted_upto. An older image decodes with the
-// fields it lacks at their defaults, because none of them existed when it was written.
+// v8 carries where superseded blocks started being held, v7 the RAFT term of the entries committed, v6 a snapshot
+// install's journal floor, read gate and snapshot index and the RetainFrom pins, v5 logged_out_term, v4 the fence and
+// aborted_upto. An older image decodes with the fields it lacks at their defaults, because none of them existed when it
+// was written; a v7 or older one with the hold unknown, as the code that wrote it freed superseded blocks earlier.
 TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImages) {
     auto s = sample_state();
     s.fence_term = 4;
@@ -3016,20 +3044,21 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     s.install_raft_idx = 200;
     s.install_voided = {12, 13, 15};
     s.raft_term = 6;
+    s.hold_superseded_from = 14;
     {
-        auto const v7 = encode_durable_state(s);
-        auto const d7 = decode_durable_state(v7.data(), v7.size());
-        ASSERT_TRUE(d7);
-        EXPECT_EQ(*d7, s);
+        auto const v8 = encode_durable_state(s);
+        auto const d8 = decode_durable_state(v8.data(), v8.size());
+        ASSERT_TRUE(d8);
+        EXPECT_EQ(*d8, s);
         auto bad = s;
         bad.install_voided.clear();
         auto img = encode_durable_state(bad);
-        img.insert(img.end(), v7.end() - sizeof(int64_t), v7.end()); // a voided dLSN the header doesn't count
+        img.insert(img.end(), v8.end() - sizeof(int64_t), v8.end()); // a voided dLSN the header doesn't count
         EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
     }
     // The older images below are cut from one with nothing voided, as the voided dLSNs end the image.
     s.install_voided.clear();
-    auto const v7 = encode_durable_state(s);
+    auto const v8 = encode_durable_state(s);
 
     constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
@@ -3037,18 +3066,25 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     // the install fields, and the voided dLSNs' and the pins' counts
     constexpr size_t k_v6_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t);
     constexpr size_t k_v7_header = k_v6_header + sizeof(uint64_t); // the RAFT term
+    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);  // where superseded blocks started being held
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
-    auto const older = [&v7](size_t header, uint32_t version) {
-        std::vector< uint8_t > img(v7.begin(), v7.begin() + header);
-        img.insert(img.end(), v7.begin() + k_v7_header, v7.end());
+    auto const older = [&v8](size_t header, uint32_t version) {
+        std::vector< uint8_t > img(v8.begin(), v8.begin() + header);
+        img.insert(img.end(), v8.begin() + k_v8_header, v8.end());
         std::memcpy(img.data() + 8, &version, sizeof(version));
         return img;
     };
 
+    auto const v7 = older(k_v7_header, 7); // superseded blocks freed at the durable frontier
+    auto const d7 = decode_durable_state(v7.data(), v7.size());
+    ASSERT_TRUE(d7);
+    auto expected = s;
+    expected.hold_superseded_from = CraftDurableState::k_hold_unknown;
+    EXPECT_EQ(*d7, expected);
+
     auto const v6 = older(k_v6_header, 6); // no RAFT term
     auto const d6 = decode_durable_state(v6.data(), v6.size());
     ASSERT_TRUE(d6);
-    auto expected = s;
     expected.raft_term = 0;
     EXPECT_EQ(*d6, expected);
 
@@ -3387,8 +3423,9 @@ TEST_F(CraftRaftEntriesTest, DurableCommitNeverRegressesAndSurvivesAPersistFailu
 // ── superseded blocks ──
 
 // With a state store, a block an index write supersedes is freed only once a checkpoint covering the replacing slot is
-// durable: until then a restart could apply the older slot again, which still needs its block.
-TEST_F(CraftRaftEntriesTest, SupersededBlocksWaitForTheDurableFrontier) {
+// durable (until then a restart could apply the older slot again, which still needs its block) and the journal has
+// reclaimed past it (until then the older slot's record names the block, and a peer may be served its bytes).
+TEST_F(CraftRaftEntriesTest, SupersededBlocksWaitForTheDurableFrontierAndTheReclaim) {
     with_store();
     journal_->slots = page_slots({0, 1}, /*zeros=*/true);
     dev_->seed_lsns(1, {});
@@ -3402,7 +3439,17 @@ TEST_F(CraftRaftEntriesTest, SupersededBlocksWaitForTheDurableFrontier) {
     trigger_.flushed = true; // a flushed checkpoint at commit 1 covers both replacing slots
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, replace_on_write, replace_on_delete)).has_value());
     EXPECT_EQ(dev_->durable_state().durable_commit_lsn, 1);
+    EXPECT_EQ(journal_->free_data_calls, 0) << "the journal still holds the slots that name them";
+    EXPECT_EQ(dev_->held_block_count(), 2u);
+
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value()); // the journal reclaimed past slot 0 only
+    EXPECT_EQ(dev_->reclaimed_upto(), 0);
+    EXPECT_EQ(journal_->free_data_calls, 1);
+
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 1);
     EXPECT_EQ(journal_->free_data_calls, 2);
+    EXPECT_EQ(dev_->held_block_count(), 0u);
 }
 
 // Without a store nothing is applied again after a restart, so superseded blocks are freed at once, as before S8.
@@ -4260,7 +4307,55 @@ TEST_F(CraftRaftEntriesTest, RestartReplayKeepsANewerSlotsBlock) {
     ASSERT_TRUE(c.has_value());
     EXPECT_EQ(*c, 3);
     EXPECT_TRUE(index.mapped[0] == (homestore::blk_id{103, 1, 0}));
+    EXPECT_TRUE(journal_->freed.empty()) << "held until the reclaim passes slot 3";
+    ASSERT_TRUE(keep_alive_with(*dev_, 3).has_value());
     EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{102})) << "slot 2's block, superseded by slot 3";
+}
+
+// After a restart, the slots at or below the restored frontier whose blocks the index no longer maps were superseded
+// before it: their blocks are held again, until the journal reclaims past the journal's tail. One the index still maps
+// is live, and one at or below hold_superseded_from may have been freed by older code already: neither is held.
+TEST_F(CraftRaftEntriesTest, ARestartHoldsAgainTheBlocksTheIndexNoLongerMaps) {
+    auto image = sample_state(); // frontier 1
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = 2;
+    restart(image, lba0_slots({0, 1, 2, 3}));
+    MapIndex index;
+    index.mapped[0] = homestore::blk_id{102, 1, 0}; // slot 2's: slots 0 and 1 were superseded
+    auto const reads = [&index](lba_t s, lba_t e, auto& kvs) -> status {
+        for (lba_t l = s; l <= e; ++l)
+            if (auto it = index.mapped.find(l); it != index.mapped.end())
+                kvs.emplace_back(VolumeIndexKey{l}, VolumeIndexValue{it->second, 0});
+        return ok();
+    };
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->hold_superseded_blocks_with(reads)).has_value());
+    EXPECT_EQ(dev_->held_block_count(), 2u);
+    EXPECT_TRUE(journal_->freed.empty());
+
+    // Freed once the reclaim passes the tail (slot 3), the latest any of them can have been replaced by.
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(3, index.writes(), index.deletes())).has_value());
+    ASSERT_TRUE(keep_alive_with(*dev_, 2).has_value());
+    EXPECT_TRUE(journal_->freed.empty()) << "slots 0 and 1's wait for the tail, slot 2's for slot 3";
+    ASSERT_TRUE(keep_alive_with(*dev_, 3).has_value());
+    EXPECT_EQ(std::set< homestore::blk_num_t >(journal_->freed.begin(), journal_->freed.end()),
+              (std::set< homestore::blk_num_t >{100, 101, 102}));
+}
+
+// An image from code that freed superseded blocks at the durable frontier: nothing journalled before the upgrade is
+// held again (its blocks may be freed already), and only slots journalled after it have their bytes served.
+TEST_F(CraftRaftEntriesTest, AnUpgradeHoldsNothingJournalledBeforeIt) {
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.hold_superseded_from = CraftDurableState::k_hold_unknown;
+    restart(image, lba0_slots({0, 1, 2, 3}));
+    EXPECT_EQ(dev_->durable_state().hold_superseded_from, 3) << "the journal's tail";
+    auto const reads = [](lba_t, lba_t, auto&) -> status { return ok(); }; // nothing mapped
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->hold_superseded_blocks_with(reads)).has_value());
+    EXPECT_EQ(dev_->held_block_count(), 0u);
 }
 
 // A slot applied again after a restart supersedes what it replaces unless a window slot at or above it owns it: here
@@ -4277,12 +4372,14 @@ TEST_F(CraftRaftEntriesTest, RestartReplayFreesTheBlockItSupersedes) {
 
     auto const c = homeblocks::detail::sync_get(dev_->commit_with(2, index.writes(), index.deletes()));
     ASSERT_TRUE(c.has_value());
+    EXPECT_TRUE(journal_->freed.empty()) << "held until the reclaim passes the slot that replaced it";
+    ASSERT_TRUE(keep_alive_with(*dev_, 2).has_value());
     EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{50}));
 }
 
-// A shutdown takes the durable frontier to commit_lsn with one forced checkpoint, freeing the blocks the slots up to it
-// superseded, for HomeStore's last checkpoint to persist: left waiting in memory, the restart would lose them.
-TEST_F(CraftRaftEntriesTest, ShutdownFreesTheBlocksWaitingOnTheFrontier) {
+// A shutdown takes the durable frontier to commit_lsn with one forced checkpoint. The blocks the slots up to it
+// superseded stay held: the journal still names them, and the restart holds them again (hold_superseded_blocks()).
+TEST_F(CraftRaftEntriesTest, ShutdownMakesTheFrontierDurableAndKeepsTheHeldBlocks) {
     auto* store = with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));
     dev_->set_checkpoint_lsn_interval(1000); // no checkpoint on the way
@@ -4297,7 +4394,7 @@ TEST_F(CraftRaftEntriesTest, ShutdownFreesTheBlocksWaitingOnTheFrontier) {
     EXPECT_TRUE(trigger_.last_force);
     ASSERT_TRUE(store->saved.has_value());
     EXPECT_EQ(store->saved->durable_commit_lsn, 1);
-    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{100}));
+    EXPECT_TRUE(journal_->freed.empty()) << "slot 0's record still names its block";
 }
 
 // End to end: what one device persisted restores the next. The last Sync frees nothing, so a checkpoint's save is what
@@ -4723,9 +4820,6 @@ TEST_F(CraftRaftEntriesTest, RecoverRestoresAndClearsTheGate) {
 // ── journal reclaim ──
 
 // A keep_alive of the current session carrying the set-wide committed prefix.
-auto keep_alive_with(CraftReplDev& dev, int64_t all_committed_lsn) {
-    return homeblocks::detail::sync_get(dev.keep_alive(craft::client_hdr{dev.term(), -1, all_committed_lsn}));
-}
 
 // The journal is reclaimed up to the lower of the persisted durable commit frontier and the set-wide committed prefix
 // the client reports.
@@ -5800,6 +5894,7 @@ TEST_F(CraftRaftEntriesTest, CatchUpJournalsTheFetchedPayload) {
     std::vector< uint8_t > payload(k_page_size, 'q');
     JournalSlot slot = page_slot(3);
     slot.data = sisl::sg_list{.size = k_page_size, .iovs = {iovec{payload.data(), k_page_size}}};
+    seal_payload(slot);
     fetcher_.response = {slot};
 
     ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0).has_value());
@@ -5809,8 +5904,74 @@ TEST_F(CraftRaftEntriesTest, CatchUpJournalsTheFetchedPayload) {
     EXPECT_TRUE(journal_->has_slot(3));
 }
 
-// A fetched data slot without its payload (a responder that serves only the journal record, as fetch_data() does until
-// payload transfer lands, or a short one) is refused: never journalled, left missing, and commit_lsn stops below it.
+// ── serving a slot's bytes (resync.md §4.3, "Payload transfer") ──
+
+// A journalled data slot is served with its bytes, read through its own record's blocks: while the record is in the
+// journal, its superseded blocks are held, so they are still its own.
+TEST_F(CraftRaftEntriesTest, AFetchServesADataSlotsBytes) {
+    with_store();
+    journal_->slots = page_slots({0, 1});
+    dev_->seed_lsns(1, {});
+    journal_->read_fill = 'z';
+
+    auto const f = homeblocks::detail::sync_get(dev_->fetch_data({1}));
+    ASSERT_TRUE(f.has_value()) << f.error().message();
+    ASSERT_EQ(f->size(), 1u);
+    auto const& slot = f->front();
+    ASSERT_EQ(slot.data.size, k_page_size);
+    ASSERT_TRUE(slot.owned_data);
+    EXPECT_EQ(*slot.owned_data, std::vector< uint8_t >(k_page_size, 'z'));
+}
+
+// Its bytes aren't served where its blocks may belong to another slot: without a store (superseded blocks go at once),
+// at or below where holding started (older code freed them earlier), or once the slot stops being servable during the
+// read (an Empty verdict, here), as every free of its blocks follows that.
+TEST_F(CraftRaftEntriesTest, AFetchServesNoBytesWhereTheBlocksMayBeAnotherSlots) {
+    journal_->slots = page_slots({0, 1, 2});
+    dev_->seed_lsns(2, {});
+    journal_->read_fill = 'z';
+    auto const served = [this](int64_t lsn) {
+        auto const f = homeblocks::detail::sync_get(dev_->fetch_data({lsn}));
+        EXPECT_TRUE(f.has_value());
+        EXPECT_EQ(f->size(), 1u);
+        return f->front().data.size != 0;
+    };
+    EXPECT_FALSE(served(1)) << "without a store";
+
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = -1;
+    image.hold_superseded_from = 1;
+    restart(image, page_slots({0, 1, 2}));
+    EXPECT_FALSE(served(1)) << "at or below hold_superseded_from";
+    EXPECT_TRUE(served(2));
+
+    journal_->on_read = [this] { dev_->mark_empty_for_test(2); };
+    EXPECT_FALSE(served(2)) << "verdicted Empty during the read";
+}
+
+// The requester checks a fetched data slot's bytes against its checksums: bytes that don't match are left out, the
+// slot stays missing.
+TEST_F(CraftRaftEntriesTest, CatchUpRefusesBytesThatDontMatchTheirChecksums) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    std::vector< uint8_t > payload(k_page_size, 'q');
+    JournalSlot slot = page_slot(3);
+    slot.data = sisl::sg_list{.size = k_page_size, .iovs = {iovec{payload.data(), k_page_size}}};
+    seal_payload(slot);
+    payload[17] = 'r'; // changed after its checksums were taken
+    fetcher_.response = {slot};
+
+    (void)do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0);
+
+    EXPECT_TRUE(journal_->stored.empty());
+    EXPECT_FALSE(journal_->has_slot(3));
+}
+
+// A fetched data slot without its payload (a responder that serves only the journal record, as fetch_data() does for
+// a slot whose blocks may be another's, or a short one) is refused: never journalled, left missing, and commit_lsn
+// stops below it.
 TEST_F(CraftRaftEntriesTest, CatchUpRefusesADataSlotWithoutItsPayload) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(/*last_append=*/2, {});

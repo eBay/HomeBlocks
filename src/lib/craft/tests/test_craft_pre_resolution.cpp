@@ -33,6 +33,7 @@
 // directly (same pattern as test_craft_raft_entries.cpp).
 
 #include <gtest/gtest.h>
+#include <homestore/crc.hpp>
 #include <array>
 #include <functional>
 #include <map>
@@ -103,10 +104,20 @@ public:
 //
 // A peer serves a data slot's bytes with it (catch-up and pre-resolution refuse a data slot without them): a slot a
 // test built without any gets a zero-filled buffer of its length. Shared and never written, so slots can be copied.
+// Its checksums are made to match, as a requester checks them (one per page), with the seed craft_repl_dev.cpp sums
+// with.
+static constexpr homestore::csum_t k_test_crc16_seed = 0x8005;
+inline void seal_payload(JournalSlot& slot) {
+    auto const* bytes = static_cast< uint8_t const* >(slot.data.iovs.at(0).iov_base);
+    slot.csums.clear();
+    for (uint32_t off = 0; off < slot.len_bytes; off += k_page_size)
+        slot.csums.push_back(crc16_t10dif(k_test_crc16_seed, bytes + off, k_page_size));
+}
 inline void attach_payload(JournalSlot& slot) {
     if (slot.is_empty || slot.all_zeros || slot.len_bytes == 0 || slot.data.size != 0) return;
     static std::vector< uint8_t > zeros(1 << 20, 0);
     slot.data = sisl::sg_list{.size = slot.len_bytes, .iovs = {iovec{zeros.data(), slot.len_bytes}}};
+    seal_payload(slot);
 }
 
 // Records the LSN list fetch_from_quorum was last called with; returns a programmable response (one

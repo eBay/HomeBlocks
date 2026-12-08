@@ -769,6 +769,56 @@ TEST_F(CraftVolumeMultiTest, OnlyTheLeaderRunsAResolution) {
     ASSERT_TRUE(sync());
 }
 
+// Payload transfer (resync.md §4.3): a member that missed a data write is served the slot's bytes by a peer once a Sync
+// commits it, journals them, and reads them back. Before, a data slot a member lacked stayed missing there.
+TEST_F(CraftVolumeMultiTest, AMemberThatMissedADataWriteIsServedItsBytes) {
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(30);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(30)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        return vol && (*vol)->craft_dev() != nullptr;
+    }));
+    ASSERT_TRUE(wait_until([&id] {
+        auto rd = group(id);
+        return rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+
+    // Term 0 needs no login. Every member gets every slot but member 2, which misses slot k_missed.
+    craft::client_hdr const hdr{0 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    constexpr int64_t k_slots = 6;
+    constexpr int64_t k_missed = 3;
+    auto vol = hb()->get_volume(id);
+    ASSERT_TRUE(vol);
+    for (int64_t k = 0; k < k_slots; ++k) {
+        if (me() == 2 && k == k_missed) continue;
+        auto const w = write_slot(*vol, hdr, k, static_cast< uint64_t >(k));
+        ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+    }
+    ASSERT_TRUE(sync());
+
+    // The leader's Sync commits every slot: member 2 fetches the one it lacks (pre-resolution, if it leads; catch-up,
+    // if not).
+    if (group(id)->is_leader()) {
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_slots - 1));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_slots - 1);
+        EXPECT_TRUE(res->empty_slots.empty());
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 2) {
+        EXPECT_TRUE(wait_until([&vol, &hdr] { return reads_back(*vol, hdr, k_slots - 1, k_missed, k_missed); }))
+            << "slot " << k_missed << " never arrived with its bytes";
+    }
+    for (int64_t k = 0; k < k_slots; ++k)
+        EXPECT_TRUE(reads_back(*vol, hdr, k_slots - 1, k, static_cast< uint64_t >(k))) << "slot " << k;
+    ASSERT_TRUE(sync());
+}
+
 // A leader cut off from its group doesn't wait out the outage: its proposal times out, outcome unknown.
 // A follower's login redirects to the leader (S7, SDSTOR-22893), with no geometry: homeblocks::login() fills it in only
 // for a session it installed. A redirect needs no peer transport.

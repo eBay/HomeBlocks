@@ -1064,8 +1064,9 @@ TEST_F(CraftPeerWireTest, AQuorumFetchLeavesOutAMemberThatReclaimed) {
     EXPECT_EQ(r->front().member, test_member_id(2));
 }
 
-// Until payload transfer, a data slot has no bytes to serve. It ends the reply rather than being left out of it, which
-// would read as "not held here": a reply starting at it is refused, and the member isn't counted in a broadcast.
+// A data slot whose bytes can't be served (here: no state store, so its blocks aren't held) has none in its reply. It
+// ends the reply rather than being left out of it, which would read as "not held here": a reply starting at it is
+// refused, and the member isn't counted in a broadcast.
 TEST_F(CraftPeerWireTest, ADataSlotWithoutItsPayloadIsNotReportedAbsent) {
     cluster_.write(1, 0, /*lba=*/0);
     std::vector< uint8_t > bytes(k_page_size, 0xab);

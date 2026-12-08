@@ -510,8 +510,9 @@ async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, vol
     reply->result.session_term = session;
     reply->result.slots.reserve(r->slots.size());
     for (auto const& s : r->slots) {
-        // A data slot is served only with its bytes. The journal doesn't give them yet (resync.md §4.3, "Open: payload
-        // transfer"), so the reply ends before such a slot, and the requester continues there. Omitting it instead
+        // A data slot is served only with its bytes. One without them is a slot whose blocks may belong to another
+        // slot by now (CraftReplDev::payload_servable_locked(): journalled before its blocks were held, or no longer
+        // servable during its read): the reply ends before it, and the requester continues there. Omitting it instead
         // would read as "not held here", which a leader may count toward an Empty verdict.
         if (!s.is_empty && !s.all_zeros && s.data.size != s.len_bytes) {
             if (reply->result.slots.empty()) {
