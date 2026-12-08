@@ -837,6 +837,12 @@ public:
         std::lock_guard lk{state_mu_};
         return state_.term;
     }
+    // The session of the latest committed login, applied or not: a login truncates the tail at its commit, before
+    // term() moves at its apply, so a peer answer from this member reports this (as get_rs_commit_lsn() does).
+    uint64_t committed_term() const {
+        std::lock_guard lk{state_mu_};
+        return std::max(state_.term, login_fence_term_);
+    }
     // The highest all_committed_lsn a client op carried -- floors journal reclaim.
     int64_t all_committed_lsn() const {
         std::lock_guard lk{state_mu_};

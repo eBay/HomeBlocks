@@ -962,6 +962,25 @@ TEST_F(CraftPeerWireTest, ADataSlotWithoutItsPayloadIsNotReportedAbsent) {
     EXPECT_EQ(r->front().member, test_member_id(2));
 }
 
+// A login truncates the tail at its commit, before the session term moves at its apply: a fetch answered in between
+// reports the new session, so a requester can't merge it with a page from before the login.
+TEST_F(CraftPeerWireTest, AFetchReportsALoginCommittedButNotYetApplied) {
+    for (auto i : {0u, 1u, 2u})
+        for (int64_t l : {0, 1, 2})
+            cluster_.write(i, l, /*lba=*/l);
+    cluster_.dev(1).pause_apply();
+
+    auto login = cluster_.login(0, /*client_token=*/42);
+    ASSERT_TRUE(login.has_value()) << login.error().message();
+    ASSERT_EQ(cluster_.dev(1).term(), 0u) << "the login is committed but not applied on member 1";
+
+    auto reply = homeblocks::detail::sync_get(serve_fetch_data(
+        cluster_.dev(1), volume_id_t{}, craft::peer::encode_fetch_data_req(craft::peer_ctx{}, {{0, 2}}, 0)));
+    ASSERT_TRUE(reply.has_value()) << reply.error().message();
+    EXPECT_EQ((*reply)->result.session_term, login->term);
+    cluster_.dev(1).resume_apply();
+}
+
 TEST_F(CraftPeerWireTest, AResponderRefusesAnotherPartitionsFetch) {
     auto const request = craft::peer::encode_fetch_data_req(craft::peer_ctx{.partition_id = test_member_id(7)},
                                                             {{0, 0}}, /*max_bytes=*/0);

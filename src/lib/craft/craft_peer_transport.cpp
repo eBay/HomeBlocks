@@ -473,11 +473,12 @@ async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, vol
         req->max_bytes == 0 ? k_peer_fetch_max_bytes : std::min(req->max_bytes, k_peer_fetch_max_bytes);
     // The scan reads its slots one at a time, so a login committing partway through could drop slots after some were
     // read: the reply would mix two sessions under one term. Its session is read before the scan and checked after;
-    // a reply that spans a change is refused, and the requester asks again.
-    auto const session = dev.term();
+    // a reply that spans a change is refused, and the requester asks again. It is the committed session, not the
+    // applied one: a login truncates the tail at its commit, before term() moves at its apply.
+    auto const session = dev.committed_term();
     auto r = co_await dev.fetch_range(std::move(ranges), max_bytes, k_peer_fetch_max_slots);
     if (!r) co_return std::unexpected(r.error());
-    if (auto const now = dev.term(); now != session) {
+    if (auto const now = dev.committed_term(); now != session) {
         LOGW("peer fetch refused: the session moved from {} to {} during the scan", session, now);
         co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
     }
