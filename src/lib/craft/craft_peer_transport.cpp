@@ -185,7 +185,7 @@ public:
         Deadline const deadline{timeout_ms};
         std::error_condition last = std::make_error_condition(std::errc::host_unreachable);
         for (auto const& member : leader_first()) {
-            auto r = co_await fetch_every(member, ranges, deadline);
+            auto r = co_await fetch_every(member, ranges, deadline, /*leader_op=*/false);
             if (r) co_return std::move(*r);
             last = r.error();
         }
@@ -227,7 +227,7 @@ public:
         std::optional< FetchRangeResult > empty;
         for (auto const& member : donors(asked.front().lo)) {
             if (deadline.passed()) break;
-            auto r = co_await fetch_once(member, asked, max_bytes, deadline);
+            auto r = co_await fetch_once(member, asked, max_bytes, deadline, /*leader_op=*/false);
             if (!r) {
                 last = r.error();
                 continue;
@@ -254,16 +254,17 @@ public:
     }
 
 private:
-    craft::peer_ctx ctx(uint64_t session_term = 0) const {
-        // The RAFT term this member leads at (0 unless it is the leader and ready): a responder that has committed an
-        // entry of a later term refuses the request, as its sender was deposed.
+    craft::peer_ctx ctx(bool leader_op, uint64_t session_term = 0) const {
+        // The RAFT term this member leads at, or led at for a leader-only request (CraftReplDev::
+        // peer_request_raft_term()): a responder that has committed an entry of a later term refuses the request, as
+        // its sender was deposed.
         return craft::peer_ctx{.partition_id = partition_,
-                               .leader_raft_term = leader_term_ ? leader_term_() : 0,
+                               .leader_raft_term = leader_term_ ? leader_term_(leader_op) : 0,
                                .session_term = session_term};
     }
 
     std::vector< uint8_t > poll_request(uint64_t term, bool is_login) const {
-        return craft::peer::encode_get_rs_commit_lsn_req(ctx(term), is_login);
+        return craft::peer::encode_get_rs_commit_lsn_req(ctx(/*leader_op=*/true, term), is_login);
     }
 
     // The other members, the RAFT leader first: it holds every non-Empty slot at or below any watermark it proposed.
@@ -332,11 +333,11 @@ private:
     // can overrun the deadline by the transport's, but its reply isn't used. `session_term`, if given, gets the CRAFT
     // session the responder answered in.
     async_result< FetchRangeResult > fetch_once(craft::peer_id_t member, std::vector< craft::lsn_range > const& asked,
-                                                uint64_t max_bytes, Deadline const& deadline,
+                                                uint64_t max_bytes, Deadline const& deadline, bool leader_op,
                                                 uint64_t* session_term = nullptr) {
         auto const who = boost::uuids::to_string(member);
         auto rsp = co_await rpc_->call(member, craft::peer::k_fetch_data,
-                                       craft::peer::encode_fetch_data_req(ctx(), asked, max_bytes));
+                                       craft::peer::encode_fetch_data_req(ctx(leader_op), asked, max_bytes));
         if (!rsp) {
             LOGW("peer fetch: member {} didn't answer: {}", who, rsp.error().message());
             co_return std::unexpected(rsp.error());
@@ -379,8 +380,9 @@ private:
     // members that lack a slot must not count it. So does one whose CRAFT session changes between replies, as
     // craft::peer::fetch_all() does: a login there between pages can drop slots, so the replies before it and after it
     // don't make one answer, and an omission in either isn't "not held".
-    async_result< std::vector< JournalSlot > >
-    fetch_every(craft::peer_id_t member, std::vector< craft::lsn_range > const& ranges, Deadline const& deadline) {
+    async_result< std::vector< JournalSlot > > fetch_every(craft::peer_id_t member,
+                                                           std::vector< craft::lsn_range > const& ranges,
+                                                           Deadline const& deadline, bool leader_op) {
         std::vector< JournalSlot > out;
         size_t next_range = 0;
         std::vector< craft::lsn_range > batch;
@@ -395,7 +397,7 @@ private:
             }
             if (deadline.passed()) co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
             uint64_t term = 0;
-            auto r = co_await fetch_once(member, batch, 0, deadline, &term);
+            auto r = co_await fetch_once(member, batch, 0, deadline, leader_op, &term);
             if (!r) co_return std::unexpected(r.error());
             if (session && *session != term) {
                 LOGW("peer fetch: member {} moved from session {} to {} between replies -- not counting its reply",
@@ -417,7 +419,7 @@ private:
 
     sisl::async::task< std::optional< QuorumSlotResponse > >
     fetch_member(craft::peer_id_t member, std::vector< craft::lsn_range > ranges, Deadline deadline) {
-        auto r = co_await fetch_every(member, ranges, deadline);
+        auto r = co_await fetch_every(member, ranges, deadline, /*leader_op=*/true);
         if (!r) co_return std::nullopt;
         co_return QuorumSlotResponse{.member = member, .slots = std::move(*r)};
     }

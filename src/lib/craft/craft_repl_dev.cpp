@@ -4001,16 +4001,15 @@ void CraftReplDev::note_raft_term(uint64_t term) {
     raft_term_.store(term, std::memory_order_release);
 }
 
-uint64_t CraftReplDev::leader_raft_term() const {
-    auto const mine = raft_term();
+uint64_t CraftReplDev::peer_request_raft_term(bool leader_op) const {
     if (raft_proposer_ && raft_proposer_->is_leader() && raft_proposer_->is_ready_for_traffic()) {
+        auto const mine = raft_term();
         auto led = led_raft_term_.load(std::memory_order_acquire);
         while (led < mine && !led_raft_term_.compare_exchange_weak(led, mine, std::memory_order_acq_rel)) {}
         return mine;
     }
-    // Deposed, with nothing of a later term committed here yet: still that leader as far as a responder can tell.
-    auto const led = led_raft_term_.load(std::memory_order_acquire);
-    return led != 0 && mine <= led ? led : 0;
+    // Deposed: a leader-only operation is still that leader's, as far as a responder can tell.
+    return leader_op ? led_raft_term_.load(std::memory_order_acquire) : 0;
 }
 
 std::optional< std::error_condition > CraftReplDev::refuse_raft_term(uint64_t requester_term) const {

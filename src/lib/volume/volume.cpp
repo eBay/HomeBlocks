@@ -489,9 +489,9 @@ shared< CraftReplDev > volume::make_craft_dev(shared< homestore::home_log_store 
     dev->set_checkpoint_lsn_interval(HB_DYNAMIC_CONFIG(sync_rs_commit_lsn_interval));
     // The device owns its fetcher, so the fetcher asks it for the term through a weak reference.
     dev->adopt_peer_fetcher(make_craft_peer_fetcher(make_homestore_group_rpc(rd_, my_id), id(), lba_size,
-                                                    [weak = std::weak_ptr< CraftReplDev >{dev}] {
+                                                    [weak = std::weak_ptr< CraftReplDev >{dev}](bool leader_op) {
                                                         auto const d = weak.lock();
-                                                        return d ? d->leader_raft_term() : uint64_t{0};
+                                                        return d ? d->peer_request_raft_term(leader_op) : uint64_t{0};
                                                     }));
     return dev;
 }

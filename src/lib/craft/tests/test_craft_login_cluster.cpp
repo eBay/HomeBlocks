@@ -149,9 +149,9 @@ public:
             m.proposer.leader = i == 0;
             m.proposer.leader_hint = test_member_id(0);
             if (over_wire)
-                m.fetcher =
-                    make_craft_peer_fetcher(std::make_unique< ClusterRpc >(*this, i), volume_id_t{}, k_page_size,
-                                            [this, i] { return members_[i].dev->leader_raft_term(); });
+                m.fetcher = make_craft_peer_fetcher(
+                    std::make_unique< ClusterRpc >(*this, i), volume_id_t{}, k_page_size,
+                    [this, i](bool leader_op) { return members_[i].dev->peer_request_raft_term(leader_op); });
             else
                 m.fetcher = std::make_unique< ClusterFetcher >(*this, i);
             m.dev->set_raft_proposer(&m.proposer);
@@ -740,10 +740,32 @@ TEST_F(CraftPeerWireTest, OnlyALeaderReadyForTrafficSendsItsRaftTerm) {
     EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 3u);
     EXPECT_EQ(cluster_.dev(1).leader_raft_term(), 0u) << "a follower";
 
+    // Deposed: a leader-only request it may still send carries the term it led at, a later term committed here or not;
+    // anything else carries 0.
     cluster_.elect(1);
-    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 3u) << "deposed, with nothing of a later term committed";
+    EXPECT_EQ(cluster_.dev(0).peer_request_raft_term(/*leader_op=*/true), 3u);
+    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 0u) << "catch-up isn't evidence";
     cluster_.dev(0).note_raft_term(4);
-    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 0u) << "a follower of the successor";
+    EXPECT_EQ(cluster_.dev(0).peer_request_raft_term(/*leader_op=*/true), 3u) << "a term-4 entry committed here";
+    EXPECT_EQ(cluster_.dev(1).peer_request_raft_term(/*leader_op=*/true), 0u) << "never led";
+}
+
+// A leader deposed while its login poll is in flight, after a later-term entry committed on it too: the poll still
+// carries the term it led at, so members at the successor's term refuse it and aren't fenced by it.
+TEST_F(CraftPeerWireTest, ALoginPollFromALeaderDeposedMidLoginFencesNoNewerMember) {
+    for (auto i : {0u, 1u, 2u})
+        cluster_.dev(i).note_raft_term(3);
+    ASSERT_EQ(cluster_.dev(0).leader_raft_term(), 3u); // leading at 3
+    cluster_.elect(1);
+    for (auto i : {0u, 1u, 2u})
+        cluster_.dev(i).note_raft_term(4); // the successor's first commit, on this member too
+
+    auto r = poll(0, /*term=*/5, /*is_login=*/true);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_TRUE(r->empty()) << "every member at term 4 refused it";
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 0u);
+    EXPECT_EQ(cluster_.dev(2).fence_term(), 0u);
 }
 
 // A member that committed an entry of a later RAFT term than the polling leader's refuses its poll, so the leader that
