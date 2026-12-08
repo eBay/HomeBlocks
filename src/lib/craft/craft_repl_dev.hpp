@@ -875,6 +875,8 @@ public:
     // the leader commits one of its own term: a deposed leader is fenced only once its successor has committed an entry
     // (its own proposals fail anyway).
     uint64_t peer_request_raft_term(bool leader_op) const;
+    // raft_proposer_->is_leader(), recording the RAFT term led at when also ready for traffic (led_raft_term_).
+    bool leading_here() const;
     uint64_t leader_raft_term() const { return peer_request_raft_term(/*leader_op=*/false); }
     // A peer request carrying `requester_term` is refused STALE_TERM if it is below this member's raft_term(): its
     // sender was deposed, and whatever it gathers mustn't count. 0 is accepted: a follower's request, or a sender from

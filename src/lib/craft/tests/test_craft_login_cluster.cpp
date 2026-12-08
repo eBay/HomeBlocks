@@ -747,15 +747,16 @@ TEST_F(CraftPeerWireTest, OnlyALeaderReadyForTrafficSendsItsRaftTerm) {
     EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 0u) << "catch-up isn't evidence";
     cluster_.dev(0).note_raft_term(4);
     EXPECT_EQ(cluster_.dev(0).peer_request_raft_term(/*leader_op=*/true), 3u) << "a term-4 entry committed here";
-    EXPECT_EQ(cluster_.dev(1).peer_request_raft_term(/*leader_op=*/true), 0u) << "never led";
+    EXPECT_EQ(cluster_.dev(2).peer_request_raft_term(/*leader_op=*/true), 0u) << "never led";
 }
 
-// A leader deposed while its login poll is in flight, after a later-term entry committed on it too: the poll still
-// carries the term it led at, so members at the successor's term refuse it and aren't fenced by it.
+// A leader deposed while its login is in flight (persisting its fence, before its first poll is built), after a
+// later-term entry committed on it too: the poll still carries the term it led at, recorded by the login's leadership
+// check, so members at the successor's term refuse it and aren't fenced by it.
 TEST_F(CraftPeerWireTest, ALoginPollFromALeaderDeposedMidLoginFencesNoNewerMember) {
     for (auto i : {0u, 1u, 2u})
         cluster_.dev(i).note_raft_term(3);
-    ASSERT_EQ(cluster_.dev(0).leader_raft_term(), 3u); // leading at 3
+    ASSERT_TRUE(cluster_.dev(0).leading_here()); // the login's leadership check, before it first suspends
     cluster_.elect(1);
     for (auto i : {0u, 1u, 2u})
         cluster_.dev(i).note_raft_term(4); // the successor's first commit, on this member too
