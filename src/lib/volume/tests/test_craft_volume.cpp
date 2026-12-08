@@ -37,8 +37,10 @@
 #include <homestore/blkdata_service.hpp>
 #include <homestore/checkpoint/cp_mgr.hpp>
 #include <homestore/replication_service.hpp>
+#include <libnuraft/nuraft.hxx>
 #include <nuraft_mesg/nuraft_mesg.hpp>
 #include "hb_internal.hpp"
+#include "listener.hpp"
 #include "home_blks_config.hpp"
 #include "test_common.hpp"
 #include <volume/volume.hpp>
@@ -607,6 +609,37 @@ TEST_F(CraftVolumeTest, HeldPinsAndCommitsReachTheDeviceInOrder) {
     (*vol)->publish_craft_dev_for_test(dev);
     EXPECT_TRUE(dev->retain_pins().empty()) << "a rolled back pin was held";
     remove(id);
+}
+
+namespace {
+// A snapshot context as HomeStore's nuraft_snapshot_context serializes one: the nuraft snapshot's own encoding.
+class NuraftSnapshotContext : public homestore::snapshot_context {
+public:
+    explicit NuraftSnapshotContext(nuraft::snapshot& snp) :
+            snapshot_context(static_cast< int64_t >(snp.get_last_log_idx())), buf_{snp.serialize()} {}
+    explicit NuraftSnapshotContext(std::vector< uint8_t > bytes) : snapshot_context(0), bytes_{std::move(bytes)} {}
+    sisl::io_blob_safe serialize() override {
+        auto const* data = buf_ ? buf_->data_begin() : bytes_.data();
+        auto const size = buf_ ? buf_->size() : bytes_.size();
+        sisl::io_blob_safe blob{static_cast< uint32_t >(size)};
+        std::memcpy(blob.bytes(), data, size);
+        return blob;
+    }
+
+private:
+    nuraft::ptr< nuraft::buffer > buf_;
+    std::vector< uint8_t > bytes_;
+};
+} // namespace
+
+// An installed snapshot raises the fence to its last entry's RAFT term, read from the context HomeStore hands over.
+TEST_F(CraftVolumeTest, ASnapshotsRaftTermIsReadFromItsContext) {
+    nuraft::snapshot snp{/*last_log_idx=*/120, /*last_log_term=*/7, nuraft::cs_new< nuraft::cluster_config >()};
+    NuraftSnapshotContext ctx{snp};
+    EXPECT_EQ(snapshot_raft_term(ctx), 7u);
+
+    NuraftSnapshotContext garbage{std::vector< uint8_t >{1, 2, 3}};
+    EXPECT_EQ(snapshot_raft_term(garbage), 0u) << "a context that doesn't parse raises nothing";
 }
 
 // A RAFT term recorded on the volume (any committed entry's, or an installed snapshot's) raises the device's peer-plane

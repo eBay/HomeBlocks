@@ -259,6 +259,9 @@ TEST_F(CraftVolumeMultiTest, CreateReachesEveryMember) {
     auto rd = group(id);
     ASSERT_NE(rd, nullptr);
     EXPECT_EQ(rd->get_replication_quorum().size(), num_members());
+    // The replica starts at the RAFT term of the CreateVolume that made it, not at 0 (which any responder accepts),
+    // before the group commits anything else.
+    EXPECT_GE((*hb()->get_volume(id))->craft_dev()->raft_term(), 1u);
     // A follower's apply is in flight, as a create is, only until it has published the replica: a create retried
     // there then hands that replica back, its members named in any order.
     if (me() != 0) {
@@ -469,7 +472,12 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
     }));
     ASSERT_TRUE(sync());
 
-    if (me() == 2) { g_helper->stop(); }
+    // The RAFT term member 2 has seen, before it misses the leader's restart (an election: a later term).
+    uint64_t term_before = 0;
+    if (me() == 2) {
+        term_before = (*hb()->get_volume(id))->craft_dev()->raft_term();
+        g_helper->stop();
+    }
     ASSERT_TRUE(sync());
 
     // While member 2 is down, the leader commits entries it misses, then compacts its log past them.
@@ -563,6 +571,8 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
             << "the session the snapshot carried (logins 1..11, compacted away)";
         EXPECT_FALSE((*vol)->craft_dev()->snapshot_installing());
         EXPECT_EQ((*vol)->craft_dev()->commit_lsn(), k_w);
+        // The snapshot covers entries of the term the leader's restart began: its peer-plane fence is that term.
+        EXPECT_GT((*vol)->craft_dev()->raft_term(), term_before);
         // The data the snapshot carried, which this member never received as writes: every batch of every region.
         craft::client_hdr const hdr11{11 /* term */, k_w /* commit_lsn */, -1 /* all_committed_lsn */};
         for (int64_t k = 0; k < k_slots; ++k) {
@@ -573,6 +583,7 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
         auto again = hb()->get_volume(id);
         ASSERT_TRUE(again);
         ASSERT_TRUE(wait_until([&again] { return (*again)->craft_dev()->term() == 11; }));
+        EXPECT_GT((*again)->craft_dev()->raft_term(), term_before) << "the fence survives the restart";
         for (int64_t k = 0; k < k_slots; ++k) {
             EXPECT_TRUE(reads_back(*again, hdr11, k_w, k, page_of(k)))
                 << "slot " << k << " at page " << page_of(k) << ", after the restart";

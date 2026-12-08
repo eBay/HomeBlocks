@@ -120,11 +120,16 @@ void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, si
     auto const ctx = take_request(header, hs_ctx);
     // Every committed entry raises the peer-plane fence, not only those the device applies: a successor's first
     // commits may be exposure changes, and its term must fence the deposed leader's polls and fetches from then on.
-    if (auto const t = hs_ctx ? hs_ctx->term() : 0; t != 0) {
+    auto const note_term = [this, t = hs_ctx ? hs_ctx->term() : uint64_t{0}] {
+        if (t == 0) return;
         if (auto vol = hb_->get_volume(group_id_)) (*vol)->note_craft_raft_term(t);
-    }
+    };
+    note_term();
     if (is_create_volume(header)) {
         hb_->on_create_volume_commit(lsn, key, ctx, replaying_.load());
+        // The replica it created (synchronously) starts at this entry's term, not at 0, which every responder accepts:
+        // a leader deposed before the group commits another entry is fenced too.
+        note_term();
     } else if (auto const type = craft_entry_type(header); is_exposure_entry(type)) {
         hb_->on_craft_exposure_commit(group_id_, lsn, *type, key, ctx, replaying_.load());
     } else if (is_delete_volume(header)) {
@@ -238,9 +243,6 @@ int CraftGroupListener::refuse_snapshot(int64_t lsn, char const* why) {
     return -1;
 }
 
-namespace {
-// The RAFT term of a snapshot's last entry. homestore::snapshot_context doesn't expose it, but its serialize() is the
-// nuraft snapshot's (HomeStore's nuraft_snapshot_context), which carries it. 0 if it doesn't parse.
 uint64_t snapshot_raft_term(homestore::snapshot_context& context) {
     try {
         auto const blob = context.serialize();
@@ -254,7 +256,6 @@ uint64_t snapshot_raft_term(homestore::snapshot_context& context) {
         return 0;
     }
 }
-} // namespace
 
 // A snapshot installed here covers entries this member never committed: their RAFT term raises the peer-plane fence as
 // committing them would have, before the install completes and the replica answers peers again.
