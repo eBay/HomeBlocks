@@ -37,7 +37,9 @@
 #include <homestore/blkdata_service.hpp>
 #include <homestore/checkpoint/cp_mgr.hpp>
 #include <homestore/replication_service.hpp>
-#include <libnuraft/nuraft.hxx>
+#include <libnuraft/buffer.hxx>
+#include <libnuraft/cluster_config.hxx>
+#include <libnuraft/snapshot.hxx>
 #include <nuraft_mesg/nuraft_mesg.hpp>
 #include "hb_internal.hpp"
 #include "listener.hpp"

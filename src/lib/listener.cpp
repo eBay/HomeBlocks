@@ -21,7 +21,8 @@
 #include <thread>
 
 #include <homestore/replication_service.hpp>
-#include <libnuraft/nuraft.hxx>
+#include <libnuraft/buffer.hxx>
+#include <libnuraft/snapshot.hxx>
 #include <nuraft_mesg/nuraft_mesg.hpp>
 
 #include "craft/craft_raft_entries.hpp"

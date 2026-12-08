@@ -877,6 +877,7 @@ public:
     uint64_t peer_request_raft_term(bool leader_op) const;
     // raft_proposer_->is_leader(), recording the RAFT term led at when also ready for traffic (led_raft_term_).
     bool leading_here() const;
+    bool leading_at(uint64_t term) const; // leading_here(), with the term read before the checks
     uint64_t leader_raft_term() const { return peer_request_raft_term(/*leader_op=*/false); }
     // A peer request carrying `requester_term` is refused STALE_TERM if it is below this member's raft_term(): its
     // sender was deposed, and whatever it gathers mustn't count. 0 is accepted: a follower's request, or a sender from

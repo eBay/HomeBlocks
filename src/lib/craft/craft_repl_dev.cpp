@@ -4000,18 +4000,29 @@ void CraftReplDev::note_raft_term(uint64_t term) {
 // Every leader-only operation checks leadership here before it first suspends, so the term it starts at is recorded
 // then, not only once it builds its first request: a fresh leader deposed while its login persists its fence would
 // otherwise send that login's first poll with 0.
-bool CraftReplDev::leading_here() const {
+//
+// The term is read before the leadership checks, and not again after: a leader can step down, and a successor's
+// entry commit here, between them. Read after, the successor's term would be taken for this leader's, and a request it
+// still sends would pass the fence of every member at that term. Read before, it is at most the term this member held
+// while it led: a leader learns of a later term only by stepping down.
+bool CraftReplDev::leading_here() const { return leading_at(raft_term()); }
+
+bool CraftReplDev::leading_at(uint64_t term) const {
     if (!raft_proposer_->is_leader()) return false;
     if (raft_proposer_->is_ready_for_traffic()) {
-        auto const mine = raft_term();
         auto led = led_raft_term_.load(std::memory_order_acquire);
-        while (led < mine && !led_raft_term_.compare_exchange_weak(led, mine, std::memory_order_acq_rel)) {}
+        while (led < term && !led_raft_term_.compare_exchange_weak(led, term, std::memory_order_acq_rel)) {}
     }
     return true;
 }
 
 uint64_t CraftReplDev::peer_request_raft_term(bool leader_op) const {
-    if (raft_proposer_ && leading_here() && raft_proposer_->is_ready_for_traffic()) return raft_term();
+    auto const mine = raft_term(); // before the checks (leading_here())
+    if (raft_proposer_ && raft_proposer_->is_leader() && raft_proposer_->is_ready_for_traffic()) {
+        auto led = led_raft_term_.load(std::memory_order_acquire);
+        while (led < mine && !led_raft_term_.compare_exchange_weak(led, mine, std::memory_order_acq_rel)) {}
+        return mine;
+    }
     // Deposed: a leader-only operation is still that leader's, as far as a responder can tell.
     return leader_op ? led_raft_term_.load(std::memory_order_acquire) : 0;
 }

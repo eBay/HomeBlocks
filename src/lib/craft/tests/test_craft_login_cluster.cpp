@@ -33,6 +33,7 @@
 #include <optional>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
@@ -798,6 +799,28 @@ TEST_F(CraftPeerWireTest, ALoginPollFromADeposedLeaderFencesNothing) {
     EXPECT_TRUE(homeblocks::detail::sync_get(cluster_.dev(1).get_rs_commit_lsn(5, true, /*requester_raft_term=*/4))
                     .has_value());
     EXPECT_EQ(cluster_.dev(1).fence_term(), 5u);
+}
+
+// A leader that steps down, and commits its successor's first entry, between reading its term and checking its
+// leadership sends the term it led at, not the successor's: members at the successor's term refuse its poll.
+TEST_F(CraftPeerWireTest, ALeaderDeposedDuringItsTermCheckSendsTheTermItLedAt) {
+    for (auto i : {0u, 1u, 2u})
+        cluster_.dev(i).note_raft_term(3);
+    bool stepped_down = false;
+    cluster_[0].proposer.on_ready_check = [this, &stepped_down] {
+        if (std::exchange(stepped_down, true)) return; // once: the first check, of the poll's term
+        cluster_.elect(1);
+        for (auto i : {0u, 1u, 2u})
+            cluster_.dev(i).note_raft_term(4);
+    };
+
+    auto r = poll(0, /*term=*/5, /*is_login=*/true);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_TRUE(r->empty()) << "every member at term 4 refused it";
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 0u);
+    EXPECT_EQ(cluster_.dev(2).fence_term(), 0u);
+    cluster_[0].proposer.on_ready_check = nullptr;
 }
 
 TEST_F(CraftPeerWireTest, AResponderRefusesAPollFromALowerRaftTermAndAnswersOneWithout) {
