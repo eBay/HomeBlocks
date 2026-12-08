@@ -69,7 +69,6 @@ struct PeerFetchReply {
     craft::fetch_result result;
     craft::peer::fetch_data_rsp_encoded encoded;
     sisl::io_blob_list_t blobs() const { return encoded.blobs(); }
-    std::vector< uint8_t > bytes() const; // the payload, copied flat (tests)
 };
 
 // Answers a peer's encoded FetchData request for `vol`'s replica here, refused as any CRAFT op is while the replica

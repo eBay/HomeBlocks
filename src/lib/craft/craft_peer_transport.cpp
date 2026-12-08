@@ -174,13 +174,14 @@ public:
     }
 
     // Every requested slot one member holds, the leader asked first, then each other member until one answers in full.
+    // In a fixed order: it gathers a member's whole answer, so it needs no rotation, and leaves the per-pass rotation
+    // to fetch_range, whose pass a call here would otherwise move to another donor partway through.
     async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >& lsns,
                                                           uint32_t timeout_ms) override {
         auto const ranges = ranges_of(lsns);
-        if (ranges.empty()) co_return std::vector< JournalSlot >{};
         Deadline const deadline{timeout_ms};
         std::error_condition last = std::make_error_condition(std::errc::host_unreachable);
-        for (auto const& member : donors(ranges.front().lo)) {
+        for (auto const& member : leader_first()) {
             auto r = co_await fetch_every(member, ranges, deadline);
             if (r) co_return std::move(*r);
             last = r.error();
@@ -452,14 +453,6 @@ async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev
         .lsns = r->lsns, .session_term = r->term, .fence_term = r->fence_term, .journal_floor = dev.reclaimed_upto()});
 }
 
-std::vector< uint8_t > PeerFetchReply::bytes() const {
-    std::vector< uint8_t > out;
-    out.reserve(encoded.size());
-    for (auto const& b : blobs())
-        out.insert(out.end(), b.cbytes(), b.cbytes() + b.size());
-    return out;
-}
-
 async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, volume_id_t const& partition,
                                                           std::span< uint8_t const > request) {
     auto const req = craft::peer::decode_fetch_data_req(request);
@@ -478,13 +471,21 @@ async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, vol
         ranges.emplace_back(r.lo, r.hi);
     uint64_t const max_bytes =
         req->max_bytes == 0 ? k_peer_fetch_max_bytes : std::min(req->max_bytes, k_peer_fetch_max_bytes);
+    // The scan reads its slots one at a time, so a login committing partway through could drop slots after some were
+    // read: the reply would mix two sessions under one term. Its session is read before the scan and checked after;
+    // a reply that spans a change is refused, and the requester asks again.
+    auto const session = dev.term();
     auto r = co_await dev.fetch_range(std::move(ranges), max_bytes, k_peer_fetch_max_slots);
     if (!r) co_return std::unexpected(r.error());
+    if (auto const now = dev.term(); now != session) {
+        LOGW("peer fetch refused: the session moved from {} to {} during the scan", session, now);
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
+    }
 
     auto reply = std::make_shared< PeerFetchReply >();
     reply->result.next = r->next;
     reply->result.reclaimed_below = r->reclaimed_below;
-    reply->result.session_term = dev.term();
+    reply->result.session_term = session;
     reply->result.slots.reserve(r->slots.size());
     for (auto const& s : r->slots) {
         // A data slot is served only with its bytes. The journal doesn't give them yet (resync.md §4.3, "Open: payload

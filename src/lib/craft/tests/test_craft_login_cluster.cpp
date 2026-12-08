@@ -101,6 +101,14 @@ private:
 
 // One member's end of the group's channel: a call reaches the callee's responder through the peer-plane codec, as over
 // the production transport. A member that is down doesn't answer.
+// A fetch reply's payload, copied flat, as the group RPC delivers it.
+std::vector< uint8_t > flat(PeerFetchReply const& reply) {
+    std::vector< uint8_t > out;
+    for (auto const& b : reply.blobs())
+        out.insert(out.end(), b.cbytes(), b.cbytes() + b.size());
+    return out;
+}
+
 class ClusterRpc : public CraftGroupRpc {
 public:
     ClusterRpc(MockCluster& cluster, uint32_t self) : cluster_{cluster}, self_{self} {}
@@ -331,7 +339,7 @@ async_result< std::vector< uint8_t > > ClusterRpc::call(craft::peer_id_t to, std
             }
             if (cluster_.answer_after.count() > 0) std::this_thread::sleep_for(cluster_.answer_after);
             if (reply)
-                r = (*reply)->bytes();
+                r = flat(**reply);
             else
                 r = std::unexpected(reply.error());
         } else {
