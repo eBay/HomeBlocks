@@ -76,7 +76,7 @@ std::optional< int64_t > validate_range_response(std::vector< LsnRange > const& 
     auto const inside = [next](LsnRange r) { return r.first <= next && next <= r.second; };
     if (next != -1 && std::none_of(requested.begin(), requested.end(), inside)) return next;
     if (int64_t const floor = response.reclaimed_below;
-        floor < -1 || (floor >= 0 && (requested.empty() || floor > requested.back().second + 1)))
+        floor < -1 || (floor >= 0 && (requested.empty() || floor - 1 > requested.back().second)))
         return floor;
     int64_t prev = std::numeric_limits< int64_t >::min();
     size_t ri = 0;

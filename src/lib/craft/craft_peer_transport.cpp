@@ -268,12 +268,15 @@ private:
     }
 
     // The other members, the RAFT leader first: it holds every non-Empty slot at or below any watermark it proposed.
-    std::vector< craft::peer_id_t > leader_first() const {
+    std::vector< craft::peer_id_t > leader_first() const { return leader_first(rpc_->leader()).first; }
+    // The same, with whether `leader` was found among them (and so put first). The leader is read once by the caller:
+    // read again, an election in between would leave the old one in the rest.
+    std::pair< std::vector< craft::peer_id_t >, bool > leader_first(craft::peer_id_t const& leader) const {
         auto members = rpc_->others();
-        auto const leader = rpc_->leader();
-        if (auto it = std::find(members.begin(), members.end(), leader); it != members.end())
-            std::rotate(members.begin(), it, it + 1);
-        return members;
+        auto const it = std::find(members.begin(), members.end(), leader);
+        bool const found = it != members.end();
+        if (found) std::rotate(members.begin(), it, it + 1);
+        return {std::move(members), found};
     }
 
     // The donors of a slot fetch: the RAFT leader first, then the others in an order that rotates once per pass. A
@@ -284,8 +287,8 @@ private:
     // new pass (or a retry) and moves to the next donor. Rotating per call instead could fall back into the same
     // order on every pass, its pages alternating between donors.
     std::vector< craft::peer_id_t > donors(int64_t start) {
-        auto members = leader_first();
-        auto const first = members.begin() + (!members.empty() && members.front() == rpc_->leader() ? 1 : 0);
+        auto [members, led] = leader_first(rpc_->leader());
+        auto const first = members.begin() + (led ? 1 : 0);
         size_t turn;
         {
             std::lock_guard lk{donors_mu_};
@@ -353,7 +356,8 @@ private:
             LOGW("peer fetch: member {} sent an undecodable reply ({})", who, static_cast< int >(decoded.error()));
             co_return std::unexpected(bad_message());
         }
-        if (decoded->next < -1 || decoded->reclaimed_below < -1 || decoded->reclaimed_below > asked.back().hi + 1 ||
+        if (decoded->next < -1 || decoded->reclaimed_below < -1 ||
+            (decoded->reclaimed_below >= 0 && decoded->reclaimed_below - 1 > asked.back().hi) ||
             !craft::peer::valid_continuation(asked, *decoded)) {
             LOGW("peer fetch: member {} sent slots outside the request or an invalid continuation (next={}, "
                  "reclaimed_below={})",

@@ -692,7 +692,7 @@ TEST_F(CraftRaftEntriesTest, BehindWithPeerFetcherAppliesFetchedSlots) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = 4},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size},
         JournalSlot{.lsn = 2, .is_empty = true},
     };
 
@@ -739,7 +739,7 @@ TEST_F(CraftRaftEntriesTest, CatchUpSkipsSlotWithWriteInFlight) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(5, {3});
     dev_->seed_in_flight(3);
-    fetcher_.response = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = 4}};
+    fetcher_.response = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = k_page_size}};
 
     auto r = do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0);
 
@@ -789,7 +789,7 @@ TEST_F(CraftRaftEntriesTest, BehindPassesConfiguredTimeoutToPeerFetcher) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->set_peer_fetch_timeout_ms(1234);
     dev_->seed_lsns(0, {});
-    fetcher_.response = {JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = 4}};
+    fetcher_.response = {JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size}};
 
     auto r = do_apply(/*rs_commit_lsn=*/1, /*client_token=*/0);
 
@@ -806,7 +806,7 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithUnrequestedLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = 4}, JournalSlot{.lsn = 2, .is_empty = true},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size}, JournalSlot{.lsn = 2, .is_empty = true},
         JournalSlot{.lsn = 99, .is_empty = true}, // never requested -- only 1 and 2 were
     };
 
@@ -826,8 +826,8 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithDuplicateLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = 4},
-        JournalSlot{.lsn = 1, .lba_off_bytes = 20, .len_bytes = 4}, // duplicate
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 20, .len_bytes = k_page_size}, // duplicate
     };
 
     auto r = do_apply(/*rs_commit_lsn=*/1, /*client_token=*/0);
@@ -870,8 +870,8 @@ TEST_F(CraftRaftEntriesTest, WriteSlotFailureDuringCatchupLeavesLsnMissing) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 1, .len_bytes = 4},
-        JournalSlot{.lsn = 2, .lba_off_bytes = 2, .len_bytes = 4},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 1, .len_bytes = k_page_size},
+        JournalSlot{.lsn = 2, .lba_off_bytes = 2, .len_bytes = k_page_size},
     };
     journal_->fail_on_write = 2;
 
@@ -896,7 +896,7 @@ TEST_F(CraftRaftEntriesTest, CatchUpLeavesASlotALoginDroppedMissing) {
     dev_->seed_lsns(2, {});
     commit_login(/*term=*/1, /*rs_commit_lsn=*/2);
     ASSERT_EQ(dev_->term(), 1u);
-    fetcher_.response = {JournalSlot{.lsn = 3, .term = 0, .lba_off_bytes = 10, .len_bytes = 4}};
+    fetcher_.response = {JournalSlot{.lsn = 3, .term = 0, .lba_off_bytes = 10, .len_bytes = k_page_size}};
 
     auto r = do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0);
 
@@ -911,8 +911,8 @@ TEST_F(CraftRaftEntriesTest, CatchUpFillsSlotsNoLoginDroppedAtTheirOwnTerms) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(2, {1});
     commit_login(/*term=*/1, /*rs_commit_lsn=*/2);
-    fetcher_.response = {JournalSlot{.lsn = 1, .term = 0, .lba_off_bytes = 10, .len_bytes = 4},
-                         JournalSlot{.lsn = 3, .term = 1, .lba_off_bytes = 30, .len_bytes = 4}};
+    fetcher_.response = {JournalSlot{.lsn = 1, .term = 0, .lba_off_bytes = 10, .len_bytes = k_page_size},
+                         JournalSlot{.lsn = 3, .term = 1, .lba_off_bytes = 30, .len_bytes = k_page_size}};
 
     auto r = do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0);
 
@@ -933,7 +933,7 @@ TEST_F(CraftRaftEntriesTest, ALoginThatIsntNewerDropsNothingForCatchUp) {
     commit_login(/*term=*/2, /*rs_commit_lsn=*/3);
     commit_login(/*term=*/1, /*rs_commit_lsn=*/1);
     ASSERT_EQ(dev_->term(), 2u);
-    fetcher_.response = {JournalSlot{.lsn = 2, .term = 0, .lba_off_bytes = 20, .len_bytes = 4}};
+    fetcher_.response = {JournalSlot{.lsn = 2, .term = 0, .lba_off_bytes = 20, .len_bytes = k_page_size}};
 
     auto r = do_apply(/*rs_commit_lsn=*/3, /*client_token=*/0);
 
@@ -949,7 +949,7 @@ TEST_F(CraftRaftEntriesTest, ARejectedLoginDropsNothingForCatchUp) {
     ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value()); // nothing to fetch: 3 and 4 missing
     commit_login(/*term=*/1, /*rs_commit_lsn=*/3);
     ASSERT_EQ(dev_->term(), 0u);
-    fetcher_.response = {JournalSlot{.lsn = 4, .term = 0, .lba_off_bytes = 40, .len_bytes = 4}};
+    fetcher_.response = {JournalSlot{.lsn = 4, .term = 0, .lba_off_bytes = 40, .len_bytes = k_page_size}};
 
     // The first Sync's pass found nothing and backs off: this one's watermark waits for that retry.
     auto r = do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0);
@@ -971,8 +971,8 @@ TEST_F(CraftRaftEntriesTest, CatchUpJudgesASlotByTheFirstLoginAfterItsTerm) {
     commit_login(/*term=*/1, /*rs_commit_lsn=*/3);
     commit_login(/*term=*/2, /*rs_commit_lsn=*/5);
     ASSERT_EQ(dev_->term(), 2u);
-    fetcher_.response = {JournalSlot{.lsn = 4, .term = 0, .lba_off_bytes = 40, .len_bytes = 4},
-                         JournalSlot{.lsn = 5, .term = 1, .lba_off_bytes = 50, .len_bytes = 4}};
+    fetcher_.response = {JournalSlot{.lsn = 4, .term = 0, .lba_off_bytes = 40, .len_bytes = k_page_size},
+                         JournalSlot{.lsn = 5, .term = 1, .lba_off_bytes = 50, .len_bytes = k_page_size}};
 
     auto r = do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0);
 
@@ -4504,11 +4504,12 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
 
     constexpr size_t k_v5_header = 8 + 4 * 4 + 5 * 8 + 3 * sizeof(uint64_t);
     constexpr size_t k_v7_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t) + sizeof(uint64_t);
+    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t); // hold_superseded_from
     constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
     std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);
     uint32_t const five = 5;
     std::memcpy(v5.data() + 8, &five, sizeof(five));
-    size_t off = k_v7_header;
+    size_t off = k_v8_header;
     size_t const lists = s.empty_lsns.size() * sizeof(int64_t) + s.logins.size() * 2 * sizeof(int64_t);
     v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + lists);
     off += lists;
@@ -4529,6 +4530,7 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
     expected.install_p = -1;
     expected.install_gate_floor = -1;
     expected.install_raft_idx = -1;
+    expected.hold_superseded_from = CraftDurableState::k_hold_unknown;
     EXPECT_EQ(*d, expected);
 }
 
@@ -5927,7 +5929,14 @@ TEST_F(CraftRaftEntriesTest, AFetchServesADataSlotsBytes) {
 // at or below where holding started (older code freed them earlier), or once the slot stops being servable during the
 // read (an Empty verdict, here), as every free of its blocks follows that.
 TEST_F(CraftRaftEntriesTest, AFetchServesNoBytesWhereTheBlocksMayBeAnotherSlots) {
-    journal_->slots = page_slots({0, 1, 2});
+    // A journal record holds no bytes (read_slot() never returns any): only fill_payload() can add them.
+    auto const records = [] {
+        auto slots = page_slots({0, 1, 2});
+        for (auto& [_, slot] : slots)
+            slot.data = {};
+        return slots;
+    };
+    journal_->slots = records();
     dev_->seed_lsns(2, {});
     journal_->read_fill = 'z';
     auto const served = [this](int64_t lsn) {
@@ -5943,7 +5952,8 @@ TEST_F(CraftRaftEntriesTest, AFetchServesNoBytesWhereTheBlocksMayBeAnotherSlots)
     image.sync_watermark = -1;
     image.durable_commit_lsn = -1;
     image.hold_superseded_from = 1;
-    restart(image, page_slots({0, 1, 2}));
+    restart(image, records()); // a fresh journal mock
+    journal_->read_fill = 'z';
     EXPECT_FALSE(served(1)) << "at or below hold_superseded_from";
     EXPECT_TRUE(served(2));
 

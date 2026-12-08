@@ -370,7 +370,8 @@ TEST_F(CraftPreResolutionTest, AllMembersMalformedReturnsErrorNoLocalMutation) {
 TEST_F(CraftPreResolutionTest, SinglePresentDataSlotWrittenAndErasedFromMissing) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(5, {3});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = k_page_size}}}};
 
     auto r = do_pre_resolve(/*upto=*/5);
 
@@ -386,7 +387,8 @@ TEST_F(CraftPreResolutionTest, DataSlotWithoutItsPayloadIsLeftUnresolved) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(5, {3});
     fetcher_.send_payload = false;
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = k_page_size}}}};
 
     auto r = do_pre_resolve(/*upto=*/5);
 
@@ -446,7 +448,7 @@ TEST_F(CraftPreResolutionTest, DataFromOnlyOnePeerAmongMultipleStillUsed) {
     dev_->seed_lsns(5, {3});
     fetcher_.response = {
         QuorumSlotResponse{.slots = {}}, // doesn't have it
-        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}},
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}},
     };
 
     auto r = do_pre_resolve(/*upto=*/5);
@@ -465,7 +467,8 @@ TEST_F(CraftPreResolutionTest, EmptyBeatsDataAcrossPeers) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(5, {3});
     fetcher_.response = {
-        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}, // lagging, stale data
+        QuorumSlotResponse{
+            .slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}}, // lagging, stale data
         QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .is_empty = true}}},
     };
 
@@ -485,7 +488,8 @@ TEST_F(CraftPreResolutionTest, EmptyBeatsDataAcrossPeersReverseOrder) {
     dev_->seed_lsns(5, {3});
     fetcher_.response = {
         QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .is_empty = true}}},
-        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}, // lagging, stale data
+        QuorumSlotResponse{
+            .slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}}, // lagging, stale data
     };
 
     auto r = do_pre_resolve(/*upto=*/5);
@@ -515,11 +519,12 @@ TEST_F(CraftPreResolutionTest, DuplicateEmptyVerdictsAcrossPeersDeduped) {
 TEST_F(CraftPreResolutionTest, MixedBatchAggregatesEachCandidateIndependentlyInAscendingOrder) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(2, {}); // candidates {3,4,5} all come from the beyond-frontier loop
-    fetcher_.response = {QuorumSlotResponse{.slots = {
-                                                JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}, // data
-                                                JournalSlot{.lsn = 4, .is_empty = true}, // inherited empty
-                                                // lsn 5: omitted entirely -- quorum-lacks-evidence
-                                            }}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {
+                               JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}, // data
+                               JournalSlot{.lsn = 4, .is_empty = true},                             // inherited empty
+                               // lsn 5: omitted entirely -- quorum-lacks-evidence
+                           }}};
 
     auto r = do_pre_resolve(/*upto=*/5);
 
@@ -536,7 +541,7 @@ TEST_F(CraftPreResolutionTest, PerPeerUnrequestedOrDuplicateLsnDiscardsOnlyThatP
     fetcher_.response = {
         // Member A's reply names lsn 99, never requested -- its ENTIRE reply (including the otherwise-valid
         // data for lsn 3) is discarded.
-        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4},
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size},
                                      JournalSlot{.lsn = 99, .is_empty = true}}},
         // Member B's reply is clean and still counts.
         QuorumSlotResponse{.slots = {JournalSlot{.lsn = 4, .is_empty = true}}},
@@ -556,7 +561,8 @@ TEST_F(CraftPreResolutionTest, PerPeerUnrequestedOrDuplicateLsnDiscardsOnlyThatP
 TEST_F(CraftPreResolutionTest, WriteSlotFailureLeavesLsnMissingNotInEmptySlots) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(5, {3});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}}};
     journal_->fail_on_write = 3;
 
     auto r = do_pre_resolve(/*upto=*/5);
@@ -575,7 +581,8 @@ TEST_F(CraftPreResolutionTest, WriteSlotFailureLeavesLsnMissingNotInEmptySlots) 
 TEST_F(CraftPreResolutionTest, AllocWriteDataFailureLeavesLsnMissingNotInEmptySlots) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(5, {3});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}}};
     journal_->fail_alloc = true;
 
     auto r = do_pre_resolve(/*upto=*/5);
@@ -617,7 +624,8 @@ TEST_F(CraftPreResolutionTest, FollowerReturnsNotLeaderWithoutFetching) {
 TEST_F(CraftPreResolutionTest, LeadershipLostDuringFetchWritesNothing) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(5, {3});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}}};
     fetcher_.on_fetch = [this] { proposer_.leader = false; };
 
     auto r = do_pre_resolve(/*upto=*/5);
@@ -632,7 +640,8 @@ TEST_F(CraftPreResolutionTest, TermChangedDuringFetchWritesNothing) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_term(1);
     dev_->seed_lsns(5, {3});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}}};
     fetcher_.on_fetch = [this] { dev_->seed_term(2); };
 
     auto r = do_pre_resolve(/*upto=*/5);
@@ -648,8 +657,9 @@ TEST_F(CraftPreResolutionTest, TermChangedBeforeSlotWriteFreesBlocksAndStops) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_term(1);
     dev_->seed_lsns(5, {3, 4});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4},
-                                                      JournalSlot{.lsn = 4, .lba_off_bytes = 1, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size},
+                                     JournalSlot{.lsn = 4, .lba_off_bytes = 1, .len_bytes = k_page_size}}}};
     journal_->on_alloc = [this] { dev_->seed_term(2); };
 
     auto r = do_pre_resolve(/*upto=*/5);
@@ -670,8 +680,9 @@ TEST_F(CraftPreResolutionTest, TermChangedDuringSlotWriteKeepsTheSlotAndStops) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_term(1);
     dev_->seed_lsns(5, {3, 4});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4},
-                                                      JournalSlot{.lsn = 4, .lba_off_bytes = 1, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size},
+                                     JournalSlot{.lsn = 4, .lba_off_bytes = 1, .len_bytes = k_page_size}}}};
     journal_->on_write = [this](int64_t lsn) {
         if (lsn == 3) dev_->seed_term(2);
     };
@@ -693,8 +704,9 @@ TEST_F(CraftPreResolutionTest, TermChangedDuringFailedAllocStopsBeforeNextClaim)
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_term(1);
     dev_->seed_lsns(5, {3, 4});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = 4},
-                                                      JournalSlot{.lsn = 4, .lba_off_bytes = 10, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = k_page_size},
+                                     JournalSlot{.lsn = 4, .lba_off_bytes = 10, .len_bytes = k_page_size}}}};
     journal_->fail_alloc = true;
     int allocs = 0;
     journal_->on_alloc = [&] {
@@ -833,7 +845,8 @@ TEST_F(CraftPreResolutionTest, DataFromSingleHolderWrittenBelowQuorum) {
     dev_->set_peer_fetcher(&fetcher_);
     proposer_.members = 5;
     dev_->seed_lsns(5, {3});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}}};
 
     auto r = do_pre_resolve(/*upto=*/5);
 
@@ -874,7 +887,7 @@ TEST_F(CraftPreResolutionTest, RepeatHoldingSlotKeepsItFromEmpty) {
     fetcher_.response = {
         QuorumSlotResponse{.member = test_member_id(1)},
         QuorumSlotResponse{.member = test_member_id(1),
-                           .slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}},
+                           .slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}},
         QuorumSlotResponse{.member = test_member_id(2)},
     };
 
@@ -918,8 +931,8 @@ TEST_F(CraftPreResolutionTest, LearnerLackDoesNotCount) {
 TEST_F(CraftPreResolutionTest, LearnerDataStillFills) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(5, {3});
-    fetcher_.response = {QuorumSlotResponse{.member = test_member_id(7),
-                                            .slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}};
+    fetcher_.response = {QuorumSlotResponse{
+        .member = test_member_id(7), .slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}}};
 
     auto r = do_pre_resolve(/*upto=*/5);
 
@@ -976,8 +989,9 @@ TEST_F(CraftPreResolutionTest, UntaggedReplyEvidenceIsStillUsed) {
     dev_->set_peer_fetcher(&fetcher_);
     fetcher_.tag_untagged = false;
     dev_->seed_lsns(5, {3, 4});
-    fetcher_.response = {QuorumSlotResponse{
-        .slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}, JournalSlot{.lsn = 4, .is_empty = true}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size},
+                                     JournalSlot{.lsn = 4, .is_empty = true}}}};
 
     auto r = do_pre_resolve(/*upto=*/5);
 
@@ -996,7 +1010,8 @@ TEST_F(CraftPreResolutionTest, InFlightSlotWithPeerDataIsUnresolvedAndNotWritten
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(5, {3});
     dev_->seed_in_flight(3);
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 10, .len_bytes = k_page_size}}}};
 
     auto r = do_pre_resolve(/*upto=*/5);
 
@@ -1236,7 +1251,8 @@ TEST_F(CraftAppendTest, LoginCommittedAheadOfTheRoundsSyncRejectsIt) {
 TEST_F(CraftAppendTest, TermChangeBeforeSkippedProposalFailsWithStaleTerm) {
     dev_->seed_term(1);
     dev_->seed_lsns(5, {0});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 0, .lba_off_bytes = 10, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 0, .lba_off_bytes = 10, .len_bytes = k_page_size}}}};
     journal_->fail_alloc = true;
     journal_->on_alloc = [this] { dev_->seed_term(2); };
 
@@ -1252,8 +1268,9 @@ TEST_F(CraftAppendTest, TermChangeBeforeSkippedProposalFailsWithStaleTerm) {
 TEST_F(CraftAppendTest, TermChangeBeforeProposalFailsWithStaleTerm) {
     dev_->seed_term(1);
     dev_->seed_lsns(5, {3, 4});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .is_empty = true},
-                                                      JournalSlot{.lsn = 4, .lba_off_bytes = 10, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .is_empty = true},
+                                     JournalSlot{.lsn = 4, .lba_off_bytes = 10, .len_bytes = k_page_size}}}};
     journal_->fail_alloc = true;
     journal_->on_alloc = [this] { dev_->seed_term(2); };
 
@@ -1354,8 +1371,9 @@ TEST_F(CraftAppendTest, ReplyIncludesEarlierRoundsVerdicts) {
 // mark them missing again: commit reaches the watermark without a second fetch or write (C2a).
 TEST_F(CraftAppendTest, FilledSlotsAboveFrontierCommitWithoutRefetch) {
     dev_->seed_lsns(5, {});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 6, .lba_off_bytes = 0, .len_bytes = 4},
-                                                      JournalSlot{.lsn = 7, .lba_off_bytes = 0, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 6, .lba_off_bytes = 0, .len_bytes = k_page_size},
+                                     JournalSlot{.lsn = 7, .lba_off_bytes = 0, .len_bytes = k_page_size}}}};
     std::map< int64_t, int > writes;
     journal_->on_write = [&](int64_t lsn) { ++writes[lsn]; };
 
@@ -1375,8 +1393,9 @@ TEST_F(CraftAppendTest, FilledSlotsAboveFrontierCommitWithoutRefetch) {
 TEST_F(CraftAppendTest, UnresolvedHoleDoesNotRewriteFilledSlots) {
     proposer_.members = 5;
     dev_->seed_lsns(5, {3});
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 6, .lba_off_bytes = 0, .len_bytes = 4},
-                                                      JournalSlot{.lsn = 7, .lba_off_bytes = 0, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 6, .lba_off_bytes = 0, .len_bytes = k_page_size},
+                                     JournalSlot{.lsn = 7, .lba_off_bytes = 0, .len_bytes = k_page_size}}}};
     std::map< int64_t, int > writes;
     journal_->on_write = [&](int64_t lsn) { ++writes[lsn]; };
 
@@ -1942,7 +1961,8 @@ TEST_F(CraftAppendTest, LoginCommittedDuringFetchStopsOldSessionRound) {
     dev_->seed_lsns(2, {});
     auto held = hold_commits();
     commit_sync(5); // held in its commit advance
-    fetcher_.response = {QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = 4}}}};
+    fetcher_.response = {
+        QuorumSlotResponse{.slots = {JournalSlot{.lsn = 3, .lba_off_bytes = 1, .len_bytes = k_page_size}}}};
     fetcher_.on_fetch = [this] { commit_login(5); }; // queued behind the Sync
 
     auto r = do_pre_resolve(/*upto=*/5);
