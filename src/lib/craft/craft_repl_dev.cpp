@@ -3709,8 +3709,9 @@ async_result< FetchRangeResult > CraftPeerFetcher::fetch_range(std::vector< LsnR
     co_return FetchRangeResult{.slots = std::move(*r), .next = -1, .reclaimed_below = -1};
 }
 
-async_result< FetchRangeResult > CraftReplDev::fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes) {
-    auto r = co_await scan_range(std::move(ranges), max_bytes);
+async_result< FetchRangeResult > CraftReplDev::fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
+                                                           size_t max_slots) {
+    auto r = co_await scan_range(std::move(ranges), max_bytes, std::max< size_t >(max_slots, 1));
     // A partition that faulted during the scan serves nothing, the prefix read before the fault included: as
     // fetch_data() refuses a faulted partition's slots, its journal and state are no longer evidence.
     if (r && faulted_.load(std::memory_order_acquire)) {
@@ -3720,7 +3721,8 @@ async_result< FetchRangeResult > CraftReplDev::fetch_range(std::vector< LsnRange
     co_return r;
 }
 
-async_result< FetchRangeResult > CraftReplDev::scan_range(std::vector< LsnRange > ranges, uint64_t max_bytes) {
+async_result< FetchRangeResult > CraftReplDev::scan_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
+                                                          size_t max_slots) {
     if (faulted_.load(std::memory_order_acquire)) { // as fetch_data()
         LOGE("fetch_range rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -3746,7 +3748,8 @@ async_result< FetchRangeResult > CraftReplDev::scan_range(std::vector< LsnRange 
     for (size_t ri = 0; ri < ranges.size(); ++ri) {
         auto [lo, hi] = ranges[ri];
         for (int64_t lsn = lo; lsn <= hi; ++lsn) {
-            if (scanned >= k_fetch_range_max_scan) {
+            // A full reply ends before the next dLSN, so the requester continues from there.
+            if (scanned >= k_fetch_range_max_scan || out.slots.size() >= max_slots) {
                 out.next = lsn;
                 co_return out;
             }
