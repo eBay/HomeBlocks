@@ -729,14 +729,21 @@ TEST_F(CraftPeerWireTest, AResponderRefusesAnUndecodableRequest) {
 }
 
 // The leader's polls carry the RAFT term of the entries it has committed; a follower's term is 0, as its requests
-// aren't evidence for anything.
+// aren't evidence for anything. A leader deposed mid-operation keeps its term until it commits a later one: a poll it
+// started as leader, sent with 0, would pass every responder's fence.
 TEST_F(CraftPeerWireTest, OnlyALeaderReadyForTrafficSendsItsRaftTerm) {
     for (auto i : {0u, 1u})
         cluster_.dev(i).note_raft_term(3);
+    cluster_[0].proposer.ready = false;
+    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 0u) << "not ready for traffic, and never led";
+    cluster_[0].proposer.ready = true;
     EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 3u);
     EXPECT_EQ(cluster_.dev(1).leader_raft_term(), 0u) << "a follower";
-    cluster_[0].proposer.ready = false;
-    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 0u) << "not ready for traffic";
+
+    cluster_.elect(1);
+    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 3u) << "deposed, with nothing of a later term committed";
+    cluster_.dev(0).note_raft_term(4);
+    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 0u) << "a follower of the successor";
 }
 
 // A member that committed an entry of a later RAFT term than the polling leader's refuses its poll, so the leader that

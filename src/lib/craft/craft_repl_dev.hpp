@@ -866,10 +866,13 @@ public:
     // reports each CRAFT entry's term before handing it over. The highest one is kept, and persisted with the image.
     void note_raft_term(uint64_t term);
     uint64_t raft_term() const { return raft_term_.load(std::memory_order_acquire); }
-    // The term this member's peer requests carry: raft_term() while it is the leader and ready for traffic, else 0. A
-    // follower's requests (catch-up) aren't evidence for any decision, and carry 0. The term is that of the last CRAFT
-    // entry committed, not the leader's own, until the leader commits one of its own term: a deposed leader is fenced
-    // only once its successor has committed a CRAFT entry (its own proposals fail anyway).
+    // The term this member's peer requests carry: raft_term() while it is the leader and ready for traffic. A member
+    // that led at term T and has committed nothing of a later term since keeps sending T once it loses leadership: a
+    // login poll or a pre-resolution it started as leader may still be sending, and 0 (which every responder accepts)
+    // would let it past the fence of a member at its successor's term. Otherwise 0: a follower's requests (catch-up)
+    // aren't evidence for any decision. The term is that of the last CRAFT entry committed, not the leader's own, until
+    // the leader commits one of its own term: a deposed leader is fenced only once its successor has committed an entry
+    // (its own proposals fail anyway).
     uint64_t leader_raft_term() const;
     // A peer request carrying `requester_term` is refused STALE_TERM if it is below this member's raft_term(): its
     // sender was deposed, and whatever it gathers mustn't count. 0 is accepted: a follower's request, or a sender from
@@ -1953,6 +1956,8 @@ private:
     uint64_t logged_out_term_{0};
     // The highest RAFT term of the CRAFT entries committed here (note_raft_term()); durable_.raft_term under state_mu_.
     std::atomic< uint64_t > raft_term_{0};
+    // The highest RAFT term this member sent a request at as the leader ready for traffic (leader_raft_term()).
+    mutable std::atomic< uint64_t > led_raft_term_{0};
     static constexpr std::chrono::seconds k_unfinished_login_backoff{30};
     // Runs the pending cleanup, if this member leads and can serve, and none is running.
     void try_unfinished_login_cleanup();
