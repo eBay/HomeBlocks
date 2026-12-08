@@ -923,7 +923,8 @@ CraftReplDev::~CraftReplDev() {
 // Snapshot the in-memory partition state under state_mu_ for consistency with
 // write() which updates state_ under the same lock.
 
-async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, bool is_login) {
+async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, bool is_login,
+                                                                 uint64_t requester_raft_term) {
     // A snapshot install drains every op in progress and admits none until it completes (see
     // begin_snapshot_install()).
     auto const admission = admit_op();
@@ -937,6 +938,14 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
     bool raised = false;
     {
         std::lock_guard lk{state_mu_};
+        // The RAFT-term fence again, under the lock note_raft_term() records a term under: a term recorded after the
+        // responder's first check is seen here, before the poll fences anything.
+        if (requester_raft_term != 0 && requester_raft_term < durable_.raft_term) {
+            LOGW("peer poll refused: it is from a leader of RAFT term {}, and this member has committed an entry of "
+                 "term {}",
+                 requester_raft_term, durable_.raft_term);
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+        }
         // Fence, then read, under the one lock: a write past write()'s check has already moved last_append_lsn, and
         // every later one is turned away. `term` is the new session's: writes below it are refused until its login
         // installs or aborts. A poll at or below the fence or an aborted term leaves it (D6): after LoginAborted
@@ -978,8 +987,7 @@ async_result< CraftReplDev::LoginPoll > CraftReplDev::login_poll(uint64_t term, 
     }
     if (raft_proposer_ == nullptr || peer_fetcher_ == nullptr)
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
-    if (!raft_proposer_->is_leader())
-        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    if (!leading_here()) co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     auto self = shared_from_this();
 
     // This member quiesces too: otherwise an old write acked by it and a member the poll misses could land above the
@@ -1008,7 +1016,7 @@ async_result< CraftReplDev::LoginPoll > CraftReplDev::login_poll(uint64_t term, 
         LOGE("login_poll: partition faulted during the poll -- abandoning term={}", term);
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
-    if (!raft_proposer_->is_leader()) {
+    if (!leading_here()) {
         LOGW("login_poll: lost leadership during the poll -- abandoning term={}", term);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     }
@@ -1433,7 +1441,7 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     }
     // A follower redirects before anything else: that needs no peer transport, only the group's view of its leader.
-    if (!raft_proposer_->is_leader()) {
+    if (!leading_here()) {
         auto const leader = raft_proposer_->leader_id();
         // Mid-election no leader is known: a redirect needs a non-nil leader_hint, so retry later instead.
         if (leader.is_nil()) {
@@ -1545,8 +1553,7 @@ CraftReplDev::run_login(uint64_t client_token, Canceller& cancel,
         if (auto r = co_await wait_login_applied(term, cancel); !r) co_return std::unexpected(r.error());
     }
     // Leadership may have moved while this waited (lost and won again, say): checked again before polling, as before.
-    if (!raft_proposer_->is_leader())
-        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    if (!leading_here()) co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     if (!raft_proposer_->is_ready_for_traffic()) {
         LOGW("login rejected: the RAFT group isn't ready for traffic yet");
         co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
@@ -1623,7 +1630,7 @@ CraftReplDev::run_login(uint64_t client_token, Canceller& cancel,
     // next leader (the old session writing again), then led again, must not commit them. Once this member is ready for
     // traffic again, every abort committed meanwhile has taken effect here, lowering this login's fence.
     auto const still_fenced = [&]() -> std::optional< std::error_condition > {
-        if (!raft_proposer_->is_leader()) return craft::make_error_condition(craft::craft_error::NOT_LEADER);
+        if (!leading_here()) return craft::make_error_condition(craft::craft_error::NOT_LEADER);
         if (!raft_proposer_->is_ready_for_traffic()) return make_error_condition(volume_error::OFFLINE);
         std::lock_guard lk{state_mu_};
         if (aborted_upto_ >= new_term || fence_term_ != new_term) {
@@ -1660,7 +1667,7 @@ CraftReplDev::run_login(uint64_t client_token, Canceller& cancel,
     }
     // The member list is the leader's view: a member that stepped down while the InternalLogin applied may see none, or
     // count learners as voters. The session is installed either way; the client logs in again at the new leader.
-    if (!raft_proposer_->is_leader()) {
+    if (!leading_here()) {
         LOGW("login: lost leadership while session {} installed -- NOT_LEADER, the client retries at the new leader",
              new_term);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
@@ -1729,7 +1736,7 @@ void CraftReplDev::try_unfinished_login_cleanup() {
         std::lock_guard lk{state_mu_};
         own_pending = !own_aborts_pending_.empty();
     }
-    if (!raft_proposer_->is_leader()) {
+    if (!leading_here()) {
         if (!own_pending) { // the next election asks again
             mark_done(requested);
             return;
@@ -1822,7 +1829,7 @@ async_status CraftReplDev::abort_unfinished_login(Canceller& cancel) {
         }
         co_return ok();
     };
-    if (!raft_proposer_->is_leader()) {
+    if (!leading_here()) {
         if (own_pending().empty()) co_return ok(); // the next election asks again
         if (auto r = co_await retry_own(); !r) co_return r;
         co_return finished();
@@ -1856,7 +1863,7 @@ async_status CraftReplDev::abort_unfinished_login(Canceller& cancel) {
     // that isn't its own login's). Left to the new leader, which runs its own cleanup.
     // ponytail: the check and the proposal aren't atomic, and propose() forwards once leadership moves; closing that
     // needs the abort tied to the RAFT term it was decided in.
-    if (!raft_proposer_->is_leader()) co_return finished();
+    if (!leading_here()) co_return finished();
     // Every distinct fence above the session: successive interrupted logins can leave members fenced at different
     // terms, and an abort lowers only the fence of its own term.
     std::set< uint64_t > fences;
@@ -1926,8 +1933,7 @@ async_status CraftReplDev::logout(craft::client_hdr hdr) {
     // NOT_LEADER on a follower, not login()'s term = 0 redirect, because a logout reply carries only a status
     // (wire.md, LOGOUT). The client needs no redirect: it holds every member from its login, and walks them until one
     // answers ok or STALE_TERM (craft_client's logout()).
-    if (!raft_proposer_->is_leader())
-        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    if (!leading_here()) co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     if (!raft_proposer_->is_ready_for_traffic()) {
         LOGW("logout rejected: the RAFT group isn't ready for traffic yet");
         co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
@@ -3335,7 +3341,7 @@ void CraftReplDev::on_watchdog_tick() {
         if (logged_out_locked()) return;
     }
     // Only the leader proposes; followers' ticks just detect staleness.
-    if (raft_proposer_ == nullptr || !raft_proposer_->is_leader()) return;
+    if (raft_proposer_ == nullptr || !leading_here()) return;
     if (watermark_mu_.locked() || watchdog_round_in_flight_.load(std::memory_order_acquire)) return;
     // A tick can race the destructor's cancel(wait=true): the refcount may already be zero, where
     // shared_from_this() would throw. Held across detach so watchdog_sync() can take its own reference.
@@ -3408,7 +3414,7 @@ async_status CraftReplDev::watchdog_sync() {
 void CraftReplDev::maybe_trigger_periodic_sync() {
     if (raft_proposer_ == nullptr || sync_lsn_interval_ <= 0) return;
     if (watermark_mu_.locked()) return;
-    if (!raft_proposer_->is_leader()) return;
+    if (!leading_here()) return;
 
     int64_t sync_to;
     uint64_t client_token, term;
@@ -3446,8 +3452,7 @@ async_result< craft::resolution_result > CraftReplDev::request_resolution(craft:
     }
     if (raft_proposer_ == nullptr) co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     // NOT_LEADER before STALE_TERM, as in craft_client's reference: the client broadcasts to every member.
-    if (!raft_proposer_->is_leader())
-        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    if (!leading_here()) co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     uint64_t client_token;
     {
         std::lock_guard lk{state_mu_};
@@ -3478,7 +3483,7 @@ async_result< craft::resolution_result > CraftReplDev::append(int64_t sync_to, u
             return make_error_condition(volume_error::INTERNAL_ERROR);
         }
         if (raft_proposer_ == nullptr) return std::make_error_condition(std::errc::not_supported);
-        if (!raft_proposer_->is_leader()) return craft::make_error_condition(craft::craft_error::NOT_LEADER);
+        if (!leading_here()) return craft::make_error_condition(craft::craft_error::NOT_LEADER);
         if (sync_to < 0) return std::make_error_condition(std::errc::invalid_argument);
         // Checked, not adopted: a caller's session that InternalLogin has since replaced must not run here.
         // pre_resolve_slots() and propose_sync() re-verify it after every await.
@@ -3594,7 +3599,7 @@ async_status CraftReplDev::propose_entry([[maybe_unused]] AsyncMutex::Lock const
     // A login's own LoginAborted is proposed from a follower too, because a login that lost leadership must still end
     // its own fence (nobody else may know of it); propose() forwards it to the leader. Nothing else is, because a
     // former leader's view (a cleanup's poll, say) may be of a fence the new leader's login has just raised.
-    if (!forward && !raft_proposer_->is_leader())
+    if (!forward && !leading_here())
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     {
         std::lock_guard lk{state_mu_};
@@ -3978,6 +3983,56 @@ void CraftReplDev::CraftRaftListener::commit_entry(int64_t lsn, sisl::blob const
         return invalid();
     }
     owner_->enqueue_apply(std::move(entry), empty_slots);
+}
+
+// ─── RAFT-term fence (resync.md 4.7) ──────────────────────────────────────────
+
+void CraftReplDev::note_raft_term(uint64_t term) {
+    if (term <= raft_term_.load(std::memory_order_acquire)) return;
+    std::lock_guard lk{state_mu_};
+    if (term <= durable_.raft_term) return;
+    // In the image from now on; the next persist writes it. A restart before that replays the entry, which reports it
+    // again.
+    durable_.raft_term = term;
+    raft_term_.store(term, std::memory_order_release);
+}
+
+// Every leader-only operation checks leadership here before it first suspends, so the term it starts at is recorded
+// then, not only once it builds its first request: a fresh leader deposed while its login persists its fence would
+// otherwise send that login's first poll with 0.
+//
+// The term is read before the leadership checks, and not again after: a leader can step down, and a successor's
+// entry commit here, between them. Read after, the successor's term would be taken for this leader's, and a request it
+// still sends would pass the fence of every member at that term. Read before, it is at most the term this member held
+// while it led: a leader learns of a later term only by stepping down.
+bool CraftReplDev::leading_here() const { return leading_at(raft_term()); }
+
+bool CraftReplDev::leading_at(uint64_t term) const {
+    if (!raft_proposer_->is_leader()) return false;
+    if (raft_proposer_->is_ready_for_traffic()) {
+        auto led = led_raft_term_.load(std::memory_order_acquire);
+        while (led < term && !led_raft_term_.compare_exchange_weak(led, term, std::memory_order_acq_rel)) {}
+    }
+    return true;
+}
+
+uint64_t CraftReplDev::peer_request_raft_term(bool leader_op) const {
+    auto const mine = raft_term(); // before the checks (leading_here())
+    if (raft_proposer_ && raft_proposer_->is_leader() && raft_proposer_->is_ready_for_traffic()) {
+        auto led = led_raft_term_.load(std::memory_order_acquire);
+        while (led < mine && !led_raft_term_.compare_exchange_weak(led, mine, std::memory_order_acq_rel)) {}
+        return mine;
+    }
+    // Deposed: a leader-only operation is still that leader's, as far as a responder can tell.
+    return leader_op ? led_raft_term_.load(std::memory_order_acquire) : 0;
+}
+
+std::optional< std::error_condition > CraftReplDev::refuse_raft_term(uint64_t requester_term) const {
+    auto const mine = raft_term();
+    if (requester_term == 0 || requester_term >= mine) return std::nullopt;
+    LOGW("peer request refused: it is from a leader of RAFT term {}, and this member has committed an entry of term {}",
+         requester_term, mine);
+    return craft::make_error_condition(craft::craft_error::STALE_TERM);
 }
 
 // ─── RAFT apply queue ─────────────────────────────────────────────────────────
@@ -4622,7 +4677,10 @@ constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" littl
 // v6 adds the journal floor and the read gate a snapshot install sets, and the count of RetainFrom pins (SDSTOR-26659),
 // after it; the pins follow the pending entries, and the RAFT index of the install the barrier belongs to ends the
 // header. A v5 or older image decodes with no install (all -1) and no pins, because neither existed then.
-constexpr uint32_t k_durable_version = 6;
+// v7 adds the RAFT term of the CRAFT entries committed (the peer plane's fence) at the header's end. A v6 or older
+// image decodes with it 0: the fence then starts from the entries committed after the restart.
+constexpr uint32_t k_durable_version = 7;
+constexpr uint32_t k_durable_version_v6 = 6;
 constexpr uint32_t k_durable_version_v5 = 5;
 constexpr uint32_t k_durable_version_v4 = 4;
 constexpr uint32_t k_durable_version_v3 = 3;
@@ -4646,7 +4704,7 @@ struct DurableHeaderV4 : DurableHeaderV3 {
 struct DurableHeaderV5 : DurableHeaderV4 {
     uint64_t logged_out_term;
 };
-struct DurableHeader : DurableHeaderV5 {
+struct DurableHeaderV6 : DurableHeaderV5 {
     int64_t journal_floor;
     int64_t read_gate;
     int64_t install_p;
@@ -4655,10 +4713,14 @@ struct DurableHeader : DurableHeaderV5 {
     uint32_t n_pins;
     int64_t install_raft_idx;
 };
+struct DurableHeader : DurableHeaderV6 {
+    uint64_t raft_term;
+};
 static_assert(sizeof(DurableHeaderV4) == sizeof(DurableHeaderV3) + 2 * sizeof(uint64_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV5) == sizeof(DurableHeaderV4) + sizeof(uint64_t), "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV5) + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t),
+static_assert(sizeof(DurableHeaderV6) == sizeof(DurableHeaderV5) + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t),
               "the image header is packed");
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV6) + sizeof(uint64_t), "the image header is packed");
 struct PinRecord {
     int64_t raft_idx;
     uint32_t digest;
@@ -4678,7 +4740,7 @@ struct PendingRecord { // followed by n_free int64_t: CraftPendingEntry::to_free
     uint32_t n_free;
 };
 // v6: followed by n_free int64_t, then n_verdicts int64_t: CraftPendingEntry::empty_slots. login_term and held
-// (CraftPendingEntry) were added to v6 before any release wrote it, so v6 has one record layout.
+// (CraftPendingEntry) were added to v6 before any release wrote it, so v6 has one record layout. v7 keeps it.
 struct PendingRecordV6 : PendingRecord {
     uint32_t n_verdicts;
     uint64_t login_term;
@@ -4718,6 +4780,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.install_raft_idx = s.install_raft_idx;
     h.n_voided = static_cast< uint32_t >(s.install_voided.size());
     h.n_pins = static_cast< uint32_t >(s.retain_pins.size());
+    h.raft_term = s.raft_term;
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
                                s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecordV6) +
                                frees * sizeof(int64_t) + s.retain_pins.size() * sizeof(PinRecord) +
@@ -4777,9 +4840,12 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     h.install_raft_idx = -1;
     h.n_voided = 0;
     h.n_pins = 0;
+    h.raft_term = 0; // no fence known
     size_t hsize;
     if (h.version == k_durable_version) {
         hsize = sizeof(DurableHeader);
+    } else if (h.version == k_durable_version_v6) {
+        hsize = sizeof(DurableHeaderV6); // no RAFT term
     } else if (h.version == k_durable_version_v5) {
         hsize = sizeof(DurableHeaderV5); // no snapshot install
     } else if (h.version == k_durable_version_v4) {
@@ -4805,7 +4871,8 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                         .read_gate = h.read_gate,
                         .install_p = h.install_p,
                         .install_gate_floor = h.install_gate_floor,
-                        .install_raft_idx = h.install_raft_idx};
+                        .install_raft_idx = h.install_raft_idx,
+                        .raft_term = h.raft_term};
     int64_t prev = -1;
     for (uint32_t i = 0; i < h.n_empty; ++i) {
         int64_t lsn;
@@ -4827,8 +4894,8 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     }
     int64_t prev_idx = -1;
     bool seen_held = false;
-    // A v6 record also counts its verdicts, and says whether it is held.
-    size_t const rsize = h.version == k_durable_version ? sizeof(PendingRecordV6) : sizeof(PendingRecord);
+    // A v6 (or later) record also counts its verdicts, and says whether it is held.
+    size_t const rsize = h.version >= k_durable_version_v6 ? sizeof(PendingRecordV6) : sizeof(PendingRecord);
     for (uint32_t i = 0; i < h.n_pending; ++i) {
         PendingRecordV6 r{};
         if (len - off < rsize) return std::nullopt;
@@ -5102,6 +5169,10 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         fence_term_ = d.fence_term;
         aborted_upto_ = d.aborted_upto;
         logged_out_term_ = d.logged_out_term;
+        // Entries committed before the restore (none, as the device is published after it) would have raised it
+        // already.
+        durable_.raft_term = std::max(d.raft_term, raft_term_.load(std::memory_order_acquire));
+        raft_term_.store(durable_.raft_term, std::memory_order_release);
         // A login that committed but didn't apply is in the history: its fence holds again.
         login_fence_term_ =
             std::max({login_fence_term_, d.term, d.logins.empty() ? uint64_t{0} : d.logins.rbegin()->first});
@@ -5282,7 +5353,7 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
              candidates.size(), upto);
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     }
-    if (!raft_proposer_->is_leader()) {
+    if (!leading_here()) {
         LOGW("pre_resolve_slots: not leader -- refusing to resolve upto={}", upto);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     }
@@ -5295,7 +5366,7 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
 
     // Checked again: leadership or the session may have changed during the fetch -- bail before any
     // local write rather than journal under a stale term.
-    if (!raft_proposer_->is_leader()) {
+    if (!leading_here()) {
         LOGW("pre_resolve_slots: lost leadership during quorum fetch -- abandoning upto={}", upto);
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     }
@@ -6718,6 +6789,7 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
             auto const floor = std::max(barrier_image.install_gate_floor, gate);
             durable_ = std::move(barrier_image);
             durable_.install_gate_floor = floor;
+            durable_.raft_term = std::max(durable_.raft_term, raft_term_.load(std::memory_order_acquire)); // only rises
             install_barrier_durable_ = false;
         }
         LOGE("snapshot install: persisting the completed state failed: {}; the barrier stays", r.error().message());

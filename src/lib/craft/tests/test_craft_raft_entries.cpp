@@ -2814,6 +2814,33 @@ TEST_F(CraftRaftEntriesTest, TheFenceAndAbortsSurviveARestart) {
     EXPECT_EQ(dev_->aborted_upto(), 2u);
 }
 
+// The RAFT term of the entries committed only rises, goes into the image, and comes back with a restart: the peer-plane
+// fence must not be lowered by a restart, as the entries that carried it may be compacted away.
+TEST_F(CraftRaftEntriesTest, TheRaftTermOnlyRisesAndSurvivesARestart) {
+    auto* store = with_store();
+    dev_->note_raft_term(4);
+    dev_->note_raft_term(2);
+    EXPECT_EQ(dev_->raft_term(), 4u);
+    EXPECT_EQ(dev_->durable_state().raft_term, 4u);
+    commit(1, make_header(CraftEntryType::InternalLogin), make_internal_login_key(7, /*term=*/1, /*rs=*/-1));
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->raft_term, 4u);
+
+    restart(*store->saved, {});
+
+    EXPECT_EQ(dev_->raft_term(), 4u);
+}
+
+// A peer request from a leader below the RAFT term committed here is refused STALE_TERM; at or above it, or without a
+// term (a follower's, or a member from before the fence), it is answered.
+TEST_F(CraftRaftEntriesTest, APeerRequestFromALowerRaftTermIsRefused) {
+    dev_->note_raft_term(4);
+    EXPECT_EQ(dev_->refuse_raft_term(3), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    EXPECT_EQ(dev_->refuse_raft_term(0), std::nullopt);
+    EXPECT_EQ(dev_->refuse_raft_term(4), std::nullopt);
+    EXPECT_EQ(dev_->refuse_raft_term(5), std::nullopt);
+}
+
 std::vector< uint8_t > make_internal_logout_key(uint64_t client_token, uint64_t term) {
     std::vector< uint8_t > buf(sizeof(InternalLogoutPayload));
     serialize_internal_logout(buf.data(), client_token, term);
@@ -2974,9 +3001,9 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
 
 // ── codec ──
 
-// v6 carries a snapshot install's journal floor, read gate and snapshot index and the RetainFrom pins, v5
-// logged_out_term, v4 the fence and aborted_upto. An older image decodes with the fields it lacks at their defaults,
-// because none of them existed when it was written.
+// v7 carries the RAFT term of the entries committed, v6 a snapshot install's journal floor, read gate and snapshot
+// index and the RetainFrom pins, v5 logged_out_term, v4 the fence and aborted_upto. An older image decodes with the
+// fields it lacks at their defaults, because none of them existed when it was written.
 TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImages) {
     auto s = sample_state();
     s.fence_term = 4;
@@ -2988,38 +3015,46 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     s.install_gate_floor = 10;
     s.install_raft_idx = 200;
     s.install_voided = {12, 13, 15};
+    s.raft_term = 6;
     {
-        auto const v6 = encode_durable_state(s);
-        auto const d6 = decode_durable_state(v6.data(), v6.size());
-        ASSERT_TRUE(d6);
-        EXPECT_EQ(*d6, s);
+        auto const v7 = encode_durable_state(s);
+        auto const d7 = decode_durable_state(v7.data(), v7.size());
+        ASSERT_TRUE(d7);
+        EXPECT_EQ(*d7, s);
         auto bad = s;
         bad.install_voided.clear();
         auto img = encode_durable_state(bad);
-        img.insert(img.end(), v6.end() - sizeof(int64_t), v6.end()); // a voided dLSN the header doesn't count
+        img.insert(img.end(), v7.end() - sizeof(int64_t), v7.end()); // a voided dLSN the header doesn't count
         EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
     }
-    // The older images below are cut from one with nothing voided, as the voided dLSNs end a v6 image.
+    // The older images below are cut from one with nothing voided, as the voided dLSNs end the image.
     s.install_voided.clear();
-    auto const v6 = encode_durable_state(s);
+    auto const v7 = encode_durable_state(s);
 
     constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
     constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
     // the install fields, and the voided dLSNs' and the pins' counts
     constexpr size_t k_v6_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t);
+    constexpr size_t k_v7_header = k_v6_header + sizeof(uint64_t); // the RAFT term
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
-    auto const older = [&v6](size_t header, uint32_t version) {
-        std::vector< uint8_t > img(v6.begin(), v6.begin() + header);
-        img.insert(img.end(), v6.begin() + k_v6_header, v6.end());
+    auto const older = [&v7](size_t header, uint32_t version) {
+        std::vector< uint8_t > img(v7.begin(), v7.begin() + header);
+        img.insert(img.end(), v7.begin() + k_v7_header, v7.end());
         std::memcpy(img.data() + 8, &version, sizeof(version));
         return img;
     };
 
-    auto const v5 = older(k_v5_header, 5); // no install
+    auto const v6 = older(k_v6_header, 6); // no RAFT term
+    auto const d6 = decode_durable_state(v6.data(), v6.size());
+    ASSERT_TRUE(d6);
+    auto expected = s;
+    expected.raft_term = 0;
+    EXPECT_EQ(*d6, expected);
+
+    auto const v5 = older(k_v5_header, 5); // no install either
     auto const d5 = decode_durable_state(v5.data(), v5.size());
     ASSERT_TRUE(d5);
-    auto expected = s;
     expected.journal_floor = -1;
     expected.read_gate = -1;
     expected.install_p = -1;
@@ -3041,7 +3076,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     EXPECT_EQ(*d3, expected);
 
     // A logout of a term no login reached, neither the session nor one in the history, is a malformed image.
-    auto bad = v6;
+    auto bad = v7;
     uint64_t const beyond = 4;
     std::memcpy(bad.data() + k_v4_header, &beyond, sizeof(beyond));
     EXPECT_FALSE(decode_durable_state(bad.data(), bad.size()));
@@ -4368,15 +4403,15 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
     auto sync = pending_sync(10, 7, {5});
     sync.empty_slots = {6}; // in the v6 record only
     s.pending = {sync, pending_login(11, 55, 6)};
-    auto const v6 = encode_durable_state(s);
+    auto const v6 = encode_durable_state(s); // the current version's records are v6's
 
     constexpr size_t k_v5_header = 8 + 4 * 4 + 5 * 8 + 3 * sizeof(uint64_t);
-    constexpr size_t k_v6_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t);
+    constexpr size_t k_v7_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t) + sizeof(uint64_t);
     constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
     std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);
     uint32_t const five = 5;
     std::memcpy(v5.data() + 8, &five, sizeof(five));
-    size_t off = k_v6_header;
+    size_t off = k_v7_header;
     size_t const lists = s.empty_lsns.size() * sizeof(int64_t) + s.logins.size() * 2 * sizeof(int64_t);
     v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + lists);
     off += lists;

@@ -29,6 +29,9 @@ namespace homeblocks {
 
 namespace {
 
+// Logged once per process: during a rollout every poll from an older member has no term.
+std::atomic_flag unfenced_poll_warned = ATOMIC_FLAG_INIT;
+
 // Resumes the awaiting coroutine on a worker reactor, posted only once it has suspended (the worker may resume it
 // before await_suspend returns, so nothing here is touched after the post). False if no worker took it (shutdown).
 struct resume_on_a_worker {
@@ -160,8 +163,8 @@ std::optional< JournalSlot > from_wire(craft::JournalSlot const& w, uint32_t lba
 
 class GroupPeerFetcher final : public CraftPeerFetcher {
 public:
-    GroupPeerFetcher(unique< CraftGroupRpc > rpc, volume_id_t partition, uint32_t lba_size) :
-            rpc_{std::move(rpc)}, partition_{partition}, lba_size_{lba_size} {}
+    GroupPeerFetcher(unique< CraftGroupRpc > rpc, volume_id_t partition, uint32_t lba_size, raft_term_fn leader_term) :
+            rpc_{std::move(rpc)}, partition_{partition}, lba_size_{lba_size}, leader_term_{std::move(leader_term)} {}
 
     // The first member that answers, the leader first.
     async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t term, bool is_login) override {
@@ -182,7 +185,7 @@ public:
         Deadline const deadline{timeout_ms};
         std::error_condition last = std::make_error_condition(std::errc::host_unreachable);
         for (auto const& member : leader_first()) {
-            auto r = co_await fetch_every(member, ranges, deadline);
+            auto r = co_await fetch_every(member, ranges, deadline, /*leader_op=*/false);
             if (r) co_return std::move(*r);
             last = r.error();
         }
@@ -224,7 +227,7 @@ public:
         std::optional< FetchRangeResult > empty;
         for (auto const& member : donors(asked.front().lo)) {
             if (deadline.passed()) break;
-            auto r = co_await fetch_once(member, asked, max_bytes, deadline);
+            auto r = co_await fetch_once(member, asked, max_bytes, deadline, /*leader_op=*/false);
             if (!r) {
                 last = r.error();
                 continue;
@@ -251,13 +254,17 @@ public:
     }
 
 private:
-    craft::peer_ctx ctx(uint64_t session_term = 0) const {
-        // leader_raft_term stays 0: homestore::repl_dev has no term accessor, so responders don't check it.
-        return craft::peer_ctx{.partition_id = partition_, .session_term = session_term};
+    craft::peer_ctx ctx(bool leader_op, uint64_t session_term = 0) const {
+        // The RAFT term this member leads at, or led at for a leader-only request (CraftReplDev::
+        // peer_request_raft_term()): a responder that has committed an entry of a later term refuses the request, as
+        // its sender was deposed.
+        return craft::peer_ctx{.partition_id = partition_,
+                               .leader_raft_term = leader_term_ ? leader_term_(leader_op) : 0,
+                               .session_term = session_term};
     }
 
     std::vector< uint8_t > poll_request(uint64_t term, bool is_login) const {
-        return craft::peer::encode_get_rs_commit_lsn_req(ctx(term), is_login);
+        return craft::peer::encode_get_rs_commit_lsn_req(ctx(/*leader_op=*/true, term), is_login);
     }
 
     // The other members, the RAFT leader first: it holds every non-Empty slot at or below any watermark it proposed.
@@ -326,11 +333,11 @@ private:
     // can overrun the deadline by the transport's, but its reply isn't used. `session_term`, if given, gets the CRAFT
     // session the responder answered in.
     async_result< FetchRangeResult > fetch_once(craft::peer_id_t member, std::vector< craft::lsn_range > const& asked,
-                                                uint64_t max_bytes, Deadline const& deadline,
+                                                uint64_t max_bytes, Deadline const& deadline, bool leader_op,
                                                 uint64_t* session_term = nullptr) {
         auto const who = boost::uuids::to_string(member);
         auto rsp = co_await rpc_->call(member, craft::peer::k_fetch_data,
-                                       craft::peer::encode_fetch_data_req(ctx(), asked, max_bytes));
+                                       craft::peer::encode_fetch_data_req(ctx(leader_op), asked, max_bytes));
         if (!rsp) {
             LOGW("peer fetch: member {} didn't answer: {}", who, rsp.error().message());
             co_return std::unexpected(rsp.error());
@@ -373,8 +380,9 @@ private:
     // members that lack a slot must not count it. So does one whose CRAFT session changes between replies, as
     // craft::peer::fetch_all() does: a login there between pages can drop slots, so the replies before it and after it
     // don't make one answer, and an omission in either isn't "not held".
-    async_result< std::vector< JournalSlot > >
-    fetch_every(craft::peer_id_t member, std::vector< craft::lsn_range > const& ranges, Deadline const& deadline) {
+    async_result< std::vector< JournalSlot > > fetch_every(craft::peer_id_t member,
+                                                           std::vector< craft::lsn_range > const& ranges,
+                                                           Deadline const& deadline, bool leader_op) {
         std::vector< JournalSlot > out;
         size_t next_range = 0;
         std::vector< craft::lsn_range > batch;
@@ -389,7 +397,7 @@ private:
             }
             if (deadline.passed()) co_return std::unexpected(std::make_error_condition(std::errc::timed_out));
             uint64_t term = 0;
-            auto r = co_await fetch_once(member, batch, 0, deadline, &term);
+            auto r = co_await fetch_once(member, batch, 0, deadline, leader_op, &term);
             if (!r) co_return std::unexpected(r.error());
             if (session && *session != term) {
                 LOGW("peer fetch: member {} moved from session {} to {} between replies -- not counting its reply",
@@ -411,7 +419,7 @@ private:
 
     sisl::async::task< std::optional< QuorumSlotResponse > >
     fetch_member(craft::peer_id_t member, std::vector< craft::lsn_range > ranges, Deadline deadline) {
-        auto r = co_await fetch_every(member, ranges, deadline);
+        auto r = co_await fetch_every(member, ranges, deadline, /*leader_op=*/true);
         if (!r) co_return std::nullopt;
         co_return QuorumSlotResponse{.member = member, .slots = std::move(*r)};
     }
@@ -419,6 +427,7 @@ private:
     unique< CraftGroupRpc > rpc_;
     volume_id_t partition_;
     uint32_t lba_size_;
+    raft_term_fn leader_term_;
     std::mutex donors_mu_;
     int64_t last_start_{std::numeric_limits< int64_t >::min()}; // the previous fetch's first dLSN
     size_t rotation_{0};
@@ -431,8 +440,18 @@ unique< CraftGroupRpc > make_homestore_group_rpc(shared< homestore::repl_dev > r
 }
 
 unique< CraftPeerFetcher > make_craft_peer_fetcher(unique< CraftGroupRpc > rpc, volume_id_t partition,
-                                                   uint32_t lba_size) {
-    return std::make_unique< GroupPeerFetcher >(std::move(rpc), partition, lba_size);
+                                                   uint32_t lba_size, raft_term_fn leader_term) {
+    return std::make_unique< GroupPeerFetcher >(std::move(rpc), partition, lba_size, std::move(leader_term));
+}
+
+std::optional< std::error_condition > refuse_peer_request(CraftReplDev const& dev, volume_id_t const& partition,
+                                                          craft::peer_ctx const& ctx, std::string_view what) {
+    if (ctx.partition_id != partition) {
+        LOGW("{} refused: it is for partition {}, not {}", what, boost::uuids::to_string(ctx.partition_id),
+             boost::uuids::to_string(partition));
+        return std::make_error_condition(std::errc::invalid_argument);
+    }
+    return dev.refuse_raft_term(ctx.leader_raft_term);
 }
 
 async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev, volume_id_t const& partition,
@@ -442,12 +461,14 @@ async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev
         LOGW("peer poll refused: undecodable request ({})", static_cast< int >(req.error()));
         co_return std::unexpected(std::make_error_condition(std::errc::bad_message));
     }
-    if (req->ctx.partition_id != partition) {
-        LOGW("peer poll refused: it is for partition {}, not {}", boost::uuids::to_string(req->ctx.partition_id),
-             boost::uuids::to_string(partition));
-        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
-    }
-    auto const r = co_await dev.get_rs_commit_lsn(req->ctx.session_term, req->is_login);
+    if (auto const refused = refuse_peer_request(dev, partition, req->ctx, "peer poll"))
+        co_return std::unexpected(*refused);
+    // Only a leader polls, so a poll without a RAFT term is from a member that predates the fence (or a leader not yet
+    // ready for traffic). Answered during the rollout, as before the fence; once every member sends one, it can be
+    // refused.
+    if (req->ctx.leader_raft_term == 0 && !unfenced_poll_warned.test_and_set())
+        LOGW("peer poll without a RAFT term answered unfenced (a member from before the fence, or a leader not ready)");
+    auto const r = co_await dev.get_rs_commit_lsn(req->ctx.session_term, req->is_login, req->ctx.leader_raft_term);
     if (!r) co_return std::unexpected(r.error());
     co_return craft::peer::encode_get_rs_commit_lsn_rsp(craft::poll_reply{
         .lsns = r->lsns, .session_term = r->term, .fence_term = r->fence_term, .journal_floor = dev.reclaimed_upto()});
@@ -460,11 +481,8 @@ async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, vol
         LOGW("peer fetch refused: undecodable request ({})", static_cast< int >(req.error()));
         co_return std::unexpected(std::make_error_condition(std::errc::bad_message));
     }
-    if (req->ctx.partition_id != partition) {
-        LOGW("peer fetch refused: it is for partition {}, not {}", boost::uuids::to_string(req->ctx.partition_id),
-             boost::uuids::to_string(partition));
-        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
-    }
+    if (auto const refused = refuse_peer_request(dev, partition, req->ctx, "peer fetch"))
+        co_return std::unexpected(*refused);
     std::vector< LsnRange > ranges;
     ranges.reserve(req->ranges.size());
     for (auto const& r : req->ranges)
@@ -482,6 +500,9 @@ async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, vol
         LOGW("peer fetch refused: the session moved from {} to {} during the scan", session, now);
         co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
     }
+    // And the RAFT-term fence: an entry of a later term committed during the scan (a Sync, a RetainFrom: the session
+    // stays) deposed the requester, whose evidence mustn't count.
+    if (auto const refused = dev.refuse_raft_term(req->ctx.leader_raft_term)) co_return std::unexpected(*refused);
 
     auto reply = std::make_shared< PeerFetchReply >();
     reply->result.next = r->next;

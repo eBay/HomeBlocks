@@ -37,8 +37,12 @@
 #include <homestore/blkdata_service.hpp>
 #include <homestore/checkpoint/cp_mgr.hpp>
 #include <homestore/replication_service.hpp>
+#include <libnuraft/buffer.hxx>
+#include <libnuraft/cluster_config.hxx>
+#include <libnuraft/snapshot.hxx>
 #include <nuraft_mesg/nuraft_mesg.hpp>
 #include "hb_internal.hpp"
+#include "listener.hpp"
 #include "home_blks_config.hpp"
 #include "test_common.hpp"
 #include <volume/volume.hpp>
@@ -576,7 +580,8 @@ TEST_F(CraftVolumeTest, HeldPinsAndCommitsReachTheDeviceInOrder) {
     int64_t lsn = 1'000'000; // past anything the group committed: applied, not skipped as a replay
     auto const release = [&] {
         cintrusive< homestore::repl_req_ctx > ctx{};
-        return (*vol)->deliver_craft_entry(++lsn, sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
+        return (*vol)->deliver_craft_entry(++lsn, /*raft_term=*/0,
+                                           sisl::blob{header.data(), static_cast< uint32_t >(header.size())},
                                            sisl::blob{key.data(), static_cast< uint32_t >(key.size())}, {}, ctx);
     };
 
@@ -605,6 +610,58 @@ TEST_F(CraftVolumeTest, HeldPinsAndCommitsReachTheDeviceInOrder) {
     (*vol)->unpin_craft_retain(101, 8, lsn + 20);
     (*vol)->publish_craft_dev_for_test(dev);
     EXPECT_TRUE(dev->retain_pins().empty()) << "a rolled back pin was held";
+    remove(id);
+}
+
+namespace {
+// A snapshot context as HomeStore's nuraft_snapshot_context serializes one: the nuraft snapshot's own encoding.
+class NuraftSnapshotContext : public homestore::snapshot_context {
+public:
+    explicit NuraftSnapshotContext(nuraft::snapshot& snp) :
+            snapshot_context(static_cast< int64_t >(snp.get_last_log_idx())), buf_{snp.serialize()} {}
+    explicit NuraftSnapshotContext(std::vector< uint8_t > bytes) : snapshot_context(0), bytes_{std::move(bytes)} {}
+    sisl::io_blob_safe serialize() override {
+        auto const* data = buf_ ? buf_->data_begin() : bytes_.data();
+        auto const size = buf_ ? buf_->size() : bytes_.size();
+        sisl::io_blob_safe blob{static_cast< uint32_t >(size)};
+        std::memcpy(blob.bytes(), data, size);
+        return blob;
+    }
+
+private:
+    nuraft::ptr< nuraft::buffer > buf_;
+    std::vector< uint8_t > bytes_;
+};
+} // namespace
+
+// An installed snapshot raises the fence to its last entry's RAFT term, read from the context HomeStore hands over.
+TEST_F(CraftVolumeTest, ASnapshotsRaftTermIsReadFromItsContext) {
+    nuraft::snapshot snp{/*last_log_idx=*/120, /*last_log_term=*/7, nuraft::cs_new< nuraft::cluster_config >()};
+    NuraftSnapshotContext ctx{snp};
+    EXPECT_EQ(snapshot_raft_term(ctx), 7u);
+
+    NuraftSnapshotContext garbage{std::vector< uint8_t >{1, 2, 3}};
+    EXPECT_EQ(snapshot_raft_term(garbage), 0u) << "a context that doesn't parse raises nothing";
+}
+
+// A RAFT term recorded on the volume (any committed entry's, or an installed snapshot's) raises the device's peer-plane
+// fence, also while the device isn't published yet: it is handed over first, when it is.
+TEST_F(CraftVolumeTest, ARaftTermNotedBeforeTheDeviceIsPublishedReachesIt) {
+    auto info = craft_vol_info("craft_vol_raft_term_held");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const before = (*vol)->craft_dev()->raft_term();
+
+    (*vol)->note_craft_raft_term(before + 2);
+    EXPECT_EQ((*vol)->craft_dev()->raft_term(), before + 2);
+
+    auto dev = (*vol)->unpublish_craft_dev_for_test();
+    ASSERT_NE(dev, nullptr);
+    (*vol)->note_craft_raft_term(before + 5);
+    EXPECT_EQ(dev->raft_term(), before + 2) << "held until published";
+    (*vol)->publish_craft_dev_for_test(dev);
+    EXPECT_EQ(dev->raft_term(), before + 5);
     remove(id);
 }
 

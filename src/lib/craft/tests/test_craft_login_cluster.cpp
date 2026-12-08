@@ -33,6 +33,7 @@
 #include <optional>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
@@ -149,8 +150,9 @@ public:
             m.proposer.leader = i == 0;
             m.proposer.leader_hint = test_member_id(0);
             if (over_wire)
-                m.fetcher =
-                    make_craft_peer_fetcher(std::make_unique< ClusterRpc >(*this, i), volume_id_t{}, k_page_size);
+                m.fetcher = make_craft_peer_fetcher(
+                    std::make_unique< ClusterRpc >(*this, i), volume_id_t{}, k_page_size,
+                    [this, i](bool leader_op) { return members_[i].dev->peer_request_raft_term(leader_op); });
             else
                 m.fetcher = std::make_unique< ClusterFetcher >(*this, i);
             m.dev->set_raft_proposer(&m.proposer);
@@ -725,6 +727,134 @@ TEST_F(CraftPeerWireTest, AResponderRefusesAnUndecodableRequest) {
 
     ASSERT_FALSE(r.has_value());
     EXPECT_EQ(r.error(), std::make_error_condition(std::errc::bad_message));
+}
+
+// The leader's polls carry the RAFT term of the entries it has committed; a follower's term is 0, as its requests
+// aren't evidence for anything. A leader deposed mid-operation keeps its term until it commits a later one: a poll it
+// started as leader, sent with 0, would pass every responder's fence.
+TEST_F(CraftPeerWireTest, OnlyALeaderReadyForTrafficSendsItsRaftTerm) {
+    for (auto i : {0u, 1u})
+        cluster_.dev(i).note_raft_term(3);
+    cluster_[0].proposer.ready = false;
+    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 0u) << "not ready for traffic, and never led";
+    cluster_[0].proposer.ready = true;
+    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 3u);
+    EXPECT_EQ(cluster_.dev(1).leader_raft_term(), 0u) << "a follower";
+
+    // Deposed: a leader-only request it may still send carries the term it led at, a later term committed here or not;
+    // anything else carries 0.
+    cluster_.elect(1);
+    EXPECT_EQ(cluster_.dev(0).peer_request_raft_term(/*leader_op=*/true), 3u);
+    EXPECT_EQ(cluster_.dev(0).leader_raft_term(), 0u) << "catch-up isn't evidence";
+    cluster_.dev(0).note_raft_term(4);
+    EXPECT_EQ(cluster_.dev(0).peer_request_raft_term(/*leader_op=*/true), 3u) << "a term-4 entry committed here";
+    EXPECT_EQ(cluster_.dev(2).peer_request_raft_term(/*leader_op=*/true), 0u) << "never led";
+}
+
+// A leader deposed while its login is in flight (persisting its fence, before its first poll is built), after a
+// later-term entry committed on it too: the poll still carries the term it led at, recorded by the login's leadership
+// check, so members at the successor's term refuse it and aren't fenced by it.
+TEST_F(CraftPeerWireTest, ALoginPollFromALeaderDeposedMidLoginFencesNoNewerMember) {
+    for (auto i : {0u, 1u, 2u})
+        cluster_.dev(i).note_raft_term(3);
+    ASSERT_TRUE(cluster_.dev(0).leading_here()); // the login's leadership check, before it first suspends
+    cluster_.elect(1);
+    for (auto i : {0u, 1u, 2u})
+        cluster_.dev(i).note_raft_term(4); // the successor's first commit, on this member too
+
+    auto r = poll(0, /*term=*/5, /*is_login=*/true);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_TRUE(r->empty()) << "every member at term 4 refused it";
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 0u);
+    EXPECT_EQ(cluster_.dev(2).fence_term(), 0u);
+}
+
+// A member that committed an entry of a later RAFT term than the polling leader's refuses its poll, so the leader that
+// was deposed gathers nothing from it, and that member isn't fenced by it. The others answer.
+TEST_F(CraftPeerWireTest, AMemberAtALaterRaftTermRefusesADeposedLeadersPoll) {
+    cluster_.dev(0).note_raft_term(3);
+    cluster_.dev(1).note_raft_term(4);
+    cluster_.dev(2).note_raft_term(3);
+
+    auto r = poll(0, /*term=*/5, /*is_login=*/true);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_EQ(members_of(*r), std::vector< craft::peer_id_t >{test_member_id(2)});
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 0u) << "refused before it fences";
+    EXPECT_EQ(cluster_.dev(2).fence_term(), 5u);
+}
+
+// The device checks the requester's RAFT term again under the lock it raises the login fence under: a term recorded
+// after the responder's first check still keeps a deposed leader's login poll from fencing anything.
+TEST_F(CraftPeerWireTest, ALoginPollFromADeposedLeaderFencesNothing) {
+    cluster_.dev(1).note_raft_term(4);
+
+    auto r = homeblocks::detail::sync_get(
+        cluster_.dev(1).get_rs_commit_lsn(/*term=*/5, /*is_login=*/true, /*requester_raft_term=*/3));
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 0u);
+    EXPECT_TRUE(homeblocks::detail::sync_get(cluster_.dev(1).get_rs_commit_lsn(5, true, /*requester_raft_term=*/4))
+                    .has_value());
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 5u);
+}
+
+// A leader that steps down, and commits its successor's first entry, between reading its term and checking its
+// leadership sends the term it led at, not the successor's: members at the successor's term refuse its poll.
+TEST_F(CraftPeerWireTest, ALeaderDeposedDuringItsTermCheckSendsTheTermItLedAt) {
+    for (auto i : {0u, 1u, 2u})
+        cluster_.dev(i).note_raft_term(3);
+    bool stepped_down = false;
+    cluster_[0].proposer.on_ready_check = [this, &stepped_down] {
+        if (std::exchange(stepped_down, true)) return; // once: the first check, of the poll's term
+        cluster_.elect(1);
+        for (auto i : {0u, 1u, 2u})
+            cluster_.dev(i).note_raft_term(4);
+    };
+
+    auto r = poll(0, /*term=*/5, /*is_login=*/true);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    EXPECT_TRUE(r->empty()) << "every member at term 4 refused it";
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 0u);
+    EXPECT_EQ(cluster_.dev(2).fence_term(), 0u);
+    cluster_[0].proposer.on_ready_check = nullptr;
+}
+
+TEST_F(CraftPeerWireTest, AResponderRefusesAPollFromALowerRaftTermAndAnswersOneWithout) {
+    cluster_.dev(1).note_raft_term(4);
+    auto const request = [](uint64_t raft_term) {
+        return craft::peer::encode_get_rs_commit_lsn_req(
+            craft::peer_ctx{.partition_id = volume_id_t{}, .leader_raft_term = raft_term, .session_term = 0},
+            /*is_login=*/false);
+    };
+
+    auto refused = homeblocks::detail::sync_get(serve_get_rs_commit_lsn(cluster_.dev(1), volume_id_t{}, request(3)));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    for (uint64_t t : {0u, 4u, 5u})
+        EXPECT_TRUE(homeblocks::detail::sync_get(serve_get_rs_commit_lsn(cluster_.dev(1), volume_id_t{}, request(t)))
+                        .has_value())
+            << "raft term " << t;
+}
+
+// A fetch from a deposed leader is refused as its poll is: what it gathers mustn't count.
+TEST_F(CraftPeerWireTest, AMemberAtALaterRaftTermRefusesADeposedLeadersFetch) {
+    cluster_.write(1, 0, /*lba=*/0);
+    cluster_.dev(1).note_raft_term(4);
+    auto const request = [](uint64_t raft_term) {
+        return craft::peer::encode_fetch_data_req(craft::peer_ctx{.leader_raft_term = raft_term}, {{0, 0}}, 0);
+    };
+
+    auto refused = homeblocks::detail::sync_get(serve_fetch_data(cluster_.dev(1), volume_id_t{}, request(3)));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    for (uint64_t t : {0u, 4u, 5u})
+        EXPECT_TRUE(
+            homeblocks::detail::sync_get(serve_fetch_data(cluster_.dev(1), volume_id_t{}, request(t))).has_value())
+            << "raft term " << t;
 }
 
 // Slots one reply can't carry (more than k_peer_fetch_max_slots) come in several replies; fetch_range returns one at a

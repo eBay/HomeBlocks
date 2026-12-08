@@ -83,6 +83,10 @@ private:
     HomeBlocksImpl* hb_{nullptr};
 };
 
+// The RAFT term of a snapshot's last entry. homestore::snapshot_context doesn't expose it, but its serialize() is the
+// nuraft snapshot's (HomeStore's nuraft_snapshot_context), which carries it. 0 if it doesn't parse.
+uint64_t snapshot_raft_term(homestore::snapshot_context& context);
+
 // Per-group listener of a CRAFT instance. HomeStore asks for a group's listener when the group is created, joined or
 // recovered: before the volume, and its CraftReplDev, exist on this node. So this one lives at the HomeBlocks level: it
 // applies the group's CreateVolume and forwards every other CRAFT entry to the volume's CraftReplDev.
@@ -154,6 +158,8 @@ private:
     std::shared_ptr< homestore::snapshot_context > last_snapshot_locked();
     // The encoded object 0 | 0 of the snapshot at lsn, captured from this member's replica; empty without one.
     std::vector< uint8_t > capture_snapshot_meta(int64_t lsn);
+    // Raises the volume's peer-plane fence to the RAFT term of the snapshot being installed.
+    void note_snapshot_raft_term(homestore::snapshot_context& context);
     // Refuses a transfer: counted, logged once (nuraft asks again at every heartbeat).
     int refuse_snapshot(int64_t lsn, char const* why);
     // Asks nuraft for a snapshot newer than the one at lsn {digest}, which can't be served. nuraft takes one only past

@@ -21,6 +21,8 @@
 #include <thread>
 
 #include <homestore/replication_service.hpp>
+#include <libnuraft/buffer.hxx>
+#include <libnuraft/snapshot.hxx>
 #include <nuraft_mesg/nuraft_mesg.hpp>
 
 #include "craft/craft_raft_entries.hpp"
@@ -117,14 +119,24 @@ void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, si
                                    cintrusive< homestore::repl_req_ctx >& hs_ctx) {
     auto const [header, key] = split_craft_message(msg_header, msg_key);
     auto const ctx = take_request(header, hs_ctx);
+    // Every committed entry raises the peer-plane fence, not only those the device applies: a successor's first
+    // commits may be exposure changes, and its term must fence the deposed leader's polls and fetches from then on.
+    auto const note_term = [this, t = hs_ctx ? hs_ctx->term() : uint64_t{0}] {
+        if (t == 0) return;
+        if (auto vol = hb_->get_volume(group_id_)) (*vol)->note_craft_raft_term(t);
+    };
+    note_term();
     if (is_create_volume(header)) {
         hb_->on_create_volume_commit(lsn, key, ctx, replaying_.load());
+        // The replica it created (synchronously) starts at this entry's term, not at 0, which every responder accepts:
+        // a leader deposed before the group commits another entry is fenced too.
+        note_term();
     } else if (auto const type = craft_entry_type(header); is_exposure_entry(type)) {
         hb_->on_craft_exposure_commit(group_id_, lsn, *type, key, ctx, replaying_.load());
     } else if (is_delete_volume(header)) {
         hb_->on_delete_volume_commit(group_id_, lsn, key);
     } else if (auto vol = hb_->get_volume(group_id_);
-               !vol || !(*vol)->deliver_craft_entry(lsn, header, key, blkids, ctx)) {
+               !vol || !(*vol)->deliver_craft_entry(lsn, hs_ctx ? hs_ctx->term() : 0, header, key, blkids, ctx)) {
         // No replica here, and none coming (its local create failed, or it is being destroyed): reported once.
         if (!entries_dropped_logged_.test_and_set()) {
             LOGW("group={} lsn={}: no CRAFT replica on this node, the group's committed entries are dropped",
@@ -230,6 +242,26 @@ int CraftGroupListener::refuse_snapshot(int64_t lsn, char const* why) {
              boost::uuids::to_string(group_id_), lsn, why);
     }
     return -1;
+}
+
+uint64_t snapshot_raft_term(homestore::snapshot_context& context) {
+    try {
+        auto const blob = context.serialize();
+        auto buf = nuraft::buffer::alloc(blob.size());
+        buf->put_raw(blob.cbytes(), blob.size());
+        buf->pos(0);
+        auto const snp = nuraft::snapshot::deserialize(*buf);
+        return snp ? snp->get_last_log_term() : 0;
+    } catch (std::exception const& e) {
+        LOGW("the RAFT snapshot's context doesn't parse: {}", e.what());
+        return 0;
+    }
+}
+
+// A snapshot installed here covers entries this member never committed: their RAFT term raises the peer-plane fence as
+// committing them would have, before the install completes and the replica answers peers again.
+void CraftGroupListener::note_snapshot_raft_term(homestore::snapshot_context& context) {
+    if (auto vol = hb_->get_volume(group_id_)) (*vol)->note_craft_raft_term(snapshot_raft_term(context));
 }
 
 std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
@@ -796,6 +828,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         return !(*v)->is_destroying();
     };
     if (!guard_volume()) { return; }
+    note_snapshot_raft_term(*context);
 
     if (snp_obj->is_last_obj) {
         if (!recv_ || recv_->hdr.raft_idx != lsn) {
@@ -1068,6 +1101,7 @@ bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_con
     }
     HomeBlocksImpl::craft_receive_lock const receiving{*hb_, group_id_};
     load_receive_state();
+    note_snapshot_raft_term(*context);
     // The last object may have come while completing wasn't possible (a device still being recovered): tried again.
     // Shutting down, it can't be, and refusing stops this process; the barrier and the receive record are durable, so
     // the restart resumes the install.

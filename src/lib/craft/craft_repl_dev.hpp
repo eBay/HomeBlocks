@@ -535,6 +535,10 @@ struct CraftDurableState {
     // The RetainFrom pins held (version 5). A restart replays the log above the checkpoint, which pins again what it
     // still holds.
     std::vector< CraftRetainPin > retain_pins{};
+    // The highest RAFT term among the CRAFT entries this member has committed (version 7; 0: none known). A peer
+    // request from a leader below it is refused (CraftReplDev::refuse_raft_term()). Persisted, because the entries that
+    // carried it may be compacted away once a checkpoint covers them, and a restart must not lower the fence.
+    uint64_t raft_term{0};
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -725,7 +729,9 @@ public:
     // poll's, not this member's, which may lag behind a login it hasn't applied): they get STALE_TERM from then on, so
     // the reported last_append_lsn counts every write this member can still ack. The fence only rises. Watchdog polls
     // pass is_login=false and never quiesce.
-    async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t term, bool is_login);
+    // `requester_raft_term`: the polling leader's RAFT term (0: none sent). Checked under the lock the login fence is
+    // raised under, so a poll from a leader deposed by a term this member has recorded neither fences nor is answered.
+    async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t term, bool is_login, uint64_t requester_raft_term = 0);
 
     // Drops every slot above lsn: clamps last_append_lsn and the Sync baselines, clears the missing and Empty marks
     // above lsn and prunes the overlay versions above it (an LBA's older version at or below lsn stays readable), then
@@ -854,6 +860,29 @@ public:
     // Proposes an AddExposure, AddEndpoint or RemExposure from this member, leader or not, and completes once it has
     // applied here, or with the proposal's error.
     async_status propose_exposure(CraftEntryType type, std::vector< uint8_t > key);
+
+    // ── RAFT-term fence on the peer plane (resync.md 4.7) ──
+    // HomeStore's repl_dev has no term accessor, so the device takes the term from the entries it commits: the listener
+    // reports each CRAFT entry's term before handing it over. The highest one is kept, and persisted with the image.
+    void note_raft_term(uint64_t term);
+    uint64_t raft_term() const { return raft_term_.load(std::memory_order_acquire); }
+    // The RAFT term a peer request carries. While this member is the leader and ready for traffic, raft_term() (also
+    // recorded as the term it led at). Otherwise, a leader-only request (a poll, a quorum fetch: evidence for a login,
+    // a resolution, a pin) carries the last term this member led at: one such an operation started as leader may still
+    // be sending after it lost leadership, even after a later-term entry committed here, and 0 (which every responder
+    // accepts) would let it past the fence of a member at its successor's term. Anything else (catch-up) carries 0: it
+    // isn't evidence for any decision. The term is that of the last CRAFT entry committed, not the leader's own, until
+    // the leader commits one of its own term: a deposed leader is fenced only once its successor has committed an entry
+    // (its own proposals fail anyway).
+    uint64_t peer_request_raft_term(bool leader_op) const;
+    // raft_proposer_->is_leader(), recording the RAFT term led at when also ready for traffic (led_raft_term_).
+    bool leading_here() const;
+    bool leading_at(uint64_t term) const; // leading_here(), with the term read before the checks
+    uint64_t leader_raft_term() const { return peer_request_raft_term(/*leader_op=*/false); }
+    // A peer request carrying `requester_term` is refused STALE_TERM if it is below this member's raft_term(): its
+    // sender was deposed, and whatever it gathers mustn't count. 0 is accepted: a follower's request, or a sender from
+    // before the fence existed.
+    std::optional< std::error_condition > refuse_raft_term(uint64_t requester_term) const;
 
     // Wires the server-to-server peer channel. A test's fetcher must outlive every round that uses it.
     void set_peer_fetcher(CraftPeerFetcher* f) { peer_fetcher_ = f; }
@@ -1930,6 +1959,10 @@ private:
     // rather than a flag, because the flag would be cleared when that login applies, admitting the ended session
     // again. The term itself is kept (C3): terms only increase, and a cleared one would let a later login reuse it.
     uint64_t logged_out_term_{0};
+    // The highest RAFT term of the CRAFT entries committed here (note_raft_term()); durable_.raft_term under state_mu_.
+    std::atomic< uint64_t > raft_term_{0};
+    // The highest RAFT term this member sent a request at as the leader ready for traffic (peer_request_raft_term()).
+    mutable std::atomic< uint64_t > led_raft_term_{0};
     static constexpr std::chrono::seconds k_unfinished_login_backoff{30};
     // Runs the pending cleanup, if this member leads and can serve, and none is running.
     void try_unfinished_login_cleanup();

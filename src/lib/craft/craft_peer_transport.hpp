@@ -14,6 +14,8 @@
  *********************************************************************************/
 #pragma once
 
+#include <functional>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -42,6 +44,10 @@ public:
 // The channel over HomeStore's data RPC between the members of `rd`'s group; my_id is this member.
 unique< CraftGroupRpc > make_homestore_group_rpc(shared< homestore::repl_dev > rd, craft::peer_id_t my_id);
 
+// The RAFT term a member's peer request carries (CraftReplDev::peer_request_raft_term()), asked at each request with
+// whether it is a leader-only one (a poll, a quorum fetch) or not (a range fetch: catch-up).
+using raft_term_fn = std::function< uint64_t(bool leader_op) >;
+
 // The most slot data one fetch reply carries, whatever the requester asks for: a reply is one data-RPC message, which
 // must stay well inside the channel's message limit.
 inline constexpr uint64_t k_peer_fetch_max_bytes = 1024 * 1024;
@@ -51,9 +57,16 @@ inline constexpr uint64_t k_peer_fetch_max_bytes = 1024 * 1024;
 inline constexpr size_t k_peer_fetch_max_slots = 256;
 
 // The peer fetcher of `partition`'s replica, over its group's `rpc`. lba_size is the volume's block size: the wire
-// counts blocks where JournalSlot counts bytes.
+// counts blocks where JournalSlot counts bytes. Each request carries `leader_term()` as its leader_raft_term (0
+// without one).
 unique< CraftPeerFetcher > make_craft_peer_fetcher(unique< CraftGroupRpc > rpc, volume_id_t partition,
-                                                   uint32_t lba_size);
+                                                   uint32_t lba_size, raft_term_fn leader_term = {});
+
+// Why `dev`, the replica of `partition` here, refuses a peer's request with context `ctx`, logged as `what`; nullopt
+// if it may answer: another partition's request is invalid_argument, and one from a deposed leader STALE_TERM
+// (CraftReplDev::refuse_raft_term()).
+std::optional< std::error_condition > refuse_peer_request(CraftReplDev const& dev, volume_id_t const& partition,
+                                                          craft::peer_ctx const& ctx, std::string_view what);
 
 // Answers a peer's encoded GetRSCommitLSN request for `vol`'s replica here, refused as any CRAFT op is while the
 // replica can't serve.
