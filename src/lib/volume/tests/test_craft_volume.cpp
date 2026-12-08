@@ -609,6 +609,27 @@ TEST_F(CraftVolumeTest, HeldPinsAndCommitsReachTheDeviceInOrder) {
     remove(id);
 }
 
+// A RAFT term recorded on the volume (any committed entry's, or an installed snapshot's) raises the device's peer-plane
+// fence, also while the device isn't published yet: it is handed over first, when it is.
+TEST_F(CraftVolumeTest, ARaftTermNotedBeforeTheDeviceIsPublishedReachesIt) {
+    auto info = craft_vol_info("craft_vol_raft_term_held");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol);
+    auto const before = (*vol)->craft_dev()->raft_term();
+
+    (*vol)->note_craft_raft_term(before + 2);
+    EXPECT_EQ((*vol)->craft_dev()->raft_term(), before + 2);
+
+    auto dev = (*vol)->unpublish_craft_dev_for_test();
+    ASSERT_NE(dev, nullptr);
+    (*vol)->note_craft_raft_term(before + 5);
+    EXPECT_EQ(dev->raft_term(), before + 2) << "held until published";
+    (*vol)->publish_craft_dev_for_test(dev);
+    EXPECT_EQ(dev->raft_term(), before + 5);
+    remove(id);
+}
+
 // A partition's session is in its durable state record, persisted before the login takes effect: a restart restores it,
 // and so does the next one.
 TEST_F(CraftVolumeTest, SessionSurvivesRestarts) {

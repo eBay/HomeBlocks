@@ -294,6 +294,8 @@ size_t volume::publish_craft_dev(shared< CraftReplDev > const& dev, bool recover
         std::vector< held_craft_entry > held;
         {
             std::lock_guard lk{craft_hold_mu_};
+            // Before the device is published or handed what was held: a peer request it answers sees the term.
+            if (auto const t = std::exchange(craft_held_raft_term_, 0)) dev->note_raft_term(t);
             if (craft_held_.empty()) {
                 if (recovered && before_publish) before_publish(*dev);
                 craft_dev_expected_ = false;
@@ -369,6 +371,20 @@ void volume::fault_unreplayed_craft() {
     craft_held_.clear();
     craft_dev_expected_ = false;
     craft_unreplayed_ = true;
+}
+
+void volume::note_craft_raft_term(uint64_t raft_term) {
+    if (raft_term == 0) return;
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            if (craft_dev_expected_) craft_held_raft_term_ = std::max(craft_held_raft_term_, raft_term);
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->note_raft_term(raft_term);
 }
 
 bool volume::deliver_craft_entry(int64_t lsn, uint64_t raft_term, sisl::blob const& header, sisl::blob const& key,

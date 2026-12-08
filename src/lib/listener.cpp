@@ -21,6 +21,7 @@
 #include <thread>
 
 #include <homestore/replication_service.hpp>
+#include <libnuraft/nuraft.hxx>
 #include <nuraft_mesg/nuraft_mesg.hpp>
 
 #include "craft/craft_raft_entries.hpp"
@@ -117,6 +118,11 @@ void CraftGroupListener::on_commit(int64_t lsn, sisl::blob const& msg_header, si
                                    cintrusive< homestore::repl_req_ctx >& hs_ctx) {
     auto const [header, key] = split_craft_message(msg_header, msg_key);
     auto const ctx = take_request(header, hs_ctx);
+    // Every committed entry raises the peer-plane fence, not only those the device applies: a successor's first
+    // commits may be exposure changes, and its term must fence the deposed leader's polls and fetches from then on.
+    if (auto const t = hs_ctx ? hs_ctx->term() : 0; t != 0) {
+        if (auto vol = hb_->get_volume(group_id_)) (*vol)->note_craft_raft_term(t);
+    }
     if (is_create_volume(header)) {
         hb_->on_create_volume_commit(lsn, key, ctx, replaying_.load());
     } else if (auto const type = craft_entry_type(header); is_exposure_entry(type)) {
@@ -230,6 +236,30 @@ int CraftGroupListener::refuse_snapshot(int64_t lsn, char const* why) {
              boost::uuids::to_string(group_id_), lsn, why);
     }
     return -1;
+}
+
+namespace {
+// The RAFT term of a snapshot's last entry. homestore::snapshot_context doesn't expose it, but its serialize() is the
+// nuraft snapshot's (HomeStore's nuraft_snapshot_context), which carries it. 0 if it doesn't parse.
+uint64_t snapshot_raft_term(homestore::snapshot_context& context) {
+    try {
+        auto const blob = context.serialize();
+        auto buf = nuraft::buffer::alloc(blob.size());
+        buf->put_raw(blob.cbytes(), blob.size());
+        buf->pos(0);
+        auto const snp = nuraft::snapshot::deserialize(*buf);
+        return snp ? snp->get_last_log_term() : 0;
+    } catch (std::exception const& e) {
+        LOGW("the RAFT snapshot's context doesn't parse: {}", e.what());
+        return 0;
+    }
+}
+} // namespace
+
+// A snapshot installed here covers entries this member never committed: their RAFT term raises the peer-plane fence as
+// committing them would have, before the install completes and the replica answers peers again.
+void CraftGroupListener::note_snapshot_raft_term(homestore::snapshot_context& context) {
+    if (auto vol = hb_->get_volume(group_id_)) (*vol)->note_craft_raft_term(snapshot_raft_term(context));
 }
 
 std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
@@ -796,6 +826,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         return !(*v)->is_destroying();
     };
     if (!guard_volume()) { return; }
+    note_snapshot_raft_term(*context);
 
     if (snp_obj->is_last_obj) {
         if (!recv_ || recv_->hdr.raft_idx != lsn) {
@@ -1068,6 +1099,7 @@ bool CraftGroupListener::apply_snapshot(std::shared_ptr< homestore::snapshot_con
     }
     HomeBlocksImpl::craft_receive_lock const receiving{*hb_, group_id_};
     load_receive_state();
+    note_snapshot_raft_term(*context);
     // The last object may have come while completing wasn't possible (a device still being recovered): tried again.
     // Shutting down, it can't be, and refusing stops this process; the barrier and the receive record are durable, so
     // the restart resumes the install.

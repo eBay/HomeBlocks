@@ -754,6 +754,22 @@ TEST_F(CraftPeerWireTest, AMemberAtALaterRaftTermRefusesADeposedLeadersPoll) {
     EXPECT_EQ(cluster_.dev(2).fence_term(), 5u);
 }
 
+// The device checks the requester's RAFT term again under the lock it raises the login fence under: a term recorded
+// after the responder's first check still keeps a deposed leader's login poll from fencing anything.
+TEST_F(CraftPeerWireTest, ALoginPollFromADeposedLeaderFencesNothing) {
+    cluster_.dev(1).note_raft_term(4);
+
+    auto r = homeblocks::detail::sync_get(
+        cluster_.dev(1).get_rs_commit_lsn(/*term=*/5, /*is_login=*/true, /*requester_raft_term=*/3));
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 0u);
+    EXPECT_TRUE(homeblocks::detail::sync_get(cluster_.dev(1).get_rs_commit_lsn(5, true, /*requester_raft_term=*/4))
+                    .has_value());
+    EXPECT_EQ(cluster_.dev(1).fence_term(), 5u);
+}
+
 TEST_F(CraftPeerWireTest, AResponderRefusesAPollFromALowerRaftTermAndAnswersOneWithout) {
     cluster_.dev(1).note_raft_term(4);
     auto const request = [](uint64_t raft_term) {

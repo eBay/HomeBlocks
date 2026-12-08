@@ -923,7 +923,8 @@ CraftReplDev::~CraftReplDev() {
 // Snapshot the in-memory partition state under state_mu_ for consistency with
 // write() which updates state_ under the same lock.
 
-async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, bool is_login) {
+async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, bool is_login,
+                                                                 uint64_t requester_raft_term) {
     // A snapshot install drains every op in progress and admits none until it completes (see
     // begin_snapshot_install()).
     auto const admission = admit_op();
@@ -937,6 +938,14 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
     bool raised = false;
     {
         std::lock_guard lk{state_mu_};
+        // The RAFT-term fence again, under the lock note_raft_term() records a term under: a term recorded after the
+        // responder's first check is seen here, before the poll fences anything.
+        if (requester_raft_term != 0 && requester_raft_term < durable_.raft_term) {
+            LOGW("peer poll refused: it is from a leader of RAFT term {}, and this member has committed an entry of "
+                 "term {}",
+                 requester_raft_term, durable_.raft_term);
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+        }
         // Fence, then read, under the one lock: a write past write()'s check has already moved last_append_lsn, and
         // every later one is turned away. `term` is the new session's: writes below it are refused until its login
         // installs or aborts. A poll at or below the fence or an aborted term leaves it (D6): after LoginAborted

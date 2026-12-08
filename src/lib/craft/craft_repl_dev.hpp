@@ -729,7 +729,9 @@ public:
     // poll's, not this member's, which may lag behind a login it hasn't applied): they get STALE_TERM from then on, so
     // the reported last_append_lsn counts every write this member can still ack. The fence only rises. Watchdog polls
     // pass is_login=false and never quiesce.
-    async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t term, bool is_login);
+    // `requester_raft_term`: the polling leader's RAFT term (0: none sent). Checked under the lock the login fence is
+    // raised under, so a poll from a leader deposed by a term this member has recorded neither fences nor is answered.
+    async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t term, bool is_login, uint64_t requester_raft_term = 0);
 
     // Drops every slot above lsn: clamps last_append_lsn and the Sync baselines, clears the missing and Empty marks
     // above lsn and prunes the overlay versions above it (an LBA's older version at or below lsn stays readable), then

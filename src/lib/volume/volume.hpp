@@ -282,6 +282,9 @@ public:
     // `entry`: the RetainFrom's log index (CraftReplDev::pin_retain()).
     void pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w, int64_t entry);
     void unpin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t entry);
+    // Records a RAFT term this member's group committed or installed in (an entry of any kind, or a snapshot): the
+    // device's peer-plane fence. Kept until the device is published if it isn't yet, then handed to it first.
+    void note_craft_raft_term(uint64_t raft_term);
     // `raft_term`: the RAFT term the entry was committed in (0 if HomeStore gave none): the device's peer-plane fence.
     bool deliver_craft_entry(int64_t lsn, uint64_t raft_term, sisl::blob const& header, sisl::blob const& key,
                              std::vector< homestore::multi_blk_id > const& blkids,
@@ -415,6 +418,7 @@ private:
     }
     mutable std::mutex craft_hold_mu_;
     std::vector< held_craft_entry > craft_held_;
+    uint64_t craft_held_raft_term_{0}; // note_craft_raft_term() before the device is published (craft_hold_mu_)
     bool craft_dev_expected_{false};
     bool craft_unreplayed_{false}; // fault_unreplayed_craft() ran
 };

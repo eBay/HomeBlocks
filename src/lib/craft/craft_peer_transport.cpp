@@ -466,7 +466,7 @@ async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev
     // refused.
     if (req->ctx.leader_raft_term == 0 && !unfenced_poll_warned.test_and_set())
         LOGW("peer poll without a RAFT term answered unfenced (a member from before the fence, or a leader not ready)");
-    auto const r = co_await dev.get_rs_commit_lsn(req->ctx.session_term, req->is_login);
+    auto const r = co_await dev.get_rs_commit_lsn(req->ctx.session_term, req->is_login, req->ctx.leader_raft_term);
     if (!r) co_return std::unexpected(r.error());
     co_return craft::peer::encode_get_rs_commit_lsn_rsp(craft::poll_reply{
         .lsns = r->lsns, .session_term = r->term, .fence_term = r->fence_term, .journal_floor = dev.reclaimed_upto()});
@@ -498,6 +498,9 @@ async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, vol
         LOGW("peer fetch refused: the session moved from {} to {} during the scan", session, now);
         co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled));
     }
+    // And the RAFT-term fence: an entry of a later term committed during the scan (a Sync, a RetainFrom: the session
+    // stays) deposed the requester, whose evidence mustn't count.
+    if (auto const refused = dev.refuse_raft_term(req->ctx.leader_raft_term)) co_return std::unexpected(*refused);
 
     auto reply = std::make_shared< PeerFetchReply >();
     reply->result.next = r->next;
