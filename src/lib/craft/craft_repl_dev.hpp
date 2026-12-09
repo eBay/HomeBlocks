@@ -1172,10 +1172,9 @@ public:
                                                  std::optional< uint64_t > term = std::nullopt);
 
     // Test seam for the restart's hold_superseded_blocks(), over a fake index.
-    // A coroutine, so read_fn lives in its frame while the scan that uses it runs.
-    async_status hold_superseded_blocks_with(read_index_fn_t read_fn) {
-        co_return co_await hold_superseded_blocks(&read_fn);
-    }
+    // A coroutine, so read_fn lives in its frame while the scan that uses it runs. Out of line: an inline coroutine is
+    // emitted wherever the header is, and some test binaries don't link this class.
+    async_status hold_superseded_blocks_with(read_index_fn_t read_fn);
     // The superseded blocks waiting to be freed (deferred_frees_).
     size_t held_block_count() const {
         std::lock_guard lk{state_mu_};

@@ -3845,6 +3845,12 @@ sisl::async::task< void > CraftReplDev::fill_payload(JournalSlot& slot) {
 // as nothing maps it and its owner isn't applied again. The slots above commit_lsn are applied again from the journal,
 // which supersedes their blocks anew (keep_replay_owned()). Records at or below hold_superseded_from are skipped: older
 // code may have freed their blocks already, and freeing them again is worse than leaking them.
+#ifdef _PRERELEASE
+async_status CraftReplDev::hold_superseded_blocks_with(read_index_fn_t read_fn) {
+    co_return co_await hold_superseded_blocks(&read_fn);
+}
+#endif
+
 async_status CraftReplDev::hold_superseded_blocks(read_index_fn_t const* read_fn) {
     if (!state_store_) co_return ok();
     // Not behind an install barrier: the index is partly replaced, and the install may have freed blocks records below
