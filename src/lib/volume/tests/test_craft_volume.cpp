@@ -268,21 +268,6 @@ TEST_F(CraftVolumeTest, CreateFormsGroupAndAttachesCraftDev) {
 }
 
 namespace {
-// This group's only member has no peers: the login poll and fetches find nobody.
-class NoPeers : public CraftPeerFetcher {
-public:
-    async_result< RsCommitLsnReply > get_rs_commit_lsn(uint64_t, bool) override { co_return RsCommitLsnReply{}; }
-    async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >&, uint32_t) override {
-        co_return std::vector< JournalSlot >{};
-    }
-    async_result< std::vector< QuorumSlotResponse > > fetch_from_quorum(std::vector< int64_t >, uint32_t) override {
-        co_return std::vector< QuorumSlotResponse >{};
-    }
-    async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t, bool, uint32_t) override {
-        co_return std::vector< QuorumLsnResponse >{};
-    }
-};
-
 // Removes the volume when the test returns, a failed ASSERT included: a test that returns early leaves no volume
 // behind for the next one.
 template < typename Fixture >
@@ -294,18 +279,16 @@ struct RemoveAtExit {
 } // namespace
 
 // The public login fills in the volume's geometry (S7, SDSTOR-22893): the page size, the size, and max_tx from
-// craft_max_io_len_mb in bytes. This group has one member, so the poll needs nobody else.
+// craft_max_io_len_mb in bytes. This group has one member, so the poll, through the volume's own peer fetcher, asks
+// nobody else.
 TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
     auto info = craft_vol_info("craft_vol_login");
     auto const id = info.id;
     auto vol = create(std::move(info));
     ASSERT_TRUE(vol) << vol.error().message();
     RemoveAtExit< CraftVolumeTest > const cleanup{id};
-    NoPeers peers;
-    (*vol)->craft_dev()->set_peer_fetcher(&peers);
 
     auto const r = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
-    (*vol)->craft_dev()->set_peer_fetcher(nullptr); // before any assertion can return: `peers` is this frame's
 
     ASSERT_TRUE(r) << r.error().message();
     EXPECT_EQ(r->term, 1u);
@@ -327,11 +310,8 @@ TEST_F(CraftVolumeTest, LoginRefusesTheStandInsToken) {
     auto vol = create(std::move(info));
     ASSERT_TRUE(vol) << vol.error().message();
     RemoveAtExit< CraftVolumeTest > const cleanup{id};
-    NoPeers peers;
-    (*vol)->craft_dev()->set_peer_fetcher(&peers);
 
     auto const r = homeblocks::detail::sync_get(homeblocks::login(*vol, 0 /* client_token */));
-    (*vol)->craft_dev()->set_peer_fetcher(nullptr); // before any assertion can return: `peers` is this frame's
 
     ASSERT_FALSE(r);
     EXPECT_EQ(r.error(), std::make_error_condition(std::errc::invalid_argument));
@@ -773,6 +753,9 @@ TEST_F(CraftVolumeTest, CatchUpInstallsTheBytesAPeerServes) {
     auto holder = create(std::move(holder_info));
     ASSERT_TRUE(holder) << holder.error().message();
     RemoveAtExit< CraftVolumeTest > const remove_holder{holder_id};
+    // The lagging member's peer plane. Declared before that member's removal, so that it goes after it: the removal
+    // stops the device, and the stop waits out every round still fetching or polling through it.
+    PeerDevice peer{(*holder)->craft_dev()};
     auto lagging_info = craft_vol_info("craft_vol_catch_up_lagging");
     auto const lagging_id = lagging_info.id;
     auto lagging = create(std::move(lagging_info));
@@ -789,18 +772,11 @@ TEST_F(CraftVolumeTest, CatchUpInstallsTheBytesAPeerServes) {
         ASSERT_TRUE(w) << w.error().message();
     }
 
-    PeerDevice peer{(*holder)->craft_dev()};
     (*lagging)->craft_dev()->set_peer_fetcher(&peer);
     commit_sync(*lagging, 2 /* rs_commit_lsn */, 42 /* client_token */, 7 /* term */, 1001 /* raft_lsn */);
-    bool const committed = wait_until([&lagging] { return (*lagging)->craft_dev()->commit_lsn() == 2; });
-    auto const missing = (*lagging)->craft_dev()->missing_count();
-    // Stopped and joined before `peer`, this frame's, goes, whether or not the wait timed out: a runner still fetching
-    // or retrying would use it freed. Reads need no apply.
-    auto const stopped = homeblocks::detail::sync_get((*lagging)->craft_dev()->stop_apply());
-    (*lagging)->craft_dev()->set_peer_fetcher(nullptr);
-    ASSERT_TRUE(stopped);
-    ASSERT_TRUE(committed) << "commit_lsn=" << (*lagging)->craft_dev()->commit_lsn();
-    EXPECT_EQ(missing, 0u);
+    ASSERT_TRUE(wait_until([&lagging] { return (*lagging)->craft_dev()->commit_lsn() == 2; }))
+        << "commit_lsn=" << (*lagging)->craft_dev()->commit_lsn();
+    EXPECT_EQ((*lagging)->craft_dev()->missing_count(), 0u);
     for (int64_t dlsn = 0; dlsn < 3; ++dlsn)
         EXPECT_TRUE(reads_back(*lagging, hdr, 2 /* read_lsn */, dlsn)) << "slot " << dlsn;
 }
