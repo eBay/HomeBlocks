@@ -317,12 +317,20 @@ public:
     virtual bool is_ready_for_traffic() const { return true; }
     // The current RAFT leader's id, nil if none is known: login()'s redirect on a follower.
     virtual craft::peer_id_t leader_id() const { return {}; }
-    // Every other member's last RAFT log index as this member last saw it, learners included: complete only on the
-    // leader (HomeStore's get_replication_status()), where nuraft reports 0 for one that hasn't answered it yet. Empty
-    // if unknown. claim_log_compaction() finds who is behind.
-    virtual std::vector< std::pair< craft::peer_id_t, int64_t > > peer_log_positions() const { return {}; }
-    // This member's last RAFT log index, -1 if unknown. Read at an election: a member that hasn't answered this leader
-    // has no entry past it, and claim_log_compaction() bounds such a member by it.
+    // Where another member stands in this member's RAFT log, as this member leading sees it.
+    struct PeerLogPosition {
+        craft::peer_id_t id;
+        // The last index it accepted from this member, in any term this member led (nuraft keeps it across terms); 0 if
+        // none.
+        int64_t idx{0};
+        // Since its last accepted reply to this member, a vote included.
+        std::chrono::microseconds since_reply{std::chrono::microseconds::max()};
+    };
+    // Every other member's position, learners included: complete only on the leader (HomeStore's
+    // get_replication_status()); empty if unknown. claim_log_compaction() finds who is behind.
+    virtual std::vector< PeerLogPosition > peer_log_positions() const { return {}; }
+    // This member's last RAFT log index, -1 if unknown. Read at an election: a member that hasn't replied to this
+    // leader has no entry past it that matches this member's log.
     virtual int64_t last_log_index() const { return -1; }
     // Proposes a key-only RAFT entry (no data payload). Completes with the entry's outcome once it has committed and
     // applied on this member, or with an error if replication fails. `deadline`, if given, bounds the wait as
@@ -1045,10 +1053,18 @@ public:
     // still queued or being applied, else from the applied state. W is commit_lsn: commit() advances it only once the
     // slots up to it are in the index. Doesn't wait for anything (nuraft's commit thread is blocked meanwhile).
     craft_snapshot::control_tuple capture_snapshot_tuple();
-    // This replica's listener calls (on_commit), begun and ended: equal and unchanged across a read of the commit-time
-    // state, no entry's commit ran during it (CraftGroupListener::recapture_snapshot()).
-    std::pair< uint64_t, uint64_t > commit_calls() const {
-        return {commit_calls_begun_.load(), commit_calls_ended_.load()};
+    // This replica's listener calls (on_commit): begun, ended, and the RAFT index of the last one begun. Equal and
+    // unchanged across a read of the commit-time state, with that index at or below L: the state read is L's, since no
+    // entry past L reached this replica and no commit ran during the read. HomeStore publishes its commit LSN only
+    // after the call returns, so that LSN can't tell (CraftGroupListener::capture_snapshot_meta_off_commit()).
+    struct CommitCalls {
+        uint64_t begun{0};
+        uint64_t ended{0};
+        int64_t last_lsn{-1};
+        bool operator==(CommitCalls const&) const = default;
+    };
+    CommitCalls commit_calls() const {
+        return CommitCalls{commit_calls_begun_.load(), commit_calls_ended_.load(), last_commit_call_lsn_.load()};
     }
 
     // A snapshot reader's view of this partition: its LBA index and its blocks, read synchronously (nuraft's snapshot
@@ -1066,17 +1082,20 @@ public:
 
     // ── RAFT log compaction after the retention cap (resync.md 4.8, S8) ──
     // On a leader whose journal the retention cap (craft_journal_retention_slots) reclaimed past the set-wide committed
-    // prefix: the RAFT index to compact the log through, so that every member without the first SyncRSCommitLSN above
-    // the reclaimed slots (one committed at least craft_log_compaction_interval_s ago) is behind the log and nuraft
-    // sends it a snapshot. A member that has that Sync applied every entry up to it, and if its data still fell behind,
-    // only an explicit trigger helps (C2). The least index that puts each such member behind the log: the highest of
-    // their log positions, plus one, where a member that hasn't answered this leader (nuraft reports 0) counts as at
-    // this member's log index at the election (last_log_index()), or at that Sync if that is unknown or later. nullopt
-    // when nothing needs compacting, a claimed compaction runs, the last one ended less than
-    // craft_log_compaction_interval_s ago, this member was elected less than that ago (nuraft knows no follower's
-    // position yet), or the log was compacted that far already. A claim is ended with log_compaction_done().
-    // HomeBlocks claims every second, and compacts with HomeStore's trigger_snapshot_creation() only while
-    // craft_snapshot_enabled: a member behind the log waits for a snapshot.
+    // prefix: the RAFT index to compact the log through, so that a member without the first SyncRSCommitLSN above the
+    // reclaimed slots is behind the log and nuraft sends it a snapshot. That is the Sync's own index (compacting
+    // through it puts exactly the members without it behind the log), but never past a snapshot still pinned
+    // (RetainFrom): its receiver goes on from the entry after it. A member that has the Sync applied every entry up to
+    // it, and if its data still fell behind, only an explicit trigger helps (C2).
+    //
+    // Only for a member that has needed it for craft_log_compaction_interval_s, seen at every claim: a member needs it
+    // if it is without that Sync and not behind the log already. A member that hasn't replied since this member's
+    // election is taken as without it, and behind the log only once the log is compacted past this member's log at the
+    // election: nuraft keeps the index a member last accepted from this member, in any term it led, and the member may
+    // have lost entries since. nullopt also when a claimed compaction runs, or the last one ended less than the
+    // interval ago. A claim is ended with log_compaction_done(). HomeBlocks claims every second, and compacts with
+    // HomeStore's trigger_snapshot_creation() only while craft_snapshot_enabled: a member behind the log waits for a
+    // snapshot.
     std::optional< int64_t >
     claim_log_compaction(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     // Ends the claim: `done`, the log is compacted through `through` (no claim is made for it again).
@@ -1869,7 +1888,7 @@ private:
     // Logs the cap starting, or ceasing, to raise all_committed_lsn. Under state_mu_.
     void note_retention_cap_locked();
     // Records a committed Sync's watermark and RAFT index for claim_log_compaction(), at its commit. Under state_mu_.
-    void note_sync_mark_locked(int64_t watermark, int64_t raft_idx, std::chrono::steady_clock::time_point at);
+    void note_sync_mark_locked(int64_t watermark, int64_t raft_idx);
     // Raises all_committed_lsn, the reclaim floor's input, to a client's value: never lowers it, so a stale or
     // reordered message can't. -1 means unset and any other negative value is malformed: both are ignored. Nothing
     // bounds a value that is too large here: the floor takes the min with the persisted durable commit frontier. Under
@@ -2349,6 +2368,7 @@ private:
     // barrier, or the barrier's drain sees the op.
     std::atomic< int64_t > active_ops_{0};
     std::atomic< uint64_t > commit_calls_begun_{0}, commit_calls_ended_{0}; // see commit_calls()
+    std::atomic< int64_t > last_commit_call_lsn_{-1};                       // see commit_calls()
     std::atomic< bool > installing_{false};
     std::atomic< int > install_alloc_failures_{0};    // see fail_install_allocs_for_test()
     int64_t read_gate_{-1};                           // guarded by state_mu_
@@ -2430,15 +2450,17 @@ private:
     struct SyncMark {
         int64_t watermark{-1};
         int64_t raft_idx{-1};
-        std::chrono::steady_clock::time_point at{}; // its commit here
     };
     static constexpr size_t k_max_sync_marks = 1024;
     std::deque< SyncMark > sync_marks_;
     int64_t log_compacted_through_{-1};
     bool log_compaction_running_{false};
     std::chrono::steady_clock::time_point next_log_compaction_{}; // no claim before this
-    std::chrono::steady_clock::time_point led_since_{};           // this member's last on_become_leader()
-    int64_t elected_log_idx_{-1}; // its last RAFT log index then (CraftRaftProposer::last_log_index())
+    // This member's last on_become_leader(), or its first claim as leader if no notice came, and its last RAFT log
+    // index then (-1 if unknown): claim_log_compaction() trusts a member's index only if it replied since.
+    std::chrono::steady_clock::time_point led_since_{};
+    int64_t elected_log_idx_{-1};
+    std::map< craft::peer_id_t, std::chrono::steady_clock::time_point > needs_compaction_since_; // seen at each claim
 
     // ── follower catch-up (see request_catch_up()), all guarded by state_mu_ ──
     int64_t catch_up_target_{-1}; // highest Sync watermark handed to the runner

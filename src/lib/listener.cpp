@@ -331,32 +331,28 @@ homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< hom
     if (!manual) {
         meta = capture_snapshot_meta(lsn);
     } else {
-        // compact_craft_logs()' trigger runs off nuraft's commit thread, which may commit past L meanwhile: the state
-        // read is L's only if no commit ran as it was read and nothing past L had committed (as recapture_snapshot()).
-        // Else nothing is captured, and this snapshot isn't served; the compaction is tried again later.
-        auto const dev = craft_device();
-        auto const rd = device();
-        if (dev && rd && !is_going_away(*rd)) {
-            auto const calls = dev->commit_calls();
-            if (calls.first == calls.second && static_cast< int64_t >(rd->get_last_commit_lsn()) == lsn) {
-                meta = capture_snapshot_meta(lsn);
-                if (dev->commit_calls() != calls || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) {
-                    meta.clear();
-                }
-            }
-        }
+        // compact_craft_logs()' trigger runs off nuraft's commit thread. If committing went on as the state was read,
+        // nothing is captured, and this snapshot isn't served; the compaction is tried again later.
+        if (auto const dev = craft_device()) meta = capture_snapshot_meta_off_commit(*dev, lsn);
         if (meta.empty()) {
             LOGW("group={}: snapshot at raft lsn {}, taken to compact the log: nothing captured (committing went on "
                  "as it was taken, or no replica state to take)",
                  boost::uuids::to_string(group_id_), lsn);
-        } else {
-            manual->taken = lsn;
         }
     }
     // Durable before nuraft compacts the log on it.
     hb_->save_craft_snapshot(group_id_, *context, meta);
     last_snapshot_ = std::move(context);
+    if (manual && !meta.empty()) manual->taken = lsn; // once its record is saved
     co_return homestore::ok();
+}
+
+std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta_off_commit(CraftReplDev const& dev, int64_t lsn) {
+    auto const calls = dev.commit_calls();
+    if (calls.begun != calls.ended || calls.last_lsn > lsn) return {};
+    auto meta = capture_snapshot_meta(lsn);
+    if (dev.commit_calls() != calls) return {};
+    return meta;
 }
 
 std::shared_ptr< homestore::snapshot_context > CraftGroupListener::last_snapshot() {
@@ -604,12 +600,9 @@ bool CraftGroupListener::recapture_snapshot(int64_t lsn, uint32_t digest) {
     if (current != digest) return true;
     // The tuple is commit-time state: it is lsn's only while nothing past lsn committed, and no commit runs as it is
     // read (one of an entry at or below lsn included).
-    auto const calls = dev->commit_calls();
-    if (calls.first != calls.second || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) return false;
-    auto meta = capture_snapshot_meta(lsn);
-    if (meta.empty() || dev->commit_calls() != calls || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) {
-        return false;
-    }
+    if (static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) return false;
+    auto meta = capture_snapshot_meta_off_commit(*dev, lsn);
+    if (meta.empty() || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) return false;
     auto const obj = craft_snapshot::decode(meta.data(), meta.size());
     if (!obj || std::get< craft_snapshot::snapshot_meta >(*obj).digest == digest) {
         return false; // the same tuple: it would fail the same way

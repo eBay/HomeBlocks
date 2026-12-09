@@ -821,6 +821,7 @@ void HomeBlocksImpl::compact_craft_logs() {
                 } catch (std::exception const& e) {
                     LOGE("vol={}: compacting the RAFT log through {} threw: {}", boost::uuids::to_string(id), through,
                          e.what());
+                    snap.taken = -1; // a snapshot taken before the throw says nothing of the compaction after it
                 }
                 t_manual_craft_snapshot = nullptr;
                 bool const done = snap.taken >= through;

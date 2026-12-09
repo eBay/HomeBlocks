@@ -522,10 +522,13 @@ A member that stops committing holds `all_committed_lsn`, and with it every memb
 `craft_journal_retention_slots` (0, off, by default), bounds that: a member's reclaim may go past `all_committed_lsn`
 up to that many slots below its tail, though never past the other bounds above or a snapshot's `RetainFrom` pin. A
 member the cap passed needs a snapshot once back. With `craft_snapshot_enabled` on, the leader compacts its RAFT log
-(HomeStore's `trigger_snapshot_creation()`) past each member that lacks the first `SyncRSCommitLSN` above the reclaimed
-slots, so that nuraft sends it a snapshot: at most once per `craft_log_compaction_interval_s` (60 s), for a Sync
-committed at least that long ago, and not until that long after an election (nuraft knows no follower's position
-before it answers). A member not heard from since the election counts as anywhere in the log as it stood then.
+(HomeStore's `trigger_snapshot_creation()`) through the first `SyncRSCommitLSN` above the reclaimed slots once a member
+has lacked that Sync for `craft_log_compaction_interval_s` (60 s): exactly the members without it are then behind the
+log, and nuraft sends them a snapshot. Never past a snapshot still pinned (`RetainFrom`), whose receiver goes on from
+the entry after it, and at most once per interval. A leader trusts a member's position only once the member has replied
+to it: nuraft keeps the index from any earlier term the leader led, of entries its log may have lost since. A member not
+heard from since the election counts as lacking the Sync until the log is compacted past the leader's log at the
+election.
 
 ### Proposals and leadership
 
@@ -600,11 +603,12 @@ default, until every member of a group installs them); off, it stays behind unti
   to succeed once two of three members have it, the third joining when it is back (tracked with S8 in
   [subtasks.md](subtasks.md)).
 - The retention cap is off by default, and each member's own: it can't tell a silent member from a slow one, so a
-  slow member it passes is sent a snapshot it might not have needed.
-- The compaction only catches a member that lacks a Sync, and it waits for that Sync to be
-  `craft_log_compaction_interval_s` old (and, when the last snapshot is at the last RAFT commit already, for the next
-  RAFT entry). A member back before it is sent the Syncs it lacks and leaves the slots its peers reclaimed missing, its
-  `commit_lsn` stopped below them: nothing sends it a snapshot yet (C2 in [resync.md](resync.md), #198).
+  slow member it passes is sent a snapshot it might not have needed, as is one that doesn't reply to a new leader for
+  `craft_log_compaction_interval_s`.
+- The compaction only catches a member that lacks a Sync, once it has lacked it for `craft_log_compaction_interval_s`
+  (and, when the last snapshot is at the last RAFT commit already, at the next RAFT entry). A member back before then
+  is sent the Syncs it lacks and leaves the slots its peers reclaimed missing, its `commit_lsn` stopped below them:
+  nothing sends it a snapshot yet (C2 in [resync.md](resync.md), #198).
 - A crash leaks blocks, never frees one twice: those superseded since the last checkpoint, and those it catches
   between the persist of a verdict or a login and the frees that follow.
 - The Empty verdicts and the login history are kept for the partition's lifetime.

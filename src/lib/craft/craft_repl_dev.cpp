@@ -827,12 +827,16 @@ public:
     craft::peer_id_t leader_id() const override {
         return is_going_away(*rd_) ? craft::peer_id_t{} : rd_->get_leader_id();
     }
-    // HomeStore lists this member too, at its own last log index.
-    std::vector< std::pair< craft::peer_id_t, int64_t > > peer_log_positions() const override {
-        std::vector< std::pair< craft::peer_id_t, int64_t > > positions;
+    // nuraft's last accepted index and response timer for each peer. HomeStore lists this member too.
+    std::vector< PeerLogPosition > peer_log_positions() const override {
+        std::vector< PeerLogPosition > positions;
         if (is_going_away(*rd_)) return positions;
         for (auto const& p : rd_->get_replication_status()) {
-            if (p.id_ != my_id_) positions.emplace_back(p.id_, static_cast< int64_t >(p.replication_idx_));
+            if (p.id_ == my_id_) continue;
+            auto const us = std::min< uint64_t >(p.last_succ_resp_us_, std::numeric_limits< int64_t >::max());
+            positions.push_back(PeerLogPosition{.id = p.id_,
+                                                .idx = static_cast< int64_t >(p.replication_idx_),
+                                                .since_reply = std::chrono::microseconds{static_cast< int64_t >(us)}});
         }
         return positions;
     }
@@ -1775,9 +1779,11 @@ void CraftReplDev::on_become_leader() {
         unfinished_login_retry_at_ = {};
         unfinished_login_requested_.fetch_add(1, std::memory_order_acq_rel);
         detached_retry_at_ns_ = 0;
-        // claim_log_compaction() waits for the followers' positions, and bounds one that hasn't answered by log_idx.
+        // claim_log_compaction() trusts a member's index once it replied to this leader. Until then, the member has
+        // nothing past log_idx that matches this member's log.
         led_since_ = std::chrono::steady_clock::now();
         elected_log_idx_ = log_idx;
+        needs_compaction_since_.clear();
     }
     try_unfinished_login_cleanup();
 }
@@ -4504,6 +4510,7 @@ async_result< int64_t > CraftReplDev::rebuild_overlay() {
 void CraftReplDev::CraftRaftListener::on_commit(int64_t lsn, sisl::blob const& header, sisl::blob const& key,
                                                 std::vector< homestore::multi_blk_id > const& /* blkids */,
                                                 cintrusive< homestore::repl_req_ctx >& ctx) {
+    owner_->last_commit_call_lsn_.store(lsn);
     owner_->commit_calls_begun_.fetch_add(1);
     commit_entry(lsn, header, key, ctx);
     owner_->commit_calls_ended_.fetch_add(1);
@@ -4718,7 +4725,7 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                     entry.to_free = std::move(*to_free);
                     entry.empty_slots = std::move(empty_slots);
                     std::lock_guard sl{state_mu_};
-                    note_sync_mark_locked(entry.rs_commit_lsn, entry.lsn, std::chrono::steady_clock::now());
+                    note_sync_mark_locked(entry.rs_commit_lsn, entry.lsn);
                 } else {
                     rejected = to_free.error();
                 }
@@ -6079,14 +6086,13 @@ async_status CraftReplDev::run_reclaim() {
 // the first Sync whose watermark is above the reclaimed slots hasn't settled past them. Each member keeps the Syncs it
 // commits, so a new leader has them too.
 
-void CraftReplDev::note_sync_mark_locked(int64_t watermark, int64_t raft_idx,
-                                         std::chrono::steady_clock::time_point at) {
+void CraftReplDev::note_sync_mark_locked(int64_t watermark, int64_t raft_idx) {
     // The first Sync with a watermark is the one a member must have, so one that doesn't raise it is left out.
     if (!sync_marks_.empty() && (watermark <= sync_marks_.back().watermark || raft_idx <= sync_marks_.back().raft_idx))
         return;
     while (!sync_marks_.empty() && sync_marks_.front().watermark <= reclaimed_upto_)
         sync_marks_.pop_front();
-    sync_marks_.push_back(SyncMark{.watermark = watermark, .raft_idx = raft_idx, .at = at});
+    sync_marks_.push_back(SyncMark{.watermark = watermark, .raft_idx = raft_idx});
     if (sync_marks_.size() <= k_max_sync_marks) return;
     // Half the resolution, keeping the front (the first above the reclaim) and the newest.
     std::deque< SyncMark > kept;
@@ -6100,50 +6106,79 @@ std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_
     if (HB_DYNAMIC_CONFIG(craft_journal_retention_slots) == 0) return std::nullopt;
     auto* const proposer = raft_proposer_;
     if (!proposer || !proposer->is_leader() || !proposer->is_ready_for_traffic()) return std::nullopt;
-    if (faulted_.load(std::memory_order_acquire) || is_recovering()) return std::nullopt;
+    if (faulted_.load(std::memory_order_acquire) || recovering_.load(std::memory_order_acquire)) return std::nullopt;
+    auto const interval = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+    auto const log_idx = proposer->last_log_index(); // into HomeStore: outside the lock; if no election was seen
     SyncMark first;
+    int64_t through = -1;
+    int64_t compacted = -1;
     int64_t elected = -1;
+    std::chrono::steady_clock::time_point led_since;
     {
         std::lock_guard lk{state_mu_};
-        if (log_compaction_running_ || now < next_log_compaction_) return std::nullopt;
+        if (log_compaction_running_) return std::nullopt;
         // Only the cap reclaims past the set-wide committed prefix: below it, every member the client counts has the
-        // slots.
-        if (reclaimed_upto_ <= state_.all_committed_lsn) return std::nullopt;
+        // slots. A member needs the compaction for an interval of claims in a row, each of which sees it.
+        if (reclaimed_upto_ <= state_.all_committed_lsn) {
+            needs_compaction_since_.clear();
+            return std::nullopt;
+        }
         while (!sync_marks_.empty() && sync_marks_.front().watermark <= reclaimed_upto_)
             sync_marks_.pop_front();
-        if (sync_marks_.empty()) return std::nullopt;
+        // A snapshot still pinned is installed and then followed from the entry after it: the log keeps that.
+        through = sync_marks_.empty() ? -1 : sync_marks_.front().raft_idx;
+        if (!retain_pins_.empty()) through = std::min(through, retain_pins_.begin()->first.first);
+        compacted = log_compacted_through_;
+        if (through <= compacted) {
+            needs_compaction_since_.clear();
+            return std::nullopt;
+        }
         first = sync_marks_.front();
-        // A live member appends a Sync as soon as it commits: one still without it after the interval is behind. And
-        // not before the interval since this member's election: nuraft knows a follower's position only once it has
-        // answered this leader, and reports 0 until then.
-        auto const interval = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
-        if (now - std::max(first.at, led_since_) < interval) return std::nullopt;
+        // A leadership notice that found no device (a reattach, a create) is followed by another, but not one dropped
+        // otherwise: this member's lead counts from now.
+        if (led_since_ == std::chrono::steady_clock::time_point{}) {
+            led_since_ = now;
+            elected_log_idx_ = log_idx;
+        }
+        led_since = led_since_;
         elected = elected_log_idx_;
     }
-    int64_t through = -1;
-    std::string behind;
-    int64_t behind_at = -1;
-    for (auto const& [id, idx] : proposer->peer_log_positions()) { // into HomeStore: outside the lock
-        if (idx >= first.raft_idx) continue;
-        // nuraft reports 0 for a member that hasn't answered this leader. That member may be anywhere in the log as it
-        // stood at the election, but not past it: it has no entry of this leader's.
-        auto const needs = idx > 0 ? idx + 1 : (elected < 0 ? first.raft_idx : std::min(first.raft_idx, elected + 1));
-        if (needs > through) {
-            through = needs;
-            behind = boost::uuids::to_string(id);
-            behind_at = idx;
-        }
-    }
+    auto const positions = proposer->peer_log_positions(); // into HomeStore: outside the lock
     std::lock_guard lk{state_mu_};
-    // None behind, each behind the log already, or a claim made meanwhile.
-    if (through <= log_compacted_through_ || log_compaction_running_) return std::nullopt;
+    if (log_compaction_running_) return std::nullopt; // a claim meanwhile
+    std::erase_if(needs_compaction_since_, [&positions](auto const& e) {
+        return std::ranges::none_of(positions, [&e](auto const& p) { return p.id == e.first; });
+    });
+    std::optional< CraftRaftProposer::PeerLogPosition > behind;
+    std::chrono::steady_clock::time_point behind_since;
+    // In microseconds, as since_reply is: comparing in nanoseconds would overflow converting microseconds::max().
+    auto const led_for = std::chrono::duration_cast< std::chrono::microseconds >(now - led_since);
+    for (auto const& p : positions) {
+        // nuraft keeps the index a member last accepted from this member in any term this member led: it is this
+        // term's only if the member replied since the election. One that hasn't has nothing past this member's log
+        // then that matches it, but may be anywhere up to there, with or without the Sync.
+        bool const replied = p.since_reply <= led_for;
+        bool const needs = replied ? p.idx < first.raft_idx && p.idx >= compacted // without it, not behind the log
+                                   : !(elected >= 0 && elected < compacted);
+        if (!needs) {
+            needs_compaction_since_.erase(p.id);
+            continue;
+        }
+        auto const since = needs_compaction_since_.try_emplace(p.id, now).first->second;
+        if (replied && p.idx >= through) continue; // past a pinned snapshot: once it is released
+        if (now - since < interval || (behind && behind_since <= since)) continue;
+        behind = p;
+        behind_since = since;
+    }
+    if (!behind || now < next_log_compaction_ || through <= log_compacted_through_) return std::nullopt;
     log_compaction_running_ = true;
-    LOGW("member {} ({}) lacks the Sync at RAFT index {} (watermark {}) above the reclaimed journal ({}): compacting "
-         "the RAFT log through {} so that nuraft sends it a snapshot",
-         behind,
-         behind_at > 0 ? fmt::format("at RAFT index {}", behind_at)
-                       : fmt::format("not heard since the election, the log then at {}", elected),
-         first.raft_idx, first.watermark, reclaimed_upto_, through);
+    LOGW("member {} ({}) has counted as lacking the Sync at RAFT index {} (watermark {}) above the reclaimed journal "
+         "({}) for {} s: compacting the RAFT log through {} so that nuraft sends it a snapshot",
+         boost::uuids::to_string(behind->id),
+         behind->since_reply <= led_for ? fmt::format("at RAFT index {}", behind->idx)
+                                        : std::string{"no reply since the election"},
+         first.raft_idx, first.watermark, reclaimed_upto_,
+         std::chrono::duration_cast< std::chrono::seconds >(now - behind_since).count(), through);
     return through;
 }
 

@@ -158,6 +158,10 @@ private:
     std::shared_ptr< homestore::snapshot_context > last_snapshot_locked();
     // The encoded object 0 | 0 of the snapshot at lsn, captured from this member's replica; empty without one.
     std::vector< uint8_t > capture_snapshot_meta(int64_t lsn);
+    // The same, taken off nuraft's commit thread, which may commit past lsn meanwhile: the replica's commit-time state
+    // is lsn's only if no entry past lsn reached it and no commit ran as it was read (CraftReplDev::commit_calls()).
+    // Empty otherwise.
+    std::vector< uint8_t > capture_snapshot_meta_off_commit(CraftReplDev const& dev, int64_t lsn);
     // Raises the volume's peer-plane fence to the RAFT term of the snapshot being installed.
     void note_snapshot_raft_term(homestore::snapshot_context& context);
     // Refuses a transfer: counted, logged once (nuraft asks again at every heartbeat).
