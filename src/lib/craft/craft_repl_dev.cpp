@@ -2402,7 +2402,8 @@ async_status CraftReplDev::release_held_blocks() {
     int64_t bound;
     {
         std::lock_guard lk{state_mu_};
-        bound = reclaim_unsupported_ ? persisted_durable_commit_ : std::min(reclaimed_upto_, persisted_durable_commit_);
+        bound = reclaim_unsupported_ ? persisted_durable_commit_
+                                     : std::min(persisted_reclaim_floor_, persisted_durable_commit_);
         auto const keep = std::stable_partition(deferred_frees_.begin(), deferred_frees_.end(),
                                                 [bound](auto const& e) { return e.first > bound; });
         for (auto it = keep; it != deferred_frees_.end(); ++it)
@@ -3777,6 +3778,10 @@ sisl::async::task< void > CraftReplDev::fill_payload(JournalSlot& slot) {
 // than leaking them.
 async_status CraftReplDev::hold_superseded_blocks(read_index_fn_t const* read_fn) {
     if (!state_store_ || (!read_fn && !indx_tbl_)) co_return ok();
+    // Not behind an install barrier: the index is partly replaced, and the install may have freed blocks records below
+    // the frontier still name (release_snapshot_frees()). Its completion drops the journal up to its commit, records
+    // and all, so nothing is left for this to hold; a block it would have held leaks rather than being freed twice.
+    if (installing_.load()) co_return ok();
     int64_t lo, hi, owner;
     {
         std::lock_guard lk{state_mu_};
@@ -5339,6 +5344,7 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         replay_upto_ = std::max(*tail, d.durable_commit_lsn);
         last_checkpoint_lsn_ = d.durable_commit_lsn;
         reclaimed_upto_ = std::max(journal_->reclaimed_upto(), d.journal_floor);
+        persisted_reclaim_floor_ = reclaimed_upto_; // both durable
         persisted_durable_commit_ = d.durable_commit_lsn;
         read_gate_ = d.read_gate;
         // A voided dLSN at or below the durable commit is one recovery doesn't read.
@@ -5412,12 +5418,7 @@ async_status CraftReplDev::run_reclaim() {
             std::lock_guard lk{state_mu_};
             floor = reclaim_floor_locked();
             // A faulted partition's journal stays as the fault left it, a runner already going included.
-            if (reclaim_stopped_ || faulted_.load(std::memory_order_acquire) || floor <= reclaimed_upto_) {
-                reclaim_running_ = false;
-                reclaim_target_ = reclaimed_upto_;
-                idle = std::exchange(reclaim_idle_, nullptr);
-                break;
-            }
+            if (reclaim_stopped_ || faulted_.load(std::memory_order_acquire) || floor <= reclaimed_upto_) break;
             reclaim_target_ = floor;
         }
         // An escaping exception would end the runner with reclaim_running_ still set: no reclaim would run again.
@@ -5435,18 +5436,42 @@ async_status CraftReplDev::run_reclaim() {
             } else {
                 LOGE("journal reclaim to {} failed: {} -- tried again on the next trigger", floor, r.error().message());
             }
-            reclaim_running_ = false;
             reclaim_target_ = reclaimed_upto_;
-            idle = std::exchange(reclaim_idle_, nullptr);
             ended = r;
             break;
         }
         reclaimed_upto_ = floor;
         LOGD("journal reclaimed to {}", floor);
     }
-    // The blocks the reclaimed slots' successors superseded: no record names them any more. Before a stop() waiting for
-    // this runner resumes.
+    // The blocks the reclaimed slots' successors superseded, once no record names them. The log store's truncation
+    // isn't durable until the device's is, so after a crash its records can come back; the floor is persisted first,
+    // as the image's journal_floor, so a restart neither serves them nor holds their blocks again after they are freed.
+    int64_t floor = -1;
+    {
+        std::lock_guard lk{state_mu_};
+        if (reclaimed_upto_ > durable_.journal_floor) {
+            durable_.journal_floor = reclaimed_upto_;
+            floor = reclaimed_upto_;
+        }
+    }
+    if (floor >= 0) {
+        if (auto p = co_await persist_state(); !p) {
+            LOGE("persisting the journal floor {} failed: {} -- the blocks it would release wait", floor,
+                 p.error().message());
+        } else {
+            std::lock_guard lk{state_mu_};
+            persisted_reclaim_floor_ = std::max(persisted_reclaim_floor_, floor);
+        }
+    }
     (void)co_await release_held_blocks();
+    // Still marked running until the frees are done: a stop() or an install drain that finds the runner idle must find
+    // nothing being freed either.
+    {
+        std::lock_guard lk{state_mu_};
+        reclaim_running_ = false;
+        reclaim_target_ = reclaimed_upto_;
+        idle = std::exchange(reclaim_idle_, nullptr);
+    }
     if (idle) idle->complete(true); // outside the lock: resumes stop()
     co_return ended;
 }
@@ -5577,8 +5602,13 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
                 data_by_lsn.erase(slot.lsn);
                 continue;
             }
-            if (!empty_by_quorum.contains(slot.lsn) && !data_by_lsn.contains(slot.lsn))
-                data_by_lsn.emplace(slot.lsn, &slot);
+            if (empty_by_quorum.contains(slot.lsn)) continue;
+            // The first copy counts as presence either way; a later one replaces it only if the first can't be
+            // installed (no bytes, or bytes that don't match its checksums) and this one can: one member's bad copy
+            // mustn't hide another's good one.
+            auto [it, inserted] = data_by_lsn.emplace(slot.lsn, &slot);
+            if (!inserted && !carries_payload(*it->second, lba_size_) && carries_payload(slot, lba_size_))
+                it->second = &slot;
         }
     }
     if (valid_member_count == 0) {
@@ -6953,6 +6983,10 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         }
         LOGE("snapshot install: persisting the completed state failed: {}; the barrier stays", r.error().message());
         return std::unexpected(r.error());
+    }
+    {
+        std::lock_guard lk{state_mu_};
+        persisted_reclaim_floor_ = std::max(persisted_reclaim_floor_, durable_.journal_floor);
     }
     std::vector< int64_t > covered_frees;
     {

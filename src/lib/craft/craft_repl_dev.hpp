@@ -1167,7 +1167,10 @@ public:
                                                  std::optional< uint64_t > term = std::nullopt);
 
     // Test seam for the restart's hold_superseded_blocks(), over a fake index.
-    async_status hold_superseded_blocks_with(read_index_fn_t read_fn) { return hold_superseded_blocks(&read_fn); }
+    // A coroutine, so read_fn lives in its frame while the scan that uses it runs.
+    async_status hold_superseded_blocks_with(read_index_fn_t read_fn) {
+        co_return co_await hold_superseded_blocks(&read_fn);
+    }
     // The superseded blocks waiting for the journal reclaim (deferred_frees_).
     size_t held_block_count() const {
         std::lock_guard lk{state_mu_};
@@ -2131,6 +2134,9 @@ private:
     // Blocks an index write superseded, each with the slot that replaced it, until the journal has reclaimed past that
     // slot (release_held_blocks()). Rebuilt after a restart (hold_superseded_blocks()). Guarded by state_mu_.
     std::vector< std::pair< int64_t, homestore::blk_id > > deferred_frees_;
+    // The journal floor as last persisted in the image (journal_floor): superseded blocks are freed only below it,
+    // as the log store's own truncation can come back after a crash. Guarded by state_mu_.
+    int64_t persisted_reclaim_floor_{-1};
     std::atomic< uint64_t > blocks_freed_epoch_{0};
 
     // ── snapshot install ──
