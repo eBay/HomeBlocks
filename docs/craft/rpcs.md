@@ -202,13 +202,19 @@ HomeBlocks handler: `CraftReplDev::logout()`
 
 ```
 Request:  { term: uint64, is_login: bool }
-Response: { term: uint64, commit_lsn: int64, last_append_lsn: int64, fence_term: uint64 }
+Response: { term: uint64, commit_lsn: int64, last_append_lsn: int64, fence_term: uint64, client_quiet_ms: int64 }
 ```
 
 `fence_term` is the peer's login fence after the poll (a login poll at term N raises it to N, persisted before the
 reply). The leader counts a peer toward a login's quorum only if it is fenced at that login's term, and a peer fenced
 above it fails the login `STALE_TERM` (another leader's login, unfinished there); a new leader's cleanup reads it to
 find unfinished logins.
+
+`client_quiet_ms` is how long ago, in milliseconds, the peer last took a term-valid op (write, read, `keep_alive`,
+Resolve, login, logout) from a client; -1 if none since it started, or the peer predates the field (craft_client
+0.8.2: a flag and a u32 in bytes that were reserved, so the reply's size and `k_peer_version` are unchanged). A leader
+whose lease calls the client quiet asks before it logs the session out: a peer in the session that heard from the
+client within the lease keeps it ([api.md](api.md), "Detached operation").
 
 Leader polls peers for their LSN state before a `SyncRSCommitLSN` proposal (login and on timeout).
 `is_login=true` makes the peer **quiesce prior-session writes** before reporting `last_append` (the
@@ -385,7 +391,8 @@ RAFT entry payload: { version, client_token, term }   (CraftEntryType::InternalL
 ```
 
 Records logout or lease expiry: proposed by the leader on an explicit **Logout** (#6), or once the
-client has been quiet for `craft_lease_timeout_ms` ([api.md](api.md), "Detached operation"). At commit, in log
+client has been quiet for `craft_lease_timeout_ms`, at the leader and at every member that answered its poll (#7,
+`client_quiet_ms`; [api.md](api.md), "Detached operation"). At commit, in log
 order, each replica marks "no active client" and clears
 `client_token`, so IO from the old client fails with `STALE_TERM`. The `term` is kept, because terms only increase
 (the next login takes a higher one). One for a session a committed login already replaced is rejected

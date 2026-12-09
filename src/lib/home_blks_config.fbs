@@ -41,15 +41,16 @@ table HomeBlksSettings{
     craft_watchdog_timeout_ms: uint64 = 30000;
 
     // CRAFT detached operation (docs/craft/resync.md 4.10, Case 9; docs/craft/api.md): the RAFT leader logs a session
-    // out once it has heard nothing from its client (no term-valid write, read, keep_alive, Resolve, login or logout) for this
-    // many milliseconds, and then stands in for the client: a login with no client (token 0), which converges every
-    // member as a client's login does. Until a client logs in again, it proposes that login's watermark again once per
-    // lease while a member is behind it, so the member's catch-up runs again. A session its client logged out of is
-    // stood in for once it has been quiet this long too. Set it well above the client's keep_alive interval (ublkpp
-    // sends one every 20 s on an idle queue). 0 = off: a session stays until its client logs out or a login replaces
-    // it, and no member stands in. Off by default: the lease is the leader's own, so a client that still reaches the
-    // other members but not the leader is logged out, and must log in again.
-    craft_lease_timeout_ms: uint64 = 0;
+    // out once no term-valid write, read, keep_alive, Resolve, login or logout from its client has reached it for this
+    // many milliseconds, and no other member that answers its poll heard from the client within that time either (the
+    // client writes to every member and reads from any, so one cut off from the leader alone keeps its session). It then
+    // stands in for the client: a login with no client (token 0), which converges every member as a client's login
+    // does. Until a client logs in again, it proposes that login's watermark again once per lease while a member is
+    // behind it, so the member's catch-up runs again. A session its client logged out of is stood in for once it has
+    // been quiet this long too. Set it well above the client's keep_alive interval (ublkpp sends one every 20 s on an
+    // idle queue) and the watchdog's (craft_watchdog_timeout_ms). 0 = off: a session stays until its client logs out or
+    // a login replaces it, and no member stands in.
+    craft_lease_timeout_ms: uint64 = 300000;
 
     // Maximum byte length (in MiB) accepted for a single CRAFT write() or read() call. Requests
     // larger than this are rejected with invalid_argument -- both paths are reachable from the

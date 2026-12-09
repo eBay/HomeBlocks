@@ -326,7 +326,10 @@ private:
             co_return std::nullopt;
         }
         co_return QuorumLsnResponse{.member = member,
-                                    .reply = {.lsns = r->lsns, .term = r->session_term, .fence_term = r->fence_term}};
+                                    .reply = {.lsns = r->lsns,
+                                              .term = r->session_term,
+                                              .fence_term = r->fence_term,
+                                              .client_quiet_ms = r->client_quiet_ms}};
     }
 
     // One FetchData round trip to `member` for `asked` (at most k_fetch_max_ranges ranges). A reply that doesn't
@@ -481,8 +484,11 @@ async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev
         LOGW("peer poll without a RAFT term answered unfenced (a member from before the fence, or a leader not ready)");
     auto const r = co_await dev.get_rs_commit_lsn(req->ctx.session_term, req->is_login, req->ctx.leader_raft_term);
     if (!r) co_return std::unexpected(r.error());
-    co_return craft::peer::encode_get_rs_commit_lsn_rsp(craft::poll_reply{
-        .lsns = r->lsns, .session_term = r->term, .fence_term = r->fence_term, .journal_floor = dev.reclaimed_upto()});
+    co_return craft::peer::encode_get_rs_commit_lsn_rsp(craft::poll_reply{.lsns = r->lsns,
+                                                                          .session_term = r->term,
+                                                                          .fence_term = r->fence_term,
+                                                                          .journal_floor = dev.reclaimed_upto(),
+                                                                          .client_quiet_ms = r->client_quiet_ms});
 }
 
 async_result< shared< PeerFetchReply > > serve_fetch_data(CraftReplDev& dev, volume_id_t const& partition,

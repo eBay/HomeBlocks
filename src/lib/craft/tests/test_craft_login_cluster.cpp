@@ -26,6 +26,7 @@
 // pattern as test_craft_login.cpp).
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -189,6 +190,8 @@ public:
     std::function< void(uint32_t, craft::fetch_result&) > rewrite;
     // Each fetch reply over a ClusterRpc arrives this late.
     std::chrono::milliseconds answer_after{0};
+    // Runs once, as the next GetRSCommitLSN broadcast goes out: something that lands while a member's poll is out.
+    std::function< void() > before_poll;
     CraftReplDev& dev(uint32_t i) { return *members_[i].dev; }
 
     void down(uint32_t i) { members_[i].up = false; }
@@ -294,6 +297,7 @@ async_result< std::vector< QuorumLsnResponse > > ClusterFetcher::poll_quorum_lsn
                                                                                   uint32_t) {
     std::vector< QuorumLsnResponse > out;
     if (cluster_.fail_polls) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
+    if (auto const hook = std::exchange(cluster_.before_poll, nullptr)) hook();
     for (uint32_t j = 0; j < k_members; ++j) {
         if (j == self_ || !cluster_[j].up) continue;
         auto r = co_await cluster_.dev(j).get_rs_commit_lsn(term, is_login);
@@ -324,6 +328,7 @@ async_result< std::vector< uint8_t > > ClusterRpc::call(craft::peer_id_t to, std
         result< std::vector< uint8_t > > r = std::unexpected(unreachable);
         if (verb == craft::peer::k_get_rs_commit_lsn) {
             if (cluster_.fail_polls) co_return std::unexpected(unreachable);
+            if (auto const hook = std::exchange(cluster_.before_poll, nullptr)) hook();
             r = co_await serve_get_rs_commit_lsn(cluster_.dev(j), volume_id_t{}, request);
         } else if (verb == craft::peer::k_fetch_data) {
             if (cluster_.fail_fetches || cluster_.fail_catch_up) co_return std::unexpected(unreachable);
@@ -647,9 +652,11 @@ std::vector< CraftEntryType > proposed_types(MockCluster& cluster, uint32_t i) {
     return out;
 }
 
-// One timer tick on member i, the lease aged past its end first.
+// One timer tick on member i, once the client has been quiet for a lease everywhere: the lease, and what every member
+// would tell the leader's poll, aged past its end first.
 void tick_past_lease(MockCluster& cluster, uint32_t i) {
-    cluster.dev(i).age_lease(k_past_lease);
+    for (uint32_t j = 0; j < k_members; ++j)
+        cluster.dev(j).age_lease(k_past_lease);
     cluster.dev(i).expire_overdue();
 }
 
@@ -730,13 +737,16 @@ TEST_P(CraftLoginClusterTest, AClientThatTalksKeepsItsSession) {
     EXPECT_EQ(cluster_.dev(0).term(), 2u);
 }
 
-// The lease is off by default, and it's the leader's: neither a lease of 0 nor a follower ends a quiet session.
+// A lease of 0 turns it off, and it's the leader's: neither a lease of 0 nor a follower ends a quiet session.
 TEST_P(CraftLoginClusterTest, OnlyALeaderWithALeaseEndsAQuietSession) {
     auto first = cluster_.login(0, /*client_token=*/42);
     ASSERT_TRUE(first.has_value()) << first.error().message();
-    for (auto i : {0u, 1u, 2u})
-        tick_past_lease(cluster_, i);
-    EXPECT_FALSE(cluster_.dev(0).logged_out()) << "no lease";
+    {
+        LeaseFor const off{0};
+        for (auto i : {0u, 1u, 2u})
+            tick_past_lease(cluster_, i);
+        EXPECT_FALSE(cluster_.dev(0).logged_out()) << "no lease";
+    }
 
     LeaseFor const lease{k_lease_ms};
     for (auto i : {1u, 2u})
@@ -848,11 +858,13 @@ TEST_P(CraftLoginClusterTest, AFailedStandInIsTriedAgainALeaseLater) {
     LeaseFor const lease{k_lease_ms};
     auto first = cluster_.login(0, /*client_token=*/42);
     ASSERT_TRUE(first.has_value()) << first.error().message();
+    // Logged out by its client, so the next step is the stand-in, whose login polls the members.
+    ASSERT_TRUE(homeblocks::detail::sync_get(cluster_.dev(0).logout(craft::client_hdr{1, -1, -1})).has_value());
     cluster_.fail_polls = true;
 
     tick_past_lease(cluster_, 0);
-    EXPECT_EQ(cluster_.dev(0).logged_out_term(), 1u) << "the logout needs no poll";
-    EXPECT_EQ(cluster_.dev(0).term(), 1u) << "the stand-in's login does";
+    EXPECT_EQ(cluster_.dev(0).logged_out_term(), 1u);
+    EXPECT_EQ(cluster_.dev(0).term(), 1u) << "the stand-in's login got no answer";
 
     cluster_.fail_polls = false;
     cluster_.dev(0).expire_overdue();
@@ -860,6 +872,96 @@ TEST_P(CraftLoginClusterTest, AFailedStandInIsTriedAgainALeaseLater) {
     tick_past_lease(cluster_, 0);
     // Term 3: the failed attempt fenced this member at 2 before its poll failed, and aborted it.
     cluster_.expect_converged({0, 1, 2}, /*dlsn=*/-1, /*term=*/3);
+    EXPECT_EQ(cluster_.dev(0).client_token(), CraftReplDev::k_stand_in_token);
+}
+
+// The client is cut off from the leader alone: nothing reaches the leader for a lease, but it still writes to members 1
+// and 2. They tell the leader's poll they heard from it, so the session stays, and the leader asks again only once
+// their word is a lease old. A keep_alive that reaches one member keeps it too. Once the client has been quiet
+// everywhere for a lease, the leader logs it out and stands in.
+TEST_P(CraftLoginClusterTest, AClientThatStillReachesAMemberKeepsItsSession) {
+    LeaseFor const lease{k_lease_ms};
+    auto first = cluster_.login(0, /*client_token=*/42);
+    ASSERT_TRUE(first.has_value()) << first.error().message();
+    auto const proposals = cluster_[0].proposer.proposed.size();
+
+    cluster_.dev(0).age_lease(k_past_lease);
+    for (auto i : {1u, 2u})
+        cluster_.write(i, 0, /*lba=*/0, /*term=*/1);
+    cluster_.dev(0).expire_overdue();
+    EXPECT_FALSE(cluster_.dev(0).logged_out()) << "members 1 and 2 heard from the client";
+    EXPECT_EQ(cluster_.dev(0).term(), 1u);
+    EXPECT_EQ(cluster_[0].proposer.proposed.size(), proposals);
+
+    // Not asked again on the next tick, though the members' word has aged out meanwhile: only a lease after it.
+    for (auto i : {1u, 2u})
+        cluster_.dev(i).age_lease(k_past_lease);
+    cluster_.dev(0).expire_overdue();
+    EXPECT_FALSE(cluster_.dev(0).logged_out()) << "not asked again yet";
+
+    ASSERT_TRUE(homeblocks::detail::sync_get(cluster_.dev(1).keep_alive(craft::client_hdr{1, -1, -1})).has_value());
+    cluster_.dev(0).age_lease(k_past_lease);
+    cluster_.dev(0).expire_overdue();
+    EXPECT_FALSE(cluster_.dev(0).logged_out()) << "member 1 took a keep_alive";
+    EXPECT_EQ(cluster_[0].proposer.proposed.size(), proposals);
+
+    tick_past_lease(cluster_, 0);
+    EXPECT_EQ(cluster_.dev(0).logged_out_term(), 1u);
+    cluster_.expect_converged({0, 1, 2}, /*dlsn=*/0, /*term=*/2);
+    EXPECT_EQ(cluster_.dev(0).client_token(), CraftReplDev::k_stand_in_token);
+}
+
+// The leader asks the members before it logs a quiet session out. When none answers, nothing says the client doesn't
+// still reach one: the session stays, and the leader asks again a lease later. One member that answers is enough.
+TEST_P(CraftLoginClusterTest, ALogoutNoMemberCanConfirmIsTriedAgainALeaseLater) {
+    LeaseFor const lease{k_lease_ms};
+    auto first = cluster_.login(0, /*client_token=*/42);
+    ASSERT_TRUE(first.has_value()) << first.error().message();
+    auto const proposals = cluster_[0].proposer.proposed.size();
+    cluster_.fail_polls = true;
+
+    tick_past_lease(cluster_, 0);
+    EXPECT_FALSE(cluster_.dev(0).logged_out()) << "no member answered";
+    EXPECT_EQ(cluster_[0].proposer.proposed.size(), proposals);
+
+    cluster_.fail_polls = false;
+    cluster_.down(2);
+    cluster_.dev(0).expire_overdue();
+    EXPECT_FALSE(cluster_.dev(0).logged_out()) << "backed off";
+    tick_past_lease(cluster_, 0);
+    EXPECT_EQ(cluster_.dev(0).logged_out_term(), 1u) << "member 1 answered, and hasn't heard from the client either";
+    cluster_.expect_converged({0, 1}, /*dlsn=*/-1, /*term=*/2);
+
+    cluster_.up(2);
+    cluster_.expect_converged({0, 1, 2}, /*dlsn=*/-1, /*term=*/2);
+    EXPECT_EQ(cluster_.dev(2).client_token(), CraftReplDev::k_stand_in_token);
+}
+
+// The client logs out while the leader's lease is asking the members about it. The leader's own logout then finds the
+// session logged out and proposes nothing, and doesn't stand in at once: the client's logout started the lease again,
+// so the stand-in comes a lease after it, as after any logout.
+TEST_P(CraftLoginClusterTest, AClientsLogoutDuringTheLeasesPollIsStoodInForALeaseLater) {
+    LeaseFor const lease{k_lease_ms};
+    auto first = cluster_.login(0, /*client_token=*/42);
+    ASSERT_TRUE(first.has_value()) << first.error().message();
+    cluster_.before_poll = [this] {
+        ASSERT_TRUE(homeblocks::detail::sync_get(cluster_.dev(0).logout(craft::client_hdr{1, -1, -1})).has_value());
+    };
+
+    tick_past_lease(cluster_, 0);
+
+    EXPECT_FALSE(cluster_.before_poll) << "the lease asked the members";
+    EXPECT_EQ(cluster_.dev(0).logged_out_term(), 1u);
+    EXPECT_EQ(cluster_.dev(0).term(), 1u) << "no stand-in yet: the client logged out just now";
+    auto const types = proposed_types(cluster_, 0);
+    EXPECT_EQ(std::ranges::count(types, CraftEntryType::InternalLogout), 1) << "the client's own logout only";
+
+    cluster_.dev(0).age_lease(k_lease - std::chrono::seconds{1});
+    cluster_.dev(0).expire_overdue();
+    EXPECT_EQ(cluster_.dev(0).term(), 1u) << "less than a lease since the client's logout";
+    cluster_.dev(0).age_lease(std::chrono::seconds{2});
+    cluster_.dev(0).expire_overdue();
+    cluster_.expect_converged({0, 1, 2}, /*dlsn=*/-1, /*term=*/2);
     EXPECT_EQ(cluster_.dev(0).client_token(), CraftReplDev::k_stand_in_token);
 }
 
@@ -921,6 +1023,27 @@ TEST_F(CraftPeerWireTest, APollTagsEachReplyWithItsMember) {
     EXPECT_EQ((*r)[0].reply.lsns.commit_lsn, cluster_.dev(1).commit_lsn());
     EXPECT_EQ((*r)[0].reply.term, 0u);
     EXPECT_EQ((*r)[0].reply.fence_term, 0u);
+}
+
+// Each reply says how long since its member last took an op from a client (-1: none since it started), which a leader's
+// lease asks before it logs a session out.
+TEST_F(CraftPeerWireTest, APollReplySaysWhenItsMemberLastHeardFromTheClient) {
+    cluster_.write(1, 0, /*lba=*/0);
+    cluster_.dev(1).age_lease(std::chrono::seconds{90});
+
+    auto r = poll(0, /*term=*/0, /*is_login=*/false);
+
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->size(), 2u);
+    for (auto const& p : *r) {
+        if (p.member == test_member_id(1)) {
+            EXPECT_GE(p.reply.client_quiet_ms, 90'000);
+            EXPECT_LT(p.reply.client_quiet_ms, 120'000);
+        } else {
+            EXPECT_EQ(p.member, test_member_id(2));
+            EXPECT_EQ(p.reply.client_quiet_ms, -1) << "member 2 never heard from a client";
+        }
+    }
 }
 
 TEST_F(CraftPeerWireTest, ALoginPollFencesEveryResponder) {

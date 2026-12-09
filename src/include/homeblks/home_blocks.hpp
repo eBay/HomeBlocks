@@ -253,10 +253,10 @@ async_status async_unmap(volume_handle const& vol, uint64_t addr, uint64_t len);
 // Explicit session teardown. Term-fenced; the leader commits an InternalLogout, which marks "no active client" on every
 // replica and clears the client token, so later IO from the old client fails with STALE_TERM. The term is kept, because
 // terms only increase: the next login takes a higher one. NOT_LEADER on a follower; device_or_resource_busy while a
-// login runs on the leader (retry). With craft_lease_timeout_ms set, the leader also logs out a client it hasn't heard
-// from for that long, and stands in for a session logged out for that long: a login with no client (token 0), which
-// converges every member as a client's login does, until a client logs in again (docs/craft/api.md, "Detached
-// operation").
+// login runs on the leader (retry). With craft_lease_timeout_ms set (5 minutes by default; 0 turns it off), the leader
+// also logs out a client that neither it nor any member answering its poll has heard from for that long, and stands in
+// for a session logged out for that long: a login with no client (token 0), which converges every member as a client's
+// login does, until a client logs in again (docs/craft/api.md, "Detached operation").
 [[nodiscard]] async_status logout(volume_handle const& vol, craft::client_hdr hdr);
 
 // Append one client-assigned write at slot `dlsn`. `addr`/`len` are BYTE offset/length and must be

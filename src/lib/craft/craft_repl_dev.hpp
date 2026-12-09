@@ -121,6 +121,11 @@ struct RsCommitLsnReply {
     // The member's login fence after this poll: the term of the latest login that fenced it (0 if none). Above `term`,
     // a login is unfinished there: it neither installed nor aborted yet.
     uint64_t fence_term{0};
+    // How long ago, in milliseconds, the member last took a term-valid op from a client (write, read, keep_alive,
+    // Resolve, login, logout); -1 if none since it started, or the member doesn't report it. The leader asks before it
+    // ends a session its own lease calls quiet (lease_logout()): the client writes to and reads from every member, so
+    // one cut off from the leader alone still reaches the others.
+    int64_t client_quiet_ms{-1};
 };
 
 // One member's reply to a GetRSCommitLSN broadcast (poll_quorum_lsns), tagged the same way.
@@ -1235,11 +1240,13 @@ public:
         unfinished_login_retry_at_ = {};
     }
 
-    // The lease (check_lease()) as if `by` more had passed: since the client's last op, since this member became the
-    // leader, and of a detached step's backoff.
+    // The lease (check_lease()) as if `by` more had passed: since the client's last op (here, and as this member
+    // reports it to a leader's poll), since this member became the leader, and of a detached step's backoff. A client
+    // never heard from here stays so.
     void age_lease(std::chrono::nanoseconds by) {
         auto const ticks = std::chrono::duration_cast< std::chrono::steady_clock::duration >(by).count();
-        lease_contact_ns_.fetch_sub(ticks, std::memory_order_relaxed);
+        for (auto at = lease_contact_ns_.load(std::memory_order_relaxed);
+             at != 0 && !lease_contact_ns_.compare_exchange_weak(at, at - ticks, std::memory_order_relaxed);) {}
         leader_since_ns_.fetch_sub(ticks, std::memory_order_relaxed);
         std::lock_guard lk{state_mu_};
         detached_retry_at_ns_ -= ticks;
@@ -1928,15 +1935,19 @@ private:
                                                   bool stand_in = false);
     // The leader's next step for a session whose client has gone, from HomeBlocks' timer (expire_overdue()), while
     // craft_lease_timeout_ms is set. One runs at a time (detached_running_):
-    //   logout:   the client has been quiet for the lease: InternalLogout (lease_logout()), then the stand-in.
+    //   logout:   the client has been quiet for the lease here: unless another member heard from it within the lease,
+    //             InternalLogout (lease_logout()), then the stand-in.
     //   stand_in: a logged-out session, quiet for the lease: a login with no client (stand_in()).
     //   heal:     the stand-in's session: re-propose its watermark while a member is behind it (heal_detached()).
-    // A heal, or a step that failed, isn't followed by another for a lease.
+    // A heal, or a step that failed, isn't followed by another for a lease; a session another member vouched for is
+    // looked at again once that member's word is a lease old.
     enum class DetachedStep { logout, stand_in, heal };
     void check_lease(std::chrono::steady_clock::time_point now);
     async_status run_detached_step(DetachedStep step, uint64_t term, int64_t lease_ns,
                                    std::shared_ptr< Canceller > cancel);
-    async_status lease_logout(uint64_t term, int64_t lease_ns, Canceller& cancel);
+    // True once its own InternalLogout for the session at term committed; false if it found nothing to do: the session
+    // ended or was replaced, its client came back here, or another member heard from the client within the lease.
+    async_result< bool > lease_logout(uint64_t term, int64_t lease_ns, Canceller& cancel);
     async_status stand_in(std::shared_ptr< Canceller > cancel);
     async_status heal_detached(uint64_t term);
     // Proposes InternalLogout for the session at term (logout(), lease_logout()).
@@ -1944,6 +1955,15 @@ private:
     // The client's term-valid op (write, read, keep_alive, Resolve, login, logout): the lease starts again.
     void note_client_contact() {
         lease_contact_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+    }
+    // Milliseconds since the client's last term-valid op here (note_client_contact()), -1 if none since this member
+    // started: this member's answer to a leader's poll (RsCommitLsnReply::client_quiet_ms).
+    int64_t client_quiet_ms() const {
+        auto const at = lease_contact_ns_.load(std::memory_order_relaxed);
+        if (at == 0) return -1;
+        auto const quiet =
+            std::chrono::steady_clock::duration{std::chrono::steady_clock::now().time_since_epoch().count() - at};
+        return std::max< int64_t >(0, std::chrono::duration_cast< std::chrono::milliseconds >(quiet).count());
     }
     // When the lease started: the client's last term-valid op, or when this member started or became the leader,
     // whichever is later, so a new leader gives the client a whole lease.
@@ -2076,8 +2096,8 @@ private:
     shared< sisl::async::value_awaitable< bool > > detached_idle_;
     std::shared_ptr< Canceller > detached_cancel_;
     int64_t detached_retry_at_ns_{0};
-    // The lease's clock (lease_start_ns()): the client's last term-valid op, and when this member started or last
-    // became the leader. steady_clock ticks, as last_contact_ns_'s.
+    // The lease's clock (lease_start_ns()): the client's last term-valid op (0: none since this member started), and
+    // when this member started or last became the leader. steady_clock ticks, as last_contact_ns_'s.
     std::atomic< int64_t > lease_contact_ns_{0};
     std::atomic< int64_t > leader_since_ns_{std::chrono::steady_clock::now().time_since_epoch().count()};
     // Guarded by state_mu_: the terms of logins this member led whose LoginAborted didn't commit. Retried by the
