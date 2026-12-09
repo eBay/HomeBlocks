@@ -3621,8 +3621,10 @@ void CraftReplDev::check_lease(std::chrono::steady_clock::time_point now) {
     // A login decides the session itself; the next tick looks again.
     if (recovering_.load(std::memory_order_acquire) || login_running_.load(std::memory_order_acquire)) return;
     if (!leading_here() || !raft_proposer_->is_ready_for_traffic()) return;
-    // A year at most: as good as no lease, and its ticks can't overflow.
-    constexpr uint64_t k_max_lease_ms = 365ull * 24 * 3600 * 1000;
+    // At most the longest quiet a member can report (craft_client's wire saturates client_quiet_ms at UINT32_MAX ms,
+    // about 49.7 days): under a longer lease a member that hasn't heard from the client for longer would still report
+    // less than the lease, and keep the session forever. As good as no lease anyway, and its ticks can't overflow.
+    constexpr uint64_t k_max_lease_ms = std::numeric_limits< uint32_t >::max();
     int64_t const lease_ns = std::chrono::duration_cast< std::chrono::steady_clock::duration >(
                                  std::chrono::milliseconds{std::min< uint64_t >(lease_ms, k_max_lease_ms)})
                                  .count();

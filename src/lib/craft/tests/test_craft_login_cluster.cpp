@@ -911,6 +911,24 @@ TEST_P(CraftLoginClusterTest, AClientThatStillReachesAMemberKeepsItsSession) {
     EXPECT_EQ(cluster_.dev(0).client_token(), CraftReplDev::k_stand_in_token);
 }
 
+// A member reports at most 4294967295 ms (about 49.7 days) of the client's quiet: the wire saturates there. So a lease
+// set longer counts as that, or members that last heard from the client 61 days ago would keep vouching for it forever.
+TEST_P(CraftLoginClusterTest, ALeaseLongerThanAMemberCanReportStillEnds) {
+    LeaseFor const lease{60ull * 24 * 3600 * 1000}; // 60 days
+    auto first = cluster_.login(0, /*client_token=*/42);
+    ASSERT_TRUE(first.has_value()) << first.error().message();
+    for (auto i : {1u, 2u})
+        ASSERT_TRUE(homeblocks::detail::sync_get(cluster_.dev(i).keep_alive(craft::client_hdr{1, -1, -1})).has_value());
+
+    for (uint32_t i = 0; i < k_members; ++i)
+        cluster_.dev(i).age_lease(std::chrono::days{61});
+    cluster_.dev(0).expire_overdue();
+
+    EXPECT_EQ(cluster_.dev(0).logged_out_term(), 1u);
+    cluster_.expect_converged({0, 1, 2}, /*dlsn=*/-1, /*term=*/2);
+    EXPECT_EQ(cluster_.dev(0).client_token(), CraftReplDev::k_stand_in_token);
+}
+
 // The leader asks the members before it logs a quiet session out. When none answers, nothing says the client doesn't
 // still reach one: the session stays, and the leader asks again a lease later. One member that answers is enough.
 TEST_P(CraftLoginClusterTest, ALogoutNoMemberCanConfirmIsTriedAgainALeaseLater) {

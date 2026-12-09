@@ -248,7 +248,8 @@ keep_alive, Resolve) fails with `craft_error::STALE_TERM`, and the watchdog runs
 ### Detached operation (lease and stand-in)
 
 Not a call: what the RAFT leader does for a session whose client has gone ([resync.md](resync.md) §4.10, Case 9, in
-#198), while `craft_lease_timeout_ms` is set: 300000 (5 minutes) by default, 0 turns it off. HomeBlocks' 1 s timer
+#198), while `craft_lease_timeout_ms` is set: 300000 (5 minutes) by default, 0 turns it off. A longer value than
+4294967295 (about 49.7 days, the longest quiet a member can report over the wire) counts as that. HomeBlocks' 1 s timer
 checks, on the leader only:
 
 | The session | Quiet for the lease | The leader |
