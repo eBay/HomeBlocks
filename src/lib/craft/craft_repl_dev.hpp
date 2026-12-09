@@ -500,6 +500,18 @@ struct CraftRetainPin {
     bool operator==(CraftRetainPin const&) const = default;
 };
 
+// A superseded block held while no journalled record is sure to name it after a crash (CraftDurableState::held_blocks,
+// version 9): an overwrite of cold data (no owner), or one racing the reclaim of its owner's record. Nothing else would
+// find it once the index is flushed past the slot that replaced it, so it is saved with the image until it is freed.
+// The owner is kept: the block goes only once that record is under the persisted floor, a reclaim that fails included.
+struct CraftHeldBlock {
+    int64_t replacing{-1}; // the slot whose index write superseded it
+    int64_t owner{-1};     // the slot that wrote it, if its record was still in the journal (being reclaimed); else -1
+    homestore::chunk_num_t chunk{0};
+    homestore::blk_num_t blk{0};
+    bool operator==(CraftHeldBlock const&) const = default;
+};
+
 struct CraftDurableState {
     uint64_t term{0};                  // session term of the last InternalLogin applied
     uint64_t client_token{0};          // and its client token
@@ -551,6 +563,9 @@ struct CraftDurableState {
     // decodes with k_hold_unknown, which recovery replaces with the journal's tail.
     int64_t hold_superseded_from{-1};
     static constexpr int64_t k_hold_unknown = std::numeric_limits< int64_t >::max();
+    // The superseded blocks held with no journalled record naming them (version 9; empty in older images): restored at
+    // a restart, removed from here, and saved, before each is freed, so a crash neither loses one nor frees it twice.
+    std::vector< CraftHeldBlock > held_blocks{};
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -1098,7 +1113,7 @@ public:
     // out of space checkpoints and releases them itself, and tries again.
     bool has_snapshot_frees() const {
         std::lock_guard lk{state_mu_};
-        return !snapshot_frees_.empty();
+        return !snapshot_frees_.empty() || !install_delists_.empty(); // install_delists_: a retry of an earlier call's
     }
     // The next `n` allocations of install_snapshot_batch() fail as out of space (a test hook, compiled always because
     // the volume tests that drive an install link the library built without _PRERELEASE).
@@ -1776,6 +1791,8 @@ private:
     int64_t journal_owner_locked(homestore::blk_id const& block) const;
     // undurable_owners_: drops those whose replacing slot the persisted frontier has passed.
     void prune_undurable_owners_locked();
+    // Puts a superseded block on deferred_frees_, once; listed, also on the image's held_blocks.
+    void hold_block_locked(int64_t replacing, int64_t owner, homestore::blk_id const& block, bool listed);
     // Reads a data slot's bytes into slot.data / slot.owned_data, if payload_servable_locked() holds before and after.
     // Leaves the slot without them otherwise, or on a read error.
     sisl::async::task< void > fill_payload(JournalSlot& slot);
@@ -2225,8 +2242,22 @@ private:
         int64_t replacing{-1};
         int64_t owner{-1};
         homestore::blk_id block{};
+        bool listed{false}; // in durable_.held_blocks: out of it, saved, before the block is freed
     };
     std::vector< HeldBlock > deferred_frees_;
+    // The blocks on deferred_frees_, so a block is held once: a restart can find one again through the image, its
+    // record and the replay. Guarded by state_mu_.
+    std::set< std::pair< homestore::chunk_num_t, homestore::blk_num_t > > held_keys_;
+    // A release whose save failed put its listed blocks back: the next successful save releases them again, frontier
+    // and floor moved or not. Guarded by state_mu_.
+    bool release_retry_{false};
+    // A release asked for while the reclaim runner was busy: the runner releases again before it goes idle, so the ask
+    // isn't lost if its own release was already done. Guarded by state_mu_.
+    bool release_requested_{false};
+    // Held blocks a snapshot install took over and couldn't free yet, because the image without them couldn't be
+    // saved: still listed in the image, not on deferred_frees_ (only the install frees them), retried by its next
+    // release_snapshot_frees(). Back on the held list once the install completes. Guarded by state_mu_.
+    std::vector< HeldBlock > install_delists_;
     // The blocks each journalled data record above the persisted journal floor names, by (chunk, first block) ->
     // (block count, its dLSN), and each such record's keys: so a block an index write supersedes is known to be that
     // record's (journal_owner_locked()). Derived from the journal and rebuilt from it at a restart (rebuild_overlay(),
