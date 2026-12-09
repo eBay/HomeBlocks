@@ -811,45 +811,85 @@ abort/restart when: term changes (InternalLogin applied -> truncation happened),
 
 #### Payload transfer (E2)
 
-> **Status (2026-12-07).** The catch-up runner, ranged `fetch_range` with continuation and `reclaimed_below`, and
-> retry with backoff are built (E1, #200). #237 wires the peer fetch verbs over the group's data RPC and #238 adds
-> the RAFT-term fence: a responder serves zero writes and Empty verdicts, and ends its reply before a data slot
-> rather than leaving it out, because an omitted slot reads as "not held here". Serving a data slot's bytes is the
-> design below (E2).
+> **Status (2026-12-09).** Built. #237 wires the peer fetch verbs over the group's data RPC, #238 adds the RAFT-term
+> fence, and #239 serves a data slot's bytes. The rest of this section is the design as built. The one known gap left
+> is a bounded block leak at a crash (below), which a follow-up closes.
 
-A first attempt inside #200 showed that reading a slot's bytes through the index is not enough. The design answers
-each question it raised.
+A first attempt inside #200 showed that reading a slot's bytes through the index is not enough: the index holds only
+each LBA's newest version, and a block freed after an overwrite can be handed to another write while an older
+slot's journal record still names it. The design answers each question that raised.
 
-- **Allocation identity: a superseded block stays allocated until the journal has reclaimed past the write that
-  replaced it.** A responder serves a slot's bytes through the block id in its own journal record. While that record
-  exists, the block is that slot's: it is freed only after reclaim has passed the replacing write, and so the older
-  record too. A freed block reused at the same LBA by a later write can therefore never pass for an older slot's
-  data. Today a superseded block (`release_superseded()`, `deferred_frees_`) is freed once the durable commit
-  frontier passes the replacing write. It now also waits for `reclaimed_upto >= replacing_lsn`, and the frees run
-  from the journal reclaim as well as from `advance_durable_commit()`.
-- **Which slots are servable.** Any journalled slot above the reclaim floor that is not missing and not verdicted
-  Empty. The index's state (`indexing_lsn_`, `replay_upto_`) no longer matters, because the bytes come through the
-  journal record, not the index.
-- **Keeping blocks alive while they are read.** A per-partition count of serves in progress. A free (superseded,
-  voided or dropped) waits for it to drain, and `stop()` joins the frees it held back, so volume teardown can't race a
-  read. A voided or dropped slot is already refused before its read (the Empty check comes first); the count covers
-  the window between that check and the read.
-- **Restart.** `deferred_frees_` lives in memory. After replay, every slot in the unreclaimed tail whose block the
-  index no longer maps goes back on the list, owned by the replay slot that replaced it. Otherwise a crash would leak
-  every superseded block in the tail, not just those since the last checkpoint.
-- **Cost.** Superseded blocks stay allocated for the length of the journal window. The window is already bounded:
-  reclaim follows `all_committed_lsn` and the retention floor (§4.8), and a member past retention takes a snapshot
-  (§4.9). A metric reports the superseded bytes held, with a soft cap that asks for reclaim.
-- **Memory bound and blocking reads.** One reply carries at most 1 MiB of slot data and
-  `craft::wire::k_fetch_max_slots` slots; the requester follows `next`. Block reads go through `read_data` on a
-  worker, never with `read_sync()` on the apply queue or a client reactor (SDSTOR-26851).
-- **Probe, then fetch from one holder (§4.2).** Pre-resolution should merge metadata only and take payload from one
-  holder afterwards, which also avoids validating payload-carrying replies batch by batch. That needs `probe_slots`
-  (§4.7, craft_client 0.9.0) and comes after the payload; until then pre-resolution keeps `fetch_from_quorum`.
+- **Bytes come through the slot's own journal record.** A responder reads the blocks the record names
+  (`fill_payload()`). That is safe only while those blocks are still the slot's, which the next point guarantees.
+- **When a superseded block is freed.** Slot 7 overwrites LBA 5, superseding block B that slot 3 wrote. B is freed once
+  both hold:
+  - the durable commit frontier has passed slot 7. Before that, a restart applies slot 7 again from the journal and
+    may supersede B a second time. This is the rule from before E2.
+  - the persisted journal floor has passed slot 3, B's owner. While slot 3's record exists it is served, and a restart
+    that finds B unmapped holds it again through that record. The floor is the lowest of the frontier,
+    `all_committed_lsn` and the RetainFrom pins (§4.8), so a reclaimed slot is one no peer can still need.
 
-*Rejected:* recording each slot's allocation (a generation, or the owning dLSN per block) and checking it on every
-serve. It keeps today's space use, but every serve needs an extra lookup, and a missed check serves another slot's
-data.
+  A block that no journalled record names (an overwrite of cold data, whose record was reclaimed long before) goes
+  at the frontier, as before E2. The device knows a block's owner from a **journal block map**: each data record's
+  blocks, for the records above the floor. The map is derived from the journal: noted when a record is published,
+  forgotten when its blocks are freed with it (a login's drop, an Empty verdict, an install) or when the persisted
+  floor passes it, and rebuilt at a restart from the journal scans recovery already does.
+- **The reclaim waits for a durable overwrite.** The reclaim floor stays below the owner of a held block whose
+  replacing slot is not yet under the persisted frontier. A restart could otherwise find the index already flushed
+  past the replacing slot (checkpoints flush the index between frontier updates). Replaying that slot would then
+  supersede nothing, and the owner's record would be the block's only way back.
+- **The floor is durable before the frees.** The log store's own truncation can come back after a crash, so the
+  reclaim saves the floor in the image (`journal_floor`) before freeing anything it releases. Any successful image
+  save counts, so a failed save doesn't hold blocks back until the next truncation.
+- **Which slots are servable** (`payload_servable_locked()`). A journalled slot above the reclaim floor and target,
+  not missing, not verdicted Empty, not dropped by a login, not voided by an install, and journalled after holding
+  started (`hold_superseded_from`, below). The index's state (`indexing_lsn_`, `replay_upto_`) doesn't matter.
+- **A read and a free can't overlap: check after the read, not a count of serves in progress.** The responder checks
+  servability before and after reading. Every free of a slot's blocks happens after the state change that makes the
+  slot unservable (the reclaim point moves, an Empty verdict lands, a login drops it), under the same lock. So a slot
+  still servable after its read was read whole before any free. If the second check fails, the slot goes without
+  bytes. Frees never wait for reads, and reads never block frees. The serve count in the first draft of this section
+  is dropped.
+- **The requester checks the bytes.** A fetched data slot is journalled only with all its bytes, matching its per-LBA
+  checksums (`carries_payload()`). The peer transport applies the same check before accepting a reply, so a range
+  fetch moves to the next member rather than being handed the same donor's bad bytes on every pass. When members'
+  copies disagree, pre-resolution prefers one that passes.
+- **Restart.** The held list and the block map live in memory. Recovery reads the records in (floor, commit]: their
+  blocks go back into the map, and each block of theirs the restored index no longer maps goes back on the held
+  list, owned by its record. It is freed with that record's reclaim: nothing maps it, and its owner isn't applied
+  again, so nothing can supersede it again. Slots above the frontier are applied again, which supersedes their blocks
+  anew. Behind an unfinished snapshot install the scan is skipped, as the install drops those records when it
+  completes.
+- **Upgrade.** Older code freed superseded blocks at the frontier, so a slot journalled before the upgrade may
+  already have lost its block. The durable image (v8) records `hold_superseded_from`, the journal's tail at the first
+  start on the new code. Slots at or below it are never served, never put in the map and never held again: freeing
+  them a second time would corrupt whatever owns the block now. A journal that can't reclaim turns holding off the
+  same way, durably, before it frees anything at the frontier.
+- **Cost.** Superseded blocks that a record still names stay allocated until that record is reclaimed: recently
+  written blocks that were overwritten, which a lagging peer may still need. Cold overwrites cost nothing extra. The
+  journal block map costs memory in proportion to the journal window, about 80 bytes per data record.
+- **Memory bound and blocking reads.** One reply carries at most 1 MiB of slot data and 256 slots
+  (`k_peer_fetch_max_slots`), and the requester follows `next`. Block reads go through `read_data` on a worker, never
+  with `read_sync()` on the apply queue or a client reactor (SDSTOR-26851).
+- **Known gap: a bounded leak at a crash.** A block whose owner's record is already gone when it is superseded (a cold
+  overwrite, or a reclaim already running to a target past the owner) can come back after a crash only by replaying
+  the overwrite. If a checkpoint flushed the index past the overwrite before the frontier recorded it, the replay
+  supersedes nothing and the block leaks. It is at most what one interval between frontier updates supersedes, and
+  never corruption. The code before E2 had the same exposure for every superseded block. A follow-up makes these
+  blocks durable themselves (a held list saved with each checkpoint and before each free).
+- **Probe, then fetch from one holder (§4.2).** Pre-resolution still takes each payload from every member
+  (`fetch_from_quorum`). That costs bandwidth only for slots the leader lacks, which are few in normal operation.
+  Deciding from `probe_slots` (§4.7, craft_client 0.9.0) and fetching from one holder is deferred until that
+  bandwidth matters. `fetch_from_quorum` stays as the fallback for a member without the probe.
+
+*Rejected:*
+- **Recording each block's owning dLSN in the index entry.** It changes the index's on-disk format.
+- **Checking a per-block allocation generation on every serve.** Every serve needs an extra lookup, and a missed
+  check serves another slot's data.
+- **Holding a superseded block until the reclaim passes the overwrite** (#239's first version). It is safe at runtime,
+  but a reclaim could drop the owner's record while the block was held only in memory, and a restart then leaked it.
+- **Freeing at the frontier and serving a slot only while the index still maps its block.** Once overwritten and
+  durable, a slot could no longer be served, so catch-up for hot LBAs would fall back to snapshots.
 
 ### 4.4 Failed writes: resolved at login only
 
@@ -1397,7 +1437,7 @@ coverage** for `src/lib/craft/` and for every function a PR adds or changes (the
 | **E. Catch-up and fetch v2** | HomeBlocks + craft_client | this work, with S9 | Async catch-up with retry and backoff; chunked range fetch (`max_bytes`, continuation, `reclaimed_below`); term, session and partition fence on peer requests; periodic trigger; `peer.hpp` codec v2 + version bump | H4, H7, H8 |
 | **F. UBD side** | craft_client | this work | Stop calling `request_resolution` on a failed write; drop the connection on any send failure (D17); data digests on by default for peer traffic | D3, D4, D11, D17 |
 | **E1. Catch-up retry + range fetch** ([#200](https://github.com/eBay/HomeBlocks/pull/200)) | HomeBlocks | this work | Retry with backoff; range-based, byte-bounded `fetch_range` with continuation and `reclaimed_below` (callee side) | H4, H7 (callee) |
-| **E2. Payload transfer** | HomeBlocks | tbd, after S9 part 1 | §4.3, "Payload transfer (E2)": superseded blocks held until journal reclaim, bytes served through the journal record, serves in progress hold frees, the held list rebuilt after a restart, 1 MiB replies | H7 (data) |
+| **E2. Payload transfer** | HomeBlocks | #237, #238, #239 (merged) | §4.3, "Payload transfer (E2)": bytes served through the journal record with a check after the read; a superseded block freed once the overwrite is durable and its owner's record reclaimed (journal block map), the reclaim waiting for durable overwrites; the floor durable before frees; the requester and transport checking bytes against checksums; restart and upgrade handling; 1 MiB / 256-slot replies. Follow-up: a durable held list for the bounded crash leak | H7 (data) |
 | **S8a. Durable state + restart** | HomeBlocks | this work | `CraftStateStore` / `CraftDurableState` written ahead of each control change (§4.11); restart restores it and rebuilds the range from the journal; replay-safe re-apply; checkpoint trigger reports whether it flushed; Sync/catch-up advance goes through `commit()` | H6, H9 |
 | **S8b. Journal reclaim** | HomeBlocks | this work | Floor `min(durable_commit_lsn, all_committed_lsn)`; journal truncate below it; `fetch_range` reports `reclaimed_below` | — |
 | **SN1. Snapshot context** | HomeBlocks | this work | `CraftGroupListener` forwards the snapshot callbacks to `CraftReplDev`, and creates the volume from object `0 | 0` on a member that has none (bootstrap); `create_snapshot` / `last_snapshot` / `apply_snapshot` persist the context in a per-volume superblock | — |
