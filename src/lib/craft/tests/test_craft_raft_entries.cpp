@@ -5432,8 +5432,9 @@ TEST_F(CraftRaftEntriesTest, ALateVoteDoesntMakeAStaleIndexCount) {
 }
 
 // A snapshot pinned while a claim reads the members' positions bounds the claim. One pinned after the claim is refused
-// (log_compacted_past()) while the compaction runs, and after it once done: its receiver would install it and find no
-// entry after it in this member's log.
+// (log_compacted_past()) while the compaction runs, and after it, done or not: its receiver would install it and find
+// no entry after it in this member's log. HomeStore compacts on a snapshot this member can't serve too; a claim it
+// wasn't asked to compact for compacted nothing.
 TEST_F(CraftRaftEntriesTest, ASnapshotPinnedDuringAClaimBoundsItOrIsRefused) {
     with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));
@@ -5462,9 +5463,13 @@ TEST_F(CraftRaftEntriesTest, ASnapshotPinnedDuringAClaimBoundsItOrIsRefused) {
     EXPECT_EQ(dev_->claim_log_compaction(), 25);
     EXPECT_TRUE(dev_->log_compacted_past(24)) << "claimed";
     EXPECT_FALSE(dev_->log_compacted_past(25));
-    dev_->log_compaction_done(25, /*done=*/false);
-    EXPECT_FALSE(dev_->log_compacted_past(24)) << "nothing was compacted";
+    dev_->drop_log_compaction();
+    EXPECT_FALSE(dev_->log_compacted_past(24)) << "HomeStore wasn't asked: nothing was compacted";
     EXPECT_EQ(dev_->claim_log_compaction(), 25);
+    dev_->log_compaction_done(25, /*done=*/false);
+    EXPECT_TRUE(dev_->log_compacted_past(24)) << "compacted on a snapshot this member can't serve";
+    EXPECT_FALSE(dev_->log_compacted_past(25));
+    EXPECT_EQ(dev_->claim_log_compaction(), 25) << "claimed again, for a snapshot to serve";
     dev_->log_compaction_done(25, /*done=*/true);
     EXPECT_TRUE(dev_->log_compacted_past(24));
     dev_->set_raft_proposer(nullptr);

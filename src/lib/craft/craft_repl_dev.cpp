@@ -6217,12 +6217,19 @@ void CraftReplDev::log_compaction_done(int64_t through, bool done, std::chrono::
     std::lock_guard lk{state_mu_};
     log_compaction_claimed_ = -1;
     next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+    log_compaction_ran_through_ = std::max(log_compaction_ran_through_, through);
     if (done) log_compacted_through_ = std::max(log_compacted_through_, through);
+}
+
+void CraftReplDev::drop_log_compaction(std::chrono::steady_clock::time_point now) {
+    std::lock_guard lk{state_mu_};
+    log_compaction_claimed_ = -1;
+    next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
 }
 
 bool CraftReplDev::log_compacted_past(int64_t raft_idx) const {
     std::lock_guard lk{state_mu_};
-    return std::max(log_compacted_through_, log_compaction_claimed_) > raft_idx;
+    return std::max(log_compaction_ran_through_, log_compaction_claimed_) > raft_idx;
 }
 
 // ─── Leader pre-resolution (S5 / SDSTOR-22907) ────────────────────────────────

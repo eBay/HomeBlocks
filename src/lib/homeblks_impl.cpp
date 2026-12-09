@@ -822,7 +822,7 @@ void HomeBlocksImpl::compact_craft_logs() {
         // in the drain the reaper's stop() waits for (protected today), as replace_member() does.
         auto hold = hold_off_shutdown();
         if (!hold || is_going_away(*rd)) {
-            dev->log_compaction_done(*through, false);
+            dev->drop_log_compaction();
             craft_log_compacting_.store(false, std::memory_order_release);
             continue;
         }
@@ -833,7 +833,8 @@ void HomeBlocksImpl::compact_craft_logs() {
                 // snapshot compacts through `through`, but only as far as nuraft keeps its reserved entries). Its
                 // snapshot is taken on this thread, at the last commit, which is at or past `through`, and counts only
                 // if it can be served (CraftGroupListener::create_snapshot()). Else the claim comes again after the
-                // interval.
+                // interval. The log counts as compacted through `through` either way, past a throw too
+                // (log_compaction_done()): HomeStore compacts on a snapshot this member can't serve as well.
                 // ponytail: past nuraft's own compaction, HomeStore compacts the rest itself, off nuraft's lock, which
                 // its code says isn't synchronized with nuraft's compactions. Its log store serializes truncations, and
                 // nuraft reads the log off its lock against its own compactions anyway; left to HomeStore: the
@@ -862,7 +863,7 @@ void HomeBlocksImpl::compact_craft_logs() {
             return; // one at a time
         } catch (std::exception const& e) {
             LOGE("vol={}: no thread to compact the RAFT log through {}: {}", vol->id_str(), *through, e.what());
-            dev->log_compaction_done(*through, false);
+            dev->drop_log_compaction();
             craft_log_compacting_.store(false, std::memory_order_release);
         }
     }

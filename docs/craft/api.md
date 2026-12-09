@@ -527,10 +527,12 @@ member has lacked that Sync for `craft_log_compaction_interval_s` (60 s): exactl
 the log, and nuraft sends them a snapshot. Never past a snapshot still pinned (`RetainFrom`), whose receiver goes on
 from the entry after it, at most once per interval, and one compaction at a time on a node, the groups in turn. A
 snapshot the log is compacted past, or being compacted past, isn't served: nuraft sends the newer one the compaction
-takes. A leader trusts a member's position only once the member has replied to it and the position has moved since the
-election: nuraft keeps the index from any earlier term the leader led, of entries its log may have lost since, and a
-reply to a vote leaves it there. A member whose position isn't trusted counts as lacking the Sync until the log is
-compacted past the leader's log at the election.
+takes. A compaction whose snapshot can't be served (committing went on as it was captured) runs again an interval later,
+and counts as having compacted the log all the same: HomeStore compacts on that snapshot too. A leader trusts a member's
+position only once the member has replied to it and the position has moved since the election: nuraft keeps the index
+from any earlier term the leader led, of entries its log may have lost since, and a reply to a vote leaves it there. A
+member whose position isn't trusted counts as lacking the Sync until the log is compacted past the leader's log at the
+election.
 
 ### Proposals and leadership
 

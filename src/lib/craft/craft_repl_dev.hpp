@@ -1094,17 +1094,23 @@ public:
     // keeps the index a member last accepted from this member, in any term it led, and the member may have lost entries
     // since. Its index is this term's once it has replied since the election and, where the election recorded it,
     // changed since: a reply to a vote alone looks the same. nullopt also when a claimed compaction runs, or the last
-    // one ended less than the interval ago. A claim is ended with log_compaction_done(). HomeBlocks claims every
-    // second, and compacts with HomeStore's trigger_snapshot_creation() only while craft_snapshot_enabled: a member
-    // behind the log waits for a snapshot.
+    // one ended less than the interval ago. A claim is ended with log_compaction_done(), or drop_log_compaction() if
+    // HomeStore isn't asked to compact. HomeBlocks claims every second, and compacts with HomeStore's
+    // trigger_snapshot_creation() only while craft_snapshot_enabled: a member behind the log waits for a snapshot.
     std::optional< int64_t >
     claim_log_compaction(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
-    // Ends the claim: `done`, the log is compacted through `through` (no claim is made for it again).
+    // Ends a claim HomeStore was asked to compact for. The log may be compacted through `through` from then on, done
+    // or not: HomeStore compacts on a snapshot it took that can't be served too, and raised the truncation boundary
+    // for the next one nuraft takes. `done`: it took one to serve, at or past `through`, and no claim is made for it
+    // again; else one is, after the interval.
     void log_compaction_done(int64_t through, bool done,
                              std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
-    // Whether the RAFT log is compacted, or a claim is compacting it, past `raft_idx`: a snapshot at that index would
-    // be installed and then find no entry after it in this member's log, so the listener serves none
-    // (read_snapshot_obj()). A claim keeps the log for a snapshot pinned before it; one pinned after it finds it here.
+    // Ends a claim HomeStore wasn't asked to compact for (shutting down, no thread): claimed again after the interval.
+    void drop_log_compaction(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    // Whether the RAFT log may be compacted past `raft_idx`, by a compaction that ran or the one a claim runs: a
+    // snapshot at that index would be installed and then find no entry after it in this member's log, so the listener
+    // serves none (read_snapshot_obj()). A claim keeps the log for a snapshot pinned before it; one pinned after it
+    // finds it here.
     bool log_compacted_past(int64_t raft_idx) const;
 
     // ── RetainFrom (resync.md 4.8) ──
@@ -2460,7 +2466,10 @@ private:
     };
     static constexpr size_t k_max_sync_marks = 1024;
     std::deque< SyncMark > sync_marks_;
+    // Through what a compaction is done, a snapshot to serve taken at or past it: claims are made only past it. And
+    // through what one ran, done or not, at or past that: the log may be compacted through it (log_compaction_done()).
     int64_t log_compacted_through_{-1};
+    int64_t log_compaction_ran_through_{-1};
     int64_t log_compaction_claimed_{-1}; // through what the claim running compacts; -1 if none runs
     std::chrono::steady_clock::time_point next_log_compaction_{}; // no claim before this
     // This member's last on_become_leader(), or its first claim as leader if no notice came, its last RAFT log index

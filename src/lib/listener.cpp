@@ -332,7 +332,8 @@ homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< hom
         meta = capture_snapshot_meta(lsn);
     } else {
         // compact_craft_logs()' trigger runs off nuraft's commit thread. If committing went on as the state was read,
-        // nothing is captured, and this snapshot isn't served; the compaction is tried again later.
+        // nothing is captured, and this snapshot isn't served; HomeStore compacts the log on it all the same, and the
+        // compaction is tried again later.
         if (auto const dev = craft_device()) meta = capture_snapshot_meta_off_commit(*dev, lsn);
         if (meta.empty()) {
             LOGW("group={}: snapshot at raft lsn {}, taken to compact the log: nothing captured (committing went on "
