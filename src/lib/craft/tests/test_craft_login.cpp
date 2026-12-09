@@ -116,6 +116,8 @@ public:
     int every_member_polls{0};              // of poll_calls, the ones that asked for every member's reply
     bool throw_on_every_member_poll{false}; // a transport that throws, as an allocation failure would
     bool throw_on_login_poll{false};
+    bool hold_poll{false}; // the next poll answers once poll_gate completes: a poll still out
+    sisl::async::value_awaitable< bool > poll_gate;
     async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns(uint64_t term, uint32_t t) override {
         ++every_member_polls;
         if (throw_on_every_member_poll) throw std::runtime_error("poll_every_member_lsns threw");
@@ -126,6 +128,7 @@ public:
         last_term = term;
         last_is_login = is_login;
         if (on_poll) on_poll();
+        if (std::exchange(hold_poll, false)) co_await poll_gate;
         if (is_login && throw_on_login_poll) throw std::runtime_error("login poll threw");
         if (should_fail) co_return std::unexpected(std::make_error_condition(std::errc::io_error));
         // A member fences at the login's term when it replies, unless the test gave it another fence.
@@ -1577,6 +1580,36 @@ TEST_F(CraftLoginTest, LoginInstallsTheNextSession) {
     EXPECT_TRUE(w->value().has_value()) << w->value().error().message();
 }
 
+// client_token 0 is the leader's stand-in's (k_stand_in_token). A client's session with it would be taken for the
+// stand-in's, and the lease would never log it out. So a client's login with it is refused before it polls or proposes
+// anything, on a follower too (no redirect), here with everything set up for the login above to succeed.
+TEST_F(CraftLoginTest, ALoginWithTheStandInsTokenIsRefused) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 3)};
+    poller_.fetched = {holding(1), holding(2)};
+
+    auto const r = do_login(CraftReplDev::k_stand_in_token);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::invalid_argument));
+    EXPECT_EQ(poller_.poll_calls, 0);
+    EXPECT_TRUE(proposer_.proposed.empty());
+    EXPECT_EQ(dev_->term(), 0u);
+
+    proposer_.leader = false;
+    auto const on_follower = do_login(CraftReplDev::k_stand_in_token);
+    ASSERT_FALSE(on_follower.has_value());
+    EXPECT_EQ(on_follower.error(), std::make_error_condition(std::errc::invalid_argument));
+
+    // Any other token logs in as before.
+    proposer_.leader = true;
+    auto const ok_login = do_login(/*client_token=*/42);
+    ASSERT_TRUE(ok_login.has_value()) << ok_login.error().message();
+    EXPECT_EQ(ok_login->term, 1u);
+    EXPECT_EQ(dev_->client_token(), 42u);
+}
+
 // The resolve's verdicts ride the login's Sync: a slot no quiesced member holds is Empty.
 TEST_F(CraftLoginTest, LoginCarriesTheResolvedEmpties) {
     loop_back_proposals();
@@ -2800,6 +2833,113 @@ TEST_F(CraftLoginTest, StopEndsARunningCleanupAndStartsNoOther) {
     held.reset();
     dev_->on_become_leader();
     EXPECT_EQ(poller_.every_member_polls, 1);
+}
+
+// ── detached steps (check_lease()) at stop() and after a fault ──
+
+// Past the lease (craft_lease_timeout_ms, 5 minutes by default).
+constexpr std::chrono::minutes k_past_lease{6};
+
+// stop() ends a detached step waiting for the watermark lock (the stand-in's login, here) and starts no other, because
+// a step resuming after teardown would use the peer fetcher and proposer freed.
+TEST_F(CraftLoginTest, StopEndsAStandInWaitingForTheLockAndStartsNoOther) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const term = login_ok(42);
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->logout(craft::client_hdr{term, -1, -1})).has_value());
+    auto held = std::make_optional(hold_watermark());
+    dev_->age_lease(k_past_lease);
+    dev_->expire_overdue();
+    ASSERT_TRUE(dev_->detached_running()) << "the stand-in waits for the lock";
+    auto const polls = poller_.poll_calls;
+    auto const proposed = proposer_.proposed.size();
+
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->stop(/*keep_queued=*/false)).has_value());
+
+    EXPECT_FALSE(dev_->detached_running());
+    EXPECT_EQ(dev_->term(), term) << "not stood in for";
+    EXPECT_TRUE(dev_->logged_out());
+    held.reset();
+    dev_->age_lease(k_past_lease);
+    dev_->expire_overdue();
+    EXPECT_FALSE(dev_->detached_running());
+    EXPECT_EQ(poller_.poll_calls, polls) << "no step polled";
+    EXPECT_EQ(proposer_.proposed.size(), proposed);
+}
+
+// ...and waits for one whose poll is out, which the cancel can't end: once the poll answers, the step proposes nothing
+// (the lease's logout, here), and none starts after it.
+TEST_F(CraftLoginTest, StopWaitsForADetachedStepsPollAndStartsNoOther) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const term = login_ok(42);
+    poller_.replies = {reply(1, -1, term), reply(2, -1, term)}; // in the session, with no word of the client
+    dev_->age_lease(k_past_lease);
+    auto const polls = poller_.every_member_polls;
+    poller_.hold_poll = true;
+    dev_->expire_overdue();
+    ASSERT_TRUE(dev_->detached_running());
+    ASSERT_EQ(poller_.every_member_polls, polls + 1) << "the lease's poll is out";
+    auto const proposed = proposer_.proposed.size();
+    auto const stopped = std::make_shared< std::optional< status > >();
+    homeblocks::detail::detach([](std::shared_ptr< CraftReplDev > dev,
+                                  std::shared_ptr< std::optional< status > > out) -> sisl::async::task< void > {
+        *out = co_await dev->stop(/*keep_queued=*/false);
+    }(dev_, stopped));
+    EXPECT_FALSE(stopped->has_value()) << "it waits for the step";
+
+    poller_.poll_gate.complete(true);
+
+    ASSERT_TRUE(stopped->has_value());
+    EXPECT_TRUE(stopped->value().has_value());
+    EXPECT_FALSE(dev_->detached_running());
+    EXPECT_FALSE(dev_->logged_out());
+    EXPECT_EQ(proposer_.proposed.size(), proposed) << "no InternalLogout";
+    dev_->age_lease(k_past_lease);
+    dev_->expire_overdue();
+    EXPECT_EQ(poller_.every_member_polls, polls + 1) << "no step after stop()";
+}
+
+// A partition that faults while the lease's poll is out logs nobody out: it could neither stand in after the logout
+// nor take another step, so the other members would stay logged out with nobody to stand in.
+TEST_F(CraftLoginTest, TheLeaseLogsNobodyOutOnceThePartitionFaulted) {
+    loop_back_proposals();
+    poller_.replies = {reply(1, -1), reply(2, -1)};
+    auto const term = login_ok(42);
+    poller_.replies = {reply(1, -1, term), reply(2, -1, term)};
+    poller_.on_poll = [this] { dev_->fault_for_test(); };
+    dev_->age_lease(k_past_lease);
+    auto const polls = poller_.every_member_polls;
+    auto const proposed = proposer_.proposed.size();
+
+    dev_->expire_overdue();
+
+    EXPECT_EQ(poller_.every_member_polls, polls + 1) << "the lease asked the members";
+    EXPECT_FALSE(dev_->detached_running());
+    EXPECT_EQ(proposer_.proposed.size(), proposed) << "no InternalLogout";
+    EXPECT_FALSE(dev_->logged_out());
+}
+
+// ...nor heals: the stand-in's session proposes no Sync once the partition faulted while the heal's poll was out.
+TEST_F(CraftLoginTest, TheStandInHealsNothingOnceThePartitionFaulted) {
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(5);
+    std::vector< uint8_t > key(sizeof(InternalLoginPayload));
+    serialize_internal_login(key.data(), CraftReplDev::k_stand_in_token, /*term=*/1, /*rs_commit_lsn=*/5);
+    commit_entry(CraftEntryType::InternalLogin, key);
+    commit_sync(/*rs_commit_lsn=*/5);
+    ASSERT_EQ(dev_->term(), 1u);
+    ASSERT_EQ(dev_->client_token(), CraftReplDev::k_stand_in_token);
+    poller_.replies = {reply(1, 5, /*term=*/1), reply(2, 5, /*term=*/1)}; // neither has committed the watermark
+    poller_.on_poll = [this] { dev_->fault_for_test(); };
+    auto const polls = poller_.poll_calls;
+    auto const proposed = proposer_.proposed.size();
+
+    dev_->expire_overdue();
+
+    EXPECT_EQ(poller_.poll_calls, polls + 1) << "the heal asked the members";
+    EXPECT_FALSE(dev_->detached_running());
+    EXPECT_EQ(proposer_.proposed.size(), proposed) << "no Sync";
 }
 
 } // namespace

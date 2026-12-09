@@ -969,9 +969,12 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
         raised = is_login && fence_term_ == term;
         // The term counts a login committed but not yet applied: a leader that hasn't learned of that commit mustn't
         // pass a poll at the replaced session's term.
+        // client_quiet_ms: a leader whose lease calls the client quiet asks before it ends the session
+        // (lease_logout()).
         reply = {.lsns = {state_.commit_lsn, state_.last_append_lsn},
                  .term = std::max(state_.term, login_fence_term_),
-                 .fence_term = fence_term_};
+                 .fence_term = fence_term_,
+                 .client_quiet_ms = client_quiet_ms()};
     }
     // Durable before the reply: a restart must not lift the fence (resync.md §4.6, I8). The fence holds in memory
     // meanwhile; a persist that fails answers nothing, so this member doesn't count toward the login's quorum. A
@@ -1436,7 +1439,15 @@ void CraftReplDev::wake_login_waiters() {
 //   - A busy login is std::errc::device_or_resource_busy, which craft_client's wire has no status for yet (handoff
 //     craft_client 3.4); until it does, a CRAFT server maps it to the closest one, because the client must retry
 //     rather than treat the member as down.
-async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
+async_result< craft::LoginResult > CraftReplDev::login_with(uint64_t client_token, std::shared_ptr< Canceller > cancel,
+                                                            std::optional< uint64_t > stand_in) {
+    // client_token 0 is the stand-in's (k_stand_in_token). A client's session with it would be taken for the
+    // stand-in's: healed, and never logged out by the lease (check_lease()). So a client's login with it is refused
+    // before anything else, on a follower too.
+    if (client_token == k_stand_in_token && !stand_in) {
+        LOGE("login rejected: client_token {} is reserved for the leader's stand-in", client_token);
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
     // A snapshot install drains every op in progress and admits none until it completes (see
     // begin_snapshot_install()).
     auto const admission = admit_op();
@@ -1482,29 +1493,33 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
         co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
     }
     auto self = shared_from_this();
-    // The deadline ends the waits that have none of their own (the lock, the drain, the wait for a login's apply);
-    // proposals and peer calls have theirs.
-    auto const cancel = std::make_shared< Canceller >();
+    // The deadline ends the waits that have none of their own (the lock, the drain, the wait for a login's apply), as
+    // does a cancel of the caller's own (the stand-in's, at stop()); proposals and peer calls have theirs.
     std::optional< std::chrono::steady_clock::time_point > deadline;
     if (auto const ms = HB_DYNAMIC_CONFIG(craft_login_timeout_ms); ms > 0) {
         deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{ms};
         std::lock_guard lk{login_deadline_mu_};
         login_deadline_ = LoginDeadline{cancel, *deadline};
     }
+    // A client's login, from its start to its end, is the client there: the lease starts again at both (check_lease()),
+    // so a session it installs isn't ended at once for the quiet before it. The stand-in's isn't a client's.
+    if (!stand_in) note_client_contact();
     struct Running {
         CraftReplDev* dev;
+        bool client;
         ~Running() {
+            if (client) dev->note_client_contact();
             {
                 std::lock_guard lk{dev->login_deadline_mu_};
                 dev->login_deadline_.reset();
             }
             dev->login_running_.store(false, std::memory_order_release);
         }
-    } const running{this};
+    } const running{this, !stand_in};
     login_attempt_term_ = 0;
     login_fenced_ = false;
     try {
-        auto r = co_await run_login(client_token, *cancel, deadline);
+        auto r = co_await run_login(client_token, *cancel, deadline, stand_in);
         if (!r) LOGI("login: failed: {}", r.error().message());
         co_return r;
     } catch (std::exception const& e) { LOGE("login: threw: {}", e.what()); } catch (...) {
@@ -1524,7 +1539,8 @@ async_result< craft::LoginResult > CraftReplDev::login(uint64_t client_token) {
 
 async_result< craft::LoginResult >
 CraftReplDev::run_login(uint64_t client_token, Canceller& cancel,
-                        std::optional< std::chrono::steady_clock::time_point > deadline) {
+                        std::optional< std::chrono::steady_clock::time_point > deadline,
+                        std::optional< uint64_t > stand_in) {
     auto const timed_out = [] { return std::unexpected(std::make_error_condition(std::errc::timed_out)); };
     // The session this login replaces: the latest committed login, from replicated state. Committed may not mean
     // applied here yet; the steps below check the session is current, so wait for its apply first.
@@ -1564,6 +1580,19 @@ CraftReplDev::run_login(uint64_t client_token, Canceller& cancel,
         if (latest == term) break;
         term = latest;
         if (auto r = co_await wait_login_applied(term, cancel); !r) co_return std::unexpected(r.error());
+    }
+    // A stand-in replaces only the session it was chosen for (check_lease()), which its client has left (logged out, by
+    // itself or the lease), checked with the lock held, because a login may have committed meanwhile. A client's
+    // session keeps its client. So does one its client has logged out of again (through another leader, while this
+    // waited for the lock): the next tick looks at it afresh, and the election that brought leadership back here
+    // started the lease again, so that client gets a lease to log in again first, as after any logout.
+    if (stand_in) {
+        std::lock_guard lk{state_mu_};
+        if (term != *stand_in || !logged_out_at_locked(term)) {
+            LOGI("stand-in: chosen for the logged-out session {}, but the session is {} now -- not standing in",
+                 *stand_in, term);
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+        }
     }
     // Leadership may have moved while this waited (lost and won again, say): checked again before polling, as before.
     if (!leading_here()) co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
@@ -1724,10 +1753,15 @@ void CraftReplDev::on_become_leader() {
     // the election checks for a newer request under the same lock before it backs off (try_unfinished_login_cleanup()).
     // Recorded even before the peer fetcher is wired, because it is set after construction and a leadership notice
     // can come first: dropped here, the request would be lost. The timer runs it once the fetcher is wired.
+    // The lease starts again (lease_start_ns()): this member may not have heard from the client while it followed (the
+    // client reaching the old leader but not it), and must not end a session the moment it leads. And no detached step
+    // waits out a backoff from an earlier term of its leadership.
+    leader_since_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
     {
         std::lock_guard lk{state_mu_};
         unfinished_login_retry_at_ = {};
         unfinished_login_requested_.fetch_add(1, std::memory_order_acq_rel);
+        detached_retry_at_ns_ = 0;
     }
     try_unfinished_login_cleanup();
 }
@@ -1983,15 +2017,20 @@ async_status CraftReplDev::logout(craft::client_hdr hdr) {
         }
         client_token = state_.client_token;
     }
-    std::vector< uint8_t > key(sizeof(InternalLogoutPayload));
-    serialize_internal_logout(key.data(), client_token, hdr.term);
-    auto const r = co_await propose_entry(lock, CraftEntryType::InternalLogout, key, hdr.term);
-    if (!r) {
-        log_unapplied_proposal(fmt::format("InternalLogout(term={})", hdr.term), r.error());
-        co_return r;
-    }
+    // The lease starts again (check_lease()): the leader stands in for a logged-out session only once it has been
+    // quiet for a lease, so a client that logs out to move logs in again first.
+    note_client_contact();
+    if (auto r = co_await propose_logout(lock, client_token, hdr.term); !r) co_return r;
     LOGI("logout: session {} ended", hdr.term);
     co_return ok();
+}
+
+async_status CraftReplDev::propose_logout(AsyncMutex::Lock const& lock, uint64_t client_token, uint64_t term) {
+    std::vector< uint8_t > key(sizeof(InternalLogoutPayload));
+    serialize_internal_logout(key.data(), client_token, term);
+    auto const r = co_await propose_entry(lock, CraftEntryType::InternalLogout, key, term);
+    if (!r) log_unapplied_proposal(fmt::format("InternalLogout(term={})", term), r.error());
+    co_return r;
 }
 
 async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64_t dlsn, uint64_t addr, uint64_t len,
@@ -2082,6 +2121,7 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
             LOGW("write rejected: term={} fenced by a login poll (term {}) dlsn={}", hdr.term, fence_term_, dlsn);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
+        note_client_contact(); // the lease (check_lease())
         // I/O raises the reclaim floor too: a partition without keep_alives still reclaims (expire_overdue()).
         raise_all_committed_locked(hdr.all_committed_lsn);
         // The session's resolved prefix caps background SyncRSCommitLSN rounds (-1 = not sent).
@@ -3116,6 +3156,8 @@ async_result< craft::read_result > CraftReplDev::read(craft::client_hdr hdr, int
             LOGW("read rejected: term={} fenced by a committed login (term {})", hdr.term, login_fence_term_);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
+        // The lease too, as write() does: a client that only reads is still there.
+        note_client_contact();
         raise_all_committed_locked(hdr.all_committed_lsn); // as write() does
         // The session's resolved prefix caps background SyncRSCommitLSN rounds (-1 = not sent).
         if (hdr.commit_lsn >= 0) client_commit_lsn_ = std::max(client_commit_lsn_, hdr.commit_lsn);
@@ -3367,6 +3409,7 @@ async_result< craft::lsn_pair > CraftReplDev::keep_alive(craft::client_hdr hdr) 
             LOGW("keep_alive rejected: session {} logged out", hdr.term);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
+        note_client_contact(); // the lease (check_lease())
         raise_all_committed_locked(hdr.all_committed_lsn);
         // The session's resolved prefix caps background SyncRSCommitLSN rounds (-1 = not sent).
         if (hdr.commit_lsn >= 0) client_commit_lsn_ = std::max(client_commit_lsn_, hdr.commit_lsn);
@@ -3480,7 +3523,7 @@ void CraftReplDev::on_watchdog_tick() {
     if (faulted_.load(std::memory_order_acquire)) return;
     {
         // No round after a logout, because the watchdog watches a client and there is none: settling a detached
-        // volume is the leader stand-in's job (S10), which a committed logout authorizes.
+        // volume is the leader stand-in's job (check_lease()), which a committed logout authorizes.
         std::lock_guard lk{state_mu_};
         if (logged_out_locked()) return;
     }
@@ -3555,6 +3598,280 @@ async_status CraftReplDev::watchdog_sync() {
     co_return ok();
 }
 
+// ─── detached operation (docs/craft/resync.md 4.10, Case 9) ──────────────────
+//
+// While craft_lease_timeout_ms is set (5 minutes by default), the leader takes the next step, once a second, for a
+// session whose client has gone (check_lease()):
+//   - Quiet for the lease (no term-valid write, read, keep_alive, Resolve, login or logout reached this leader): the
+//     leader asks the other members when they last heard from the client (lease_logout()). The client's IO doesn't
+//     go through the leader -- it writes to every member, reads from any one, and broadcasts its keep_alive -- so one
+//     cut off from the leader alone is still working. If a member in the session heard from it within the lease, the
+//     session stays, and the leader asks again once that word is a lease old. If no member answers, nothing says the
+//     client doesn't still reach one: tried again a lease later. Otherwise it's logged out, with the InternalLogout the
+//     client's own logout() would propose, and then stood in for.
+//   - Logged out (by its client, or the lease), and quiet for the lease since: stood in for, by a login with no client
+//     (k_stand_in_token). It converges every member as a client's login does: the poll fences the members, the
+//     resolution fills or verdicts Empty every slot up to the highest any holds, and the Sync and the install commit
+//     it. A client that logged out to move gets the lease to log in again first.
+//   - The stand-in's session: healed. A member's catch-up gives up after k_catch_up_max_failed_passes and starts again
+//     only on a Sync, which no client sends now, so the watermark is proposed again, once a lease, while a member in
+//     the session is behind it.
+// The stand-in yields to a client's login, which replaces its session as it would any other: a login that finds the
+// stand-in running is busy (the client retries), and a stand-in that finds a client's session in place stops
+// (run_login()).
+// Leader-only: only the leader can propose the logout and run the stand-in's login, and the members' word decides only
+// with this leader's own lease expired.
+void CraftReplDev::check_lease(std::chrono::steady_clock::time_point now) {
+    auto const lease_ms = HB_DYNAMIC_CONFIG(craft_lease_timeout_ms);
+    if (lease_ms == 0) return;
+    if (raft_proposer_ == nullptr || peer_fetcher_ == nullptr) return;
+    // A login decides the session itself; the next tick looks again.
+    if (recovering_.load(std::memory_order_acquire) || login_running_.load(std::memory_order_acquire)) return;
+    if (!leading_here() || !raft_proposer_->is_ready_for_traffic()) return;
+    // At most the longest quiet a member can report (craft_client's wire saturates client_quiet_ms at UINT32_MAX ms,
+    // about 49.7 days): under a longer lease a member that hasn't heard from the client for longer would still report
+    // less than the lease, and keep the session forever. As good as no lease anyway, and its ticks can't overflow.
+    constexpr uint64_t k_max_lease_ms = std::numeric_limits< uint32_t >::max();
+    int64_t const lease_ns = std::chrono::duration_cast< std::chrono::steady_clock::duration >(
+                                 std::chrono::milliseconds{std::min< uint64_t >(lease_ms, k_max_lease_ms)})
+                                 .count();
+    int64_t const now_ns = now.time_since_epoch().count();
+    DetachedStep step;
+    uint64_t term;
+    std::shared_ptr< Canceller > cancel;
+    {
+        std::lock_guard lk{state_mu_};
+        if (detached_stopped_ || detached_running_ || now_ns < detached_retry_at_ns_) return;
+        term = state_.term;
+        // No session yet, or a newer login has committed and not applied here yet: nothing to act on.
+        if (term == 0 || term < login_fence_term_) return;
+        // Read under state_mu_, with the session's state: a client's logout starts the lease again before its entry
+        // commits, so a session found logged out here is found with that start, and stood in for only a lease later.
+        bool const quiet = now_ns - lease_start_ns() >= lease_ns;
+        if (logged_out_locked()) {
+            if (!quiet) return;
+            step = DetachedStep::stand_in;
+        } else if (state_.client_token == k_stand_in_token) {
+            step = DetachedStep::heal;
+        } else if (quiet) {
+            step = DetachedStep::logout;
+        } else {
+            return;
+        }
+        detached_running_ = true;
+        cancel = detached_cancel_ = std::make_shared< Canceller >();
+    }
+    detail::detach([](std::shared_ptr< CraftReplDev > dev, DetachedStep step, uint64_t term, int64_t lease_ns,
+                      std::shared_ptr< Canceller > cancel) -> sisl::async::task< void > {
+        // An exception counts as a failure, because escaping here would skip the bookkeeping below: detached_running_
+        // would stay set, no step would run again, and stop() would wait forever.
+        status r = ok();
+        try {
+            r = co_await dev->run_detached_step(step, term, lease_ns, cancel);
+        } catch (std::exception const& e) {
+            LOGE("detached: the step for session {} threw: {}", term, e.what());
+            r = std::unexpected(std::make_error_condition(std::errc::io_error));
+        } catch (...) {
+            LOGE("detached: the step for session {} threw", term);
+            r = std::unexpected(std::make_error_condition(std::errc::io_error));
+        }
+        if (!r)
+            LOGW("detached: the step for session {} failed ({}) -- tried again a lease later", term,
+                 r.error().message());
+        shared< sisl::async::value_awaitable< bool > > idle;
+        {
+            std::lock_guard lk{dev->state_mu_};
+            dev->detached_running_ = false;
+            dev->detached_cancel_.reset();
+            // A heal runs once a lease, and a failed step is tried again a lease later, because each polls the members
+            // and proposes, and a member that's down makes every try last its whole timeout.
+            if (step == DetachedStep::heal || !r)
+                dev->detached_retry_at_ns_ = std::chrono::steady_clock::now().time_since_epoch().count() + lease_ns;
+            idle = std::exchange(dev->detached_idle_, nullptr);
+        }
+        if (idle) idle->complete(true); // outside the lock: resumes stop()
+    }(shared_from_this(), step, term, lease_ns, std::move(cancel)));
+}
+
+async_status CraftReplDev::run_detached_step(DetachedStep step, uint64_t term, int64_t lease_ns,
+                                             std::shared_ptr< Canceller > cancel) {
+    auto self = shared_from_this(); // detached: holds the device across every co_await
+    switch (step) {
+    case DetachedStep::heal:
+        co_return co_await heal_detached(term);
+    case DetachedStep::logout: {
+        auto const logged_out = co_await lease_logout(term, lease_ns, *cancel);
+        if (!logged_out) co_return std::unexpected(logged_out.error());
+        // Nothing logged out by this step: the session stays (its client came back, or still reaches a member), or a
+        // login replaced it, or its client's own logout came first -- which started the lease again, so the stand-in
+        // waits a lease from it (check_lease()).
+        if (!*logged_out) co_return ok();
+        // Stood in for at once, because the client has been quiet for the lease already, here and at every member that
+        // answered: unless the session isn't logged out after all (a login replaced it), or stop() came meanwhile.
+        std::lock_guard lk{state_mu_};
+        if (detached_stopped_ || !logged_out_at_locked(term)) co_return ok();
+        break;
+    }
+    case DetachedStep::stand_in:
+        break;
+    }
+    co_return co_await stand_in(term, std::move(cancel));
+}
+
+async_result< bool > CraftReplDev::lease_logout(uint64_t term, int64_t lease_ns, Canceller& cancel) {
+    // Admitted as a client's logout is (see logout()).
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    auto const lease_ms =
+        std::chrono::duration_cast< std::chrono::milliseconds >(std::chrono::steady_clock::duration{lease_ns}).count();
+    // Ask the other members first: the client writes to every member, reads from any one and broadcasts its
+    // keep_alive, so one cut off from this leader alone is still working, and logging it out would fail its next op
+    // STALE_TERM. Polled before taking watermark_mu_ (as heal_detached()'s), because it only looks, and a member that's
+    // down makes it last its whole timeout.
+    auto const polled = co_await peer_fetcher_->poll_every_member_lsns(term, peer_fetch_timeout_ms_);
+    if (!polled) {
+        LOGW("lease: asking the members of session {} about its client failed: {}", term, polled.error().message());
+        co_return std::unexpected(polled.error());
+    }
+    // Only a member in the session can speak for its client: one behind it hasn't taken its ops, and one past it has
+    // committed a newer login, which ends the session anyway.
+    bool answered = false;
+    std::optional< QuorumLsnResponse > freshest; // the member that heard from the client last
+    for (auto const& p : *polled) {
+        if (p.reply.term > term) co_return false; // replaced: the next tick finds the new session
+        if (p.reply.term != term) continue;
+        answered = true;
+        if (p.reply.client_quiet_ms >= 0 && (!freshest || p.reply.client_quiet_ms < freshest->reply.client_quiet_ms))
+            freshest = p;
+    }
+    if (freshest && freshest->reply.client_quiet_ms < lease_ms) {
+        // Kept, and looked at again once this member's word is a lease old: a client that still talks to it renews it
+        // by then, and one that has gone quiet everywhere is logged out then.
+        auto const quiet_ms = freshest->reply.client_quiet_ms;
+        LOGI("lease: nothing from the client of session {} here for {} ms, but member {} heard from it {} ms ago -- "
+             "keeping the session",
+             term, lease_ms, boost::uuids::to_string(freshest->member), quiet_ms);
+        std::lock_guard lk{state_mu_};
+        detached_retry_at_ns_ = std::chrono::steady_clock::now().time_since_epoch().count() + lease_ns -
+            std::chrono::duration_cast< std::chrono::steady_clock::duration >(std::chrono::milliseconds{quiet_ms})
+                .count();
+        co_return false;
+    }
+    // No member in the session answered, in a group that has others: nothing says the client doesn't still reach one.
+    // Tried again a lease later, as a failed step is; a peer plane that stays down keeps the session, as with no lease.
+    auto const voters = raft_proposer_->voters();
+    bool const alone = std::ranges::all_of(voters, [this](auto const& v) { return v == raft_proposer_->my_id(); });
+    if (!answered && !alone) {
+        LOGW("lease: no member of session {} answered whether it heard from the client -- keeping the session", term);
+        co_return std::unexpected(std::make_error_condition(std::errc::host_unreachable));
+    }
+    // Under watermark_mu_, as logout() is: a round of the session that holds it commits its Sync first.
+    auto lock = co_await watermark_mu_.lock(cancel);
+    if (!lock) co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled)); // stop()
+    // A partition that faulted while this polled or waited does nothing more, as the unfinished-login cleanup: its
+    // state may lack a committed entry (append()), and it could neither stand in after the logout (its login refuses)
+    // nor take another step, so the other members would stay logged out with nobody to stand in.
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGW("lease: the partition faulted -- not logging out session {}", term);
+        co_return false;
+    }
+    // A login that started while this waited decides the session; the next tick looks again.
+    if (login_running_.load(std::memory_order_acquire)) co_return false;
+    if (!leading_here()) co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    uint64_t client_token;
+    {
+        std::lock_guard lk{state_mu_};
+        // Again, now that no round, login or logout on this member can come between the check and the proposal: the
+        // session may have ended or been replaced meanwhile (its client's own logout, say), or its client come back.
+        if (!session_current_locked(term) || logged_out_at_locked(term) || state_.client_token == k_stand_in_token)
+            co_return false;
+        auto const quiet = std::chrono::steady_clock::duration{
+            std::chrono::steady_clock::now().time_since_epoch().count() - lease_start_ns()};
+        if (quiet.count() < lease_ns) co_return false;
+        client_token = state_.client_token;
+        LOGW("lease: nothing from the client of session {} for {} ms (craft_lease_timeout_ms), here or at any member "
+             "that answered -- logging it out",
+             term, std::chrono::duration_cast< std::chrono::milliseconds >(quiet).count());
+    }
+    // Bounded as the cleanup's proposals are, because with craft_raft_propose_timeout_ms 0 a proposal without quorum
+    // would otherwise hold watermark_mu_ forever.
+    LoginProposalDeadline const bounded{this};
+    if (auto r = co_await propose_logout(*lock, client_token, term); !r) co_return std::unexpected(r.error());
+    co_return true;
+}
+
+async_status CraftReplDev::stand_in(uint64_t term, std::shared_ptr< Canceller > cancel) {
+    auto const r = co_await login_with(k_stand_in_token, std::move(cancel), /*stand_in=*/term);
+    if (r && r->term == 0) // redirected: leadership moved before the login started
+        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    if (r) {
+        LOGI("stand-in: session {} installed with no client, dLSN={}", r->term, r->dLSN);
+        co_return ok();
+    }
+    // Nothing left to do if a client's login is running, or the session it was chosen for was replaced: by a client's
+    // login (that session stands, and the next tick looks at it, even logged out again), or by this one, installed
+    // after all (healed from the next tick).
+    if (r.error() == std::errc::device_or_resource_busy) co_return ok();
+    {
+        std::lock_guard lk{state_mu_};
+        if (state_.term != term || !logged_out_locked()) co_return ok();
+    }
+    co_return std::unexpected(r.error());
+}
+
+async_status CraftReplDev::heal_detached(uint64_t term) {
+    // Admitted as a round is (append()), because its Sync fills journal slots through the catch-up.
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    // Still the stand-in's session (no client's login replaced it), and logged in.
+    auto const standing_locked = [this, term] {
+        return session_current_locked(term) && !logged_out_at_locked(term) && state_.client_token == k_stand_in_token;
+    };
+    // The watermark every member is to hold: the last Sync's.
+    int64_t target;
+    bool self_behind;
+    {
+        std::lock_guard lk{state_mu_};
+        if (!standing_locked()) co_return ok();
+        target = applied_sync_lsn_;
+        self_behind = state_.commit_lsn < target;
+    }
+    if (target < 0) co_return ok(); // nothing ever written: nothing to converge
+    // Polled before taking watermark_mu_, because it only looks, and a member that's down makes it last its whole
+    // timeout (as abort_unfinished_login()'s poll).
+    auto const polled = co_await peer_fetcher_->poll_quorum_lsns(term, /*is_login=*/false, peer_fetch_timeout_ms_);
+    if (!polled) {
+        LOGW("stand-in: polling the members of session {} failed: {}", term, polled.error().message());
+        co_return std::unexpected(polled.error());
+    }
+    // Only members in the session count: one that hasn't committed the stand-in's login starts its catch-up when it
+    // applies the login's Sync.
+    std::string behind = self_behind ? "this member" : "";
+    for (auto const& p : *polled) {
+        if (p.reply.term != term || p.reply.lsns.commit_lsn >= target) continue;
+        if (!behind.empty()) behind += ", ";
+        behind += fmt::format("{} at {}", boost::uuids::to_string(p.member), p.reply.lsns.commit_lsn);
+    }
+    if (behind.empty()) co_return ok();
+    auto round = watermark_mu_.try_lock();
+    if (!round) co_return ok(); // a login or a logout holds it, and acts on the session itself
+    // A partition that faulted while this polled plans no round, as append() doesn't: its state may lack a committed
+    // entry.
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGW("stand-in: the partition faulted -- not healing session {}", term);
+        co_return ok();
+    }
+    {
+        std::lock_guard lk{state_mu_};
+        if (!standing_locked()) co_return ok();
+    }
+    LOGI("stand-in: session {} has members behind its watermark {} ({}) -- proposing it again, so their catch-up runs "
+         "again",
+         term, target, behind);
+    LoginProposalDeadline const bounded{this}; // as lease_logout()'s
+    co_return co_await propose_sync(*round, target, k_stand_in_token, {}, term);
+}
+
 void CraftReplDev::maybe_trigger_periodic_sync() {
     if (raft_proposer_ == nullptr || sync_lsn_interval_ <= 0) return;
     if (watermark_mu_.locked()) return;
@@ -3604,6 +3921,7 @@ async_result< craft::resolution_result > CraftReplDev::request_resolution(craft:
             LOGW("request_resolution rejected: stale, fenced or logged-out term want={} got={}", state_.term, hdr.term);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
+        note_client_contact(); // the lease (check_lease())
         client_token = state_.client_token;
     }
     if (upto < 0) co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
@@ -4366,7 +4684,8 @@ void CraftReplDev::enqueue_apply(PendingApply entry, std::vector< int64_t > cons
                     rejected = craft::make_error_condition(craft::craft_error::STALE_TERM);
                 } else if (ended) {
                     // A former leader's round, delayed or forwarded, committing behind the logout: the session has no
-                    // client to settle for, and settling a detached volume is the leader stand-in's job (S10).
+                    // client to settle for, and settling a detached volume is the leader stand-in's job
+                    // (check_lease()).
                     LOGW("SyncRSCommitLSN({}) lsn={}: session {} was logged out -- rejected", entry.rs_commit_lsn,
                          entry.lsn, entry.term);
                     rejected = craft::make_error_condition(craft::craft_error::STALE_TERM);
@@ -4626,14 +4945,19 @@ async_status CraftReplDev::stop_apply() {
 async_status CraftReplDev::stop(bool keep_queued) {
     // No new unfinished-login cleanup; the running one's waits end now, and it is waited for below, once the proposer
     // has ended its proposals, because its peer fetcher and proposer aren't the device's to keep alive: a cleanup
-    // resuming after teardown would use them freed.
+    // resuming after teardown would use them freed. The same for a detached step (check_lease()): a stand-in's login
+    // ends its waits on the cancel and gives up as any login past its deadline does.
     std::shared_ptr< Canceller > cleanup;
+    std::shared_ptr< Canceller > detached;
     {
         std::lock_guard lk{state_mu_};
         unfinished_login_stopped_ = true;
         cleanup = unfinished_login_cancel_;
+        detached_stopped_ = true;
+        detached = detached_cancel_;
     }
     if (cleanup) cleanup->cancel();
+    if (detached) detached->cancel();
     refuse_catch_up(); // before the wait for the apply below, as stop_apply() says
     if (keep_queued) {
         bool wait;
@@ -4668,12 +4992,15 @@ async_status CraftReplDev::stop(bool keep_queued) {
     watchdog_token_.cancel(/* wait = */ true);
     if (raft_proposer_) raft_proposer_->stop(); // the pending proposals of its rounds end
     shared< sisl::async::value_awaitable< bool > > cleaned;
+    shared< sisl::async::value_awaitable< bool > > stepped;
     {
         std::lock_guard lk{state_mu_};
         if (unfinished_login_running_)
             cleaned = unfinished_login_idle_ = std::make_shared< sisl::async::value_awaitable< bool > >();
+        if (detached_running_) stepped = detached_idle_ = std::make_shared< sisl::async::value_awaitable< bool > >();
     }
     if (cleaned) co_await *cleaned;
+    if (stepped) co_await *stepped;
     co_return ok();
 }
 
