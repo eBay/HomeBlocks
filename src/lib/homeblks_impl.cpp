@@ -792,11 +792,19 @@ void HomeBlocksImpl::expire_overdue_craft_waits() {
 // HomeStore's trigger_snapshot_creation() takes a snapshot at the last commit and compacts the log through `through`.
 // It blocks on two forced checkpoints, so it runs on a thread of its own, which holds off shutdown. One runs at a time:
 // checkpoints are the process's, so more at once would only wait on each other's, each on a thread of its own. A sweep
-// that finds one running claims nothing; the next, a second later, claims again, from the first group on.
+// that finds one running claims nothing; the next, a second later, claims again, from the group after the one it last
+// started a compaction for: a group is due again an interval after its last, so with more due in an interval than one
+// at a time gets through, a sweep from the first group on would leave the last ones waiting for good.
 void HomeBlocksImpl::compact_craft_logs() {
     // Off, a member put behind the log would wait for a snapshot no leader serves.
     if (!HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
-    for (auto const& vol : craft_volumes()) {
+    auto const vols = craft_volumes();
+    auto const first = vols.empty() ? 0 : craft_compaction_next_.load(std::memory_order_relaxed) % vols.size();
+    for (size_t i = 0; i < vols.size(); ++i) {
+        auto const at = (first + i) % vols.size();
+        auto const& vol = vols[at];
+        // Counted in flight while its group is read: its destroy, which drops it, waits for this or is seen here.
+        vol_io_guard const guard{vol};
         if (vol->is_destroying()) { continue; }
         auto const dev = vol->craft_dev_ref();
         auto const rd = vol->rd();
@@ -808,6 +816,10 @@ void HomeBlocksImpl::compact_craft_logs() {
             craft_log_compacting_.store(false, std::memory_order_release);
             continue;
         }
+        // ponytail: the check below and the thread's calls into the group aren't atomic. HomeStore's reaper frees the
+        // group's RAFT server and log store repl_dev_cleanup_interval_sec (a minute) after its destroy commits, so the
+        // thread would have to stall in HomeStore that long; a guard needs trigger_snapshot_creation() to count itself
+        // in the drain the reaper's stop() waits for (protected today), as replace_member() does.
         auto hold = hold_off_shutdown();
         if (!hold || is_going_away(*rd)) {
             dev->log_compaction_done(*through, false);
@@ -822,6 +834,11 @@ void HomeBlocksImpl::compact_craft_logs() {
                 // snapshot is taken on this thread, at the last commit, which is at or past `through`, and counts only
                 // if it can be served (CraftGroupListener::create_snapshot()). Else the claim comes again after the
                 // interval.
+                // ponytail: past nuraft's own compaction, HomeStore compacts the rest itself, off nuraft's lock, which
+                // its code says isn't synchronized with nuraft's compactions. Its log store serializes truncations, and
+                // nuraft reads the log off its lock against its own compactions anyway; left to HomeStore: the
+                // compacted index it records can go back (bounding later truncations only), and it reads the durable
+                // index unlocked, as get_last_append_lsn() does.
                 manual_craft_snapshot snap;
                 t_manual_craft_snapshot = &snap;
                 try {
@@ -841,6 +858,7 @@ void HomeBlocksImpl::compact_craft_logs() {
                 dev->log_compaction_done(through, done);
                 craft_log_compacting_.store(false, std::memory_order_release); // before the hold ends: `this` lives
             }}.detach();
+            craft_compaction_next_.store(at + 1, std::memory_order_relaxed);
             return; // one at a time
         } catch (std::exception const& e) {
             LOGE("vol={}: no thread to compact the RAFT log through {}: {}", vol->id_str(), *through, e.what());

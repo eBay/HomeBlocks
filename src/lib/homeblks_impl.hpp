@@ -228,6 +228,9 @@ private:
     // CRAFT: set while compact_craft_logs() claims a compaction or one runs. Each blocks on two forced checkpoints, and
     // checkpoints are the process's, so a member that leads many groups doesn't start a thread for each.
     std::atomic< bool > craft_log_compacting_{false};
+    // CRAFT: where compact_craft_logs() starts its next sweep of craft_volumes(): after the group it last started a
+    // compaction for. A change to the volume map only moves where that is.
+    std::atomic< size_t > craft_compaction_next_{0};
 
     HomeBlocksMetrics metrics_;
 
