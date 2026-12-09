@@ -99,6 +99,11 @@ struct JournalSlot {
     std::vector< homestore::csum_t > csums{}; // one per LBA in range; empty for all_zeros
 };
 
+// Whether a fetched slot can be journalled as it is: an Empty or all-zeros slot always; a data slot only with all its
+// bytes, matching its checksums (one per LBA of lba_size). A requester checks every fetched slot this way before
+// journalling it, and the peer transport before accepting a reply, so a donor sending bad bytes isn't picked again.
+bool carries_payload(JournalSlot const& slot, uint32_t lba_size);
+
 // One replica-set member's fetch_data-shaped reply to a pre-resolution broadcast (S5 / SDSTOR-22907).
 // Reuses JournalSlot's existing four-way per-LSN contract (is_empty / present+data / present+zero /
 // omitted-not-held-here) as-is. `member` is the responder, tagged by the transport (the wire carries no

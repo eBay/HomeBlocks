@@ -92,28 +92,6 @@ std::optional< int64_t > validate_range_response(std::vector< LsnRange > const& 
 }
 
 // Whether a fetched slot carries its whole payload: one buffer of exactly len_bytes, as write() requires of a client's.
-// Same CRC16 seed volume.cpp's non-CRAFT write/read path already uses -- keep both paths on one
-// checksum algorithm rather than inventing a second one for CRAFT slots.
-static constexpr homestore::csum_t k_craft_crc16_seed = 0x8005;
-
-// Empty and all-zeros slots carry none. A fetched data slot without it is refused and stays missing, never journalled,
-// because alloc_write_data() would read past a short buffer, and an empty one would install a slot with no bytes
-// under its checksums. So is one whose bytes don't match its checksums (one per LBA): journalled, they would be
-// served and read back as the slot's, and every read would fail on them. A responder serves a slot's bytes only while
-// its blocks are its own (CraftReplDev::fill_payload()); this is the requester's own check, in case one didn't.
-bool carries_payload(JournalSlot const& slot, uint32_t lba_size) {
-    if (slot.is_empty || slot.all_zeros) return true;
-    if (slot.data.size != slot.len_bytes) return false;
-    if (slot.len_bytes == 0) return true;
-    if (slot.data.iovs.size() != 1 || slot.data.iovs[0].iov_len < slot.len_bytes) return false;
-    if (lba_size == 0 || slot.len_bytes % lba_size != 0 || slot.csums.size() != slot.len_bytes / lba_size) return false;
-    auto const* bytes = static_cast< uint8_t const* >(slot.data.iovs[0].iov_base);
-    for (size_t i = 0; i < slot.csums.size(); ++i) {
-        if (crc16_t10dif(k_craft_crc16_seed, bytes + i * lba_size, lba_size) != slot.csums[i]) return false;
-    }
-    return true;
-}
-
 // Request ranges a responder can walk slot by slot: each [lo, hi] with 0 <= lo <= hi < INT64_MAX, ascending and apart.
 // Checked before any scan, because `++lsn` past INT64_MAX overflows, and ranges out of order or overlapping would have
 // the responder serve a slot twice or report a continuation behind one it already passed.
@@ -199,6 +177,28 @@ void log_unapplied_proposal(std::string const& what, std::error_condition const&
     }
 }
 } // namespace
+
+// Same CRC16 seed volume.cpp's non-CRAFT write/read path already uses -- keep both paths on one
+// checksum algorithm rather than inventing a second one for CRAFT slots.
+constexpr homestore::csum_t k_craft_crc16_seed = 0x8005;
+
+// Empty and all-zeros slots carry none. A fetched data slot without it is refused and stays missing, never journalled,
+// because alloc_write_data() would read past a short buffer, and an empty one would install a slot with no bytes
+// under its checksums. So is one whose bytes don't match its checksums (one per LBA): journalled, they would be
+// served and read back as the slot's, and every read would fail on them. A responder serves a slot's bytes only while
+// its blocks are its own (CraftReplDev::fill_payload()); this is the requester's own check, in case one didn't.
+bool carries_payload(JournalSlot const& slot, uint32_t lba_size) {
+    if (slot.is_empty || slot.all_zeros) return true;
+    if (slot.data.size != slot.len_bytes) return false;
+    if (slot.len_bytes == 0) return true;
+    if (slot.data.iovs.size() != 1 || slot.data.iovs[0].iov_len < slot.len_bytes) return false;
+    if (lba_size == 0 || slot.len_bytes % lba_size != 0 || slot.csums.size() != slot.len_bytes / lba_size) return false;
+    auto const* bytes = static_cast< uint8_t const* >(slot.data.iovs[0].iov_base);
+    for (size_t i = 0; i < slot.csums.size(); ++i) {
+        if (crc16_t10dif(k_craft_crc16_seed, bytes + i * lba_size, lba_size) != slot.csums[i]) return false;
+    }
+    return true;
+}
 
 // ─── HomeStore journal backend ────────────────────────────────────────────────
 //
@@ -3824,10 +3824,10 @@ sisl::async::task< void > CraftReplDev::fill_payload(JournalSlot& slot) {
 // commit_lsn. This reads the records in (floor, commit_lsn]: their blocks go into journal_blocks_, so an index write
 // superseding one knows its owner, and a block one names that the restored index no longer maps was superseded before
 // the restart and is still allocated (a block is freed only once its record is under the persisted floor). Each such
-// block is held again, owned by its record, with the journal's tail as the slot that replaced it: no earlier than the
-// real one. The slots above commit_lsn are applied again from the journal, which supersedes their blocks anew
-// (keep_replay_owned()). Records at or below hold_superseded_from are skipped: older code may have freed their blocks
-// already, and freeing them again is worse than leaking them.
+// block is held again, owned by its record, and freed with that record's reclaim: no replay can supersede it again,
+// as nothing maps it and its owner isn't applied again. The slots above commit_lsn are applied again from the journal,
+// which supersedes their blocks anew (keep_replay_owned()). Records at or below hold_superseded_from are skipped: older
+// code may have freed their blocks already, and freeing them again is worse than leaking them.
 async_status CraftReplDev::hold_superseded_blocks(read_index_fn_t const* read_fn) {
     if (!state_store_) co_return ok();
     // Not behind an install barrier: the index is partly replaced, and the install may have freed blocks records below
@@ -3841,7 +3841,11 @@ async_status CraftReplDev::hold_superseded_blocks(read_index_fn_t const* read_fn
         if (durable_.hold_superseded_from == CraftDurableState::k_hold_unknown) co_return ok();
         lo = std::max({reclaimed_upto_, durable_.hold_superseded_from, int64_t{-1}}) + 1;
         hi = state_.commit_lsn;
-        replacing = state_.last_append_lsn;
+        // An index write can't supersede such a block again: nothing maps it, and its owner, at or below the frontier,
+        // isn't applied again. So only its record holds it, not the slot that replaced it, which may be any up to the
+        // tail; bounded by the frontier, it goes with that record's reclaim. Bounded by the tail instead, it would
+        // outlive the record until the frontier passed the tail, and a second restart before that would lose it.
+        replacing = state_.commit_lsn;
     }
     size_t held = 0;
     for (int64_t lsn = lo; lsn <= hi; ++lsn) {
@@ -5528,14 +5532,16 @@ async_status CraftReplDev::run_reclaim() {
     // isn't durable until the device's is, so after a crash its records can come back; the floor is persisted first,
     // as the image's journal_floor, so a restart neither serves them nor holds their blocks again after they are freed.
     int64_t floor = -1;
+    bool save = false;
     {
         std::lock_guard lk{state_mu_};
         if (reclaimed_upto_ > durable_.journal_floor) durable_.journal_floor = reclaimed_upto_;
-        // Also one an earlier save failed to write, or holding turned off: saved now, not at the next truncation.
-        if (durable_.journal_floor > persisted_reclaim_floor_ || (reclaim_unsupported_ && !hold_off_durable_))
-            floor = durable_.journal_floor;
+        floor = durable_.journal_floor;
+        // Also one an earlier save failed to write, or holding turned off (even with nothing reclaimed yet, floor -1):
+        // saved now, not at the next truncation or some unrelated save.
+        save = floor > persisted_reclaim_floor_ || (reclaim_unsupported_ && !hold_off_durable_);
     }
-    if (floor >= 0) {
+    if (save) {
         if (auto p = co_await persist_state(); !p) {
             LOGE("persisting the journal floor {} failed: {} -- the blocks it would release wait", floor,
                  p.error().message());

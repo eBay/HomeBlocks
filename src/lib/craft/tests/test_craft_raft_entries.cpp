@@ -4365,6 +4365,35 @@ TEST_F(CraftRaftEntriesTest, ARestartHoldsAgainTheBlocksTheIndexNoLongerMaps) {
     EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{102}));
 }
 
+// A block held again at a restart goes with its record's reclaim, even with an unrelated slot above the frontier: the
+// slot that replaced it is at or below the frontier, or an index write already flushed, and nothing can supersede it
+// again. Held until the frontier passed the journal's tail instead, it would outlive its record, and a second restart
+// before the frontier got there would lose it for good.
+TEST_F(CraftRaftEntriesTest, ABlockHeldAgainAtARestartGoesWithItsRecord) {
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = 2;
+    auto slots = lba0_slots({0, 1, 2, 3});
+    slots[3].lba_off_bytes = 3 * k_page_size; // slot 3, above the frontier, writes elsewhere
+    restart(image, std::move(slots));
+    MapIndex index;
+    index.mapped[0] = homestore::blk_id{102, 1, 0}; // slot 2's: slots 0 and 1 were superseded
+    auto const reads = [&index](lba_t s, lba_t e, auto& kvs) -> status {
+        for (lba_t l = s; l <= e; ++l)
+            if (auto it = index.mapped.find(l); it != index.mapped.end())
+                kvs.emplace_back(VolumeIndexKey{l}, VolumeIndexValue{it->second, 0});
+        return ok();
+    };
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->hold_superseded_blocks_with(reads)).has_value());
+    ASSERT_EQ(dev_->held_block_count(), 2u);
+
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value()); // the reclaim passes slot 0, the frontier is still 2
+    EXPECT_EQ(dev_->reclaimed_upto(), 0);
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{100}));
+    EXPECT_EQ(dev_->held_block_count(), 1u);
+}
+
 // An image from code that freed superseded blocks at the durable frontier: nothing journalled before the upgrade is
 // held again (its blocks may be freed already), and only slots journalled after it have their bytes served.
 TEST_F(CraftRaftEntriesTest, AnUpgradeHoldsNothingJournalledBeforeIt) {

@@ -373,6 +373,13 @@ private:
                      w.lba, w.len);
                 co_return std::unexpected(bad_message());
             }
+            // Bytes that don't match their checksums: refused like any reply that breaks the contract, so a range
+            // fetch asks the next member rather than handing catch-up bytes it would refuse on every pass, from the
+            // same donor (the leader is asked first every time).
+            if (!carries_payload(*slot, lba_size_)) {
+                LOGW("peer fetch: member {} sent lsn={} with bytes that don't match its checksums", who, w.lsn);
+                co_return std::unexpected(bad_message());
+            }
             out.slots.push_back(std::move(*slot));
         }
         if (session_term) *session_term = decoded->session_term;
