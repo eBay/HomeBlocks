@@ -3768,6 +3768,13 @@ async_result< bool > CraftReplDev::lease_logout(uint64_t term, int64_t lease_ns,
     // Under watermark_mu_, as logout() is: a round of the session that holds it commits its Sync first.
     auto lock = co_await watermark_mu_.lock(cancel);
     if (!lock) co_return std::unexpected(std::make_error_condition(std::errc::operation_canceled)); // stop()
+    // A partition that faulted while this polled or waited does nothing more, as the unfinished-login cleanup: its
+    // state may lack a committed entry (append()), and it could neither stand in after the logout (its login refuses)
+    // nor take another step, so the other members would stay logged out with nobody to stand in.
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGW("lease: the partition faulted -- not logging out session {}", term);
+        co_return false;
+    }
     // A login that started while this waited decides the session; the next tick looks again.
     if (login_running_.load(std::memory_order_acquire)) co_return false;
     if (!leading_here()) co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
@@ -3848,6 +3855,12 @@ async_status CraftReplDev::heal_detached(uint64_t term) {
     if (behind.empty()) co_return ok();
     auto round = watermark_mu_.try_lock();
     if (!round) co_return ok(); // a login or a logout holds it, and acts on the session itself
+    // A partition that faulted while this polled plans no round, as append() doesn't: its state may lack a committed
+    // entry.
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGW("stand-in: the partition faulted -- not healing session {}", term);
+        co_return ok();
+    }
     {
         std::lock_guard lk{state_mu_};
         if (!standing_locked()) co_return ok();
