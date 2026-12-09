@@ -2472,9 +2472,9 @@ private:
     int64_t log_compaction_ran_through_{-1};
     int64_t log_compaction_claimed_{-1}; // through what the claim running compacts; -1 if none runs
     std::chrono::steady_clock::time_point next_log_compaction_{}; // no claim before this
-    // This member's last on_become_leader(), or its first claim as leader if no notice came, its last RAFT log index
-    // then (-1 if unknown), and each member's index then (none off the leader, nor without a notice):
-    // claim_log_compaction() trusts a member's index only if it replied since and, if recorded, changed since.
+    // This member's last on_become_leader(), or its first claim as leader if no notice came, each member's index read
+    // after that (none off the leader, nor without a notice), and its last RAFT log index read after those (-1 if
+    // unknown): claim_log_compaction() trusts a member's index once it replied since and, if recorded, changed since.
     std::chrono::steady_clock::time_point led_since_{};
     int64_t elected_log_idx_{-1};
     std::map< craft::peer_id_t, int64_t > elected_peer_idx_;

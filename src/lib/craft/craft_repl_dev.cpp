@@ -1775,19 +1775,22 @@ void CraftReplDev::on_become_leader() {
     // client reaching the old leader but not it), and must not end a session the moment it leads. And no detached step
     // waits out a backoff from an earlier term of its leadership.
     leader_since_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
-    // Into HomeStore: outside the lock. Off the leader (a reattach) both read nothing.
-    auto const log_idx = raft_proposer_ ? raft_proposer_->last_log_index() : -1;
+    // Into HomeStore: outside the lock. Off the leader (a reattach) both read nothing. Appends and their replies go on
+    // meanwhile: the time a reply counts from is taken first, then the members' indexes, then the log end. A member's
+    // index as read is then in the log as read, and one that moves after it was read moved at a reply since that time.
+    auto const since = std::chrono::steady_clock::now();
     auto const positions =
         raft_proposer_ ? raft_proposer_->peer_log_positions() : std::vector< CraftRaftProposer::PeerLogPosition >{};
+    auto const log_idx = raft_proposer_ ? raft_proposer_->last_log_index() : -1;
     {
         std::lock_guard lk{state_mu_};
         unfinished_login_retry_at_ = {};
         unfinished_login_requested_.fetch_add(1, std::memory_order_acq_rel);
         detached_retry_at_ns_ = 0;
-        // claim_log_compaction() trusts a member's index once the member replied since now and the index changed since:
-        // it may be from an earlier term, and a reply may be to a vote. Until then, the member has nothing past log_idx
-        // that matches this member's log.
-        led_since_ = std::chrono::steady_clock::now();
+        // claim_log_compaction() trusts a member's index once the member replied since then and the index changed since
+        // it was read: it may be from an earlier term, and a reply may be to a vote. Until then, the member has nothing
+        // past log_idx that matches this member's log.
+        led_since_ = since;
         elected_log_idx_ = log_idx;
         elected_peer_idx_.clear();
         for (auto const& p : positions)
@@ -5959,13 +5962,15 @@ int64_t CraftReplDev::reclaim_floor_locked() const {
 
 // The retention cap (resync.md 4.8): a member that went silent holds all_committed_lsn at its last commit_lsn, and the
 // journal would grow without bound behind it. Past the cap only that vote gives way; the member it held for needs a
-// snapshot once back (claim_log_compaction() puts it behind the RAFT log, so nuraft sends one).
+// snapshot once back (claim_log_compaction() puts it behind the RAFT log, so nuraft sends one). Up to the newest Sync
+// this member committed at most: the claim finds that member by the first Sync at or above the reclaim. The durable
+// frontier doesn't keep one: the client's commits move it too, checkpointed, while its keep_alives prompt no Sync.
 int64_t CraftReplDev::retained_all_committed_locked() const {
     auto const cap = HB_DYNAMIC_CONFIG(craft_journal_retention_slots);
-    if (cap == 0 || state_.last_append_lsn < 0) return state_.all_committed_lsn;
+    if (cap == 0 || state_.last_append_lsn < 0 || sync_marks_.empty()) return state_.all_committed_lsn;
     // No underflow: last_append_lsn >= 0 and keep >= 1.
     auto const keep = static_cast< int64_t >(std::min< uint64_t >(cap, std::numeric_limits< int64_t >::max()));
-    return std::max(state_.all_committed_lsn, state_.last_append_lsn - keep);
+    return std::max(state_.all_committed_lsn, std::min(state_.last_append_lsn - keep, sync_marks_.back().watermark));
 }
 
 void CraftReplDev::note_retention_cap_locked() {
@@ -6095,8 +6100,8 @@ async_status CraftReplDev::run_reclaim() {
 // the first Sync whose watermark is at or above the reclaimed slots hasn't settled them. Each member keeps the Syncs it
 // commits, so a new leader has them too.
 
-// The Syncs below the reclaim go; the first at or above it stays, the one at it too. The reclaim never passes the
-// durable frontier, which is at most the last applied Sync's watermark: that Sync stays, also once writes stop.
+// The Syncs below the reclaim go; the first at or above it stays, the one at it too. Past all_committed_lsn the reclaim
+// stops at the newest one (retained_all_committed_locked()): one stays, also once writes stop.
 void CraftReplDev::pop_reclaimed_sync_marks_locked() {
     while (!sync_marks_.empty() && sync_marks_.front().watermark < reclaimed_upto_)
         sync_marks_.pop_front();
@@ -6118,6 +6123,7 @@ void CraftReplDev::note_sync_mark_locked(int64_t watermark, int64_t raft_idx) {
 }
 
 std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_clock::time_point now) {
+    auto const started = std::chrono::steady_clock::now(); // `now` may be a test's
     if (HB_DYNAMIC_CONFIG(craft_journal_retention_slots) == 0) return std::nullopt;
     auto* const proposer = raft_proposer_;
     if (!proposer || !proposer->is_leader() || !proposer->is_ready_for_traffic()) return std::nullopt;
@@ -6148,9 +6154,13 @@ std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_
             return std::nullopt;
         }
     }
-    // Into HomeStore: outside the lock. The log index is kept only if no election was seen.
+    // Into HomeStore: outside the lock. The log index is kept only if no election was seen: read after `now`, the time
+    // a reply then counts from.
     auto const log_idx = proposer->last_log_index();
     auto const positions = proposer->peer_log_positions();
+    // Each member's time since its reply is taken as the positions are read, after `now`: the lead is measured to then
+    // as well. Measured to `now`, a reply since the election could count as one before it.
+    auto const read = now + (std::chrono::steady_clock::now() - started);
     std::lock_guard lk{state_mu_};
     if (log_compaction_claimed_ >= 0) return std::nullopt; // a claim meanwhile
     // Again, under the lock the claim is made under: a snapshot pinned meanwhile bounds the claim, and one pinned after
@@ -6177,7 +6187,7 @@ std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_
     bool behind_current = false;
     std::chrono::steady_clock::time_point behind_since;
     // In microseconds, as since_reply is: comparing in nanoseconds would overflow converting microseconds::max().
-    auto const led_for = std::chrono::duration_cast< std::chrono::microseconds >(now - led_since_);
+    auto const led_for = std::chrono::duration_cast< std::chrono::microseconds >(read - led_since_);
     for (auto const& p : positions) {
         // nuraft keeps the index a member last accepted from this member in any term this member led, and resets the
         // member's response timer at any reply, one to a vote too: the index is this term's once the member replied
