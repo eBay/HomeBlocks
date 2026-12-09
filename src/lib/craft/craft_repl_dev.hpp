@@ -1107,7 +1107,7 @@ public:
     // out of space checkpoints and releases them itself, and tries again.
     bool has_snapshot_frees() const {
         std::lock_guard lk{state_mu_};
-        return !snapshot_frees_.empty();
+        return !snapshot_frees_.empty() || !install_delists_.empty(); // install_delists_: a retry of an earlier call's
     }
     // The next `n` allocations of install_snapshot_batch() fail as out of space (a test hook, compiled always because
     // the volume tests that drive an install link the library built without _PRERELEASE).
@@ -2189,6 +2189,10 @@ private:
     // A release asked for while the reclaim runner was busy: the runner releases again before it goes idle, so the ask
     // isn't lost if its own release was already done. Guarded by state_mu_.
     bool release_requested_{false};
+    // Held blocks a snapshot install took over and couldn't free yet, because the image without them couldn't be
+    // saved: still listed in the image, not on deferred_frees_ (only the install frees them), retried by its next
+    // release_snapshot_frees(). Back on the held list once the install completes. Guarded by state_mu_.
+    std::vector< HeldBlock > install_delists_;
     // The blocks each journalled data record above the persisted journal floor names, by (chunk, first block) ->
     // (block count, its dLSN), and each such record's keys: so a block an index write supersedes is known to be that
     // record's (journal_owner_locked()). Derived from the journal and rebuilt from it at a restart (rebuild_overlay(),

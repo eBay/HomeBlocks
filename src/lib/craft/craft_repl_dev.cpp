@@ -7051,27 +7051,40 @@ void CraftReplDev::release_snapshot_frees() {
                 });
             taken.assign(keep, deferred_frees_.end());
             deferred_frees_.erase(keep, deferred_frees_.end());
+        }
+        // And those an earlier call took over but couldn't free: their mappings are gone, so only this finds them.
+        for (auto& e : std::exchange(install_delists_, {})) {
+            frees.push_back(e.block);
+            held.insert({e.block.chunk_num(), e.block.blk_num()});
+            taken.push_back(std::move(e));
+        }
+        if (!held.empty()) {
             auto const n = std::erase_if(durable_.held_blocks, [&held](CraftHeldBlock const& h) {
                 return held.contains(std::pair{h.chunk, h.blk});
             });
             unsaved = n > 0;
         }
     }
-    // Out of the image before they are freed, as in release_held_blocks(); if that can't be saved, they stay held.
+    // Out of the image before they are freed, as in release_held_blocks(). If that can't be saved, they stay listed and
+    // the install keeps them, to free with its next call (the held release doesn't run while it installs).
     if (unsaved) {
         if (auto r = detail::sync_get(persist_state()); !r) {
-            LOGW("snapshot install: saving the image without {} held blocks failed: {} -- they stay held", taken.size(),
-                 r.error().message());
+            LOGW("snapshot install: saving the image without {} held blocks failed: {} -- freed by a later attempt",
+                 taken.size(), r.error().message());
             std::lock_guard lk{state_mu_};
             std::set< std::pair< homestore::chunk_num_t, homestore::blk_num_t > > kept;
             for (auto const& e : taken) {
-                hold_block_locked(e.replacing, e.owner, e.block, e.listed);
+                if (e.listed)
+                    durable_.held_blocks.push_back(CraftHeldBlock{.replacing = e.replacing,
+                                                                  .owner = e.owner,
+                                                                  .chunk = e.block.chunk_num(),
+                                                                  .blk = e.block.blk_num()});
                 kept.insert({e.block.chunk_num(), e.block.blk_num()});
             }
+            install_delists_ = std::move(taken);
             std::erase_if(frees, [&kept](homestore::blk_id const& b) {
                 return kept.contains(std::pair{b.chunk_num(), b.blk_num()});
             });
-            release_retry_ = true;
         }
     }
     for (auto const& blk : frees) {
@@ -7121,6 +7134,14 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     if (auto r = detail::sync_get(finish_tail_truncation(dropped.slots, "truncate")); !r)
         return std::unexpected(r.error());
     if (!control_only) release_snapshot_frees();
+    {
+        // Held blocks the install took over and still couldn't free: back on the held list, released (out of the image
+        // first) as the frontier, now moving again, allows.
+        std::lock_guard lk{state_mu_};
+        for (auto const& e : std::exchange(install_delists_, {})) {
+            if (held_keys_.insert({e.block.chunk_num(), e.block.blk_num()}).second) deferred_frees_.push_back(e);
+        }
+    }
     int64_t commit, last_append, gate;
     uint64_t term;
     std::vector< intrusive< homestore::repl_req_ctx > > covered; // proposals of the queued entries the snapshot covers
