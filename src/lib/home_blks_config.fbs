@@ -50,7 +50,10 @@ table HomeBlksSettings{
     // been quiet this long too. Set it well above the client's keep_alive interval (ublkpp sends one every 20 s on an
     // idle queue) and the watchdog's (craft_watchdog_timeout_ms). At most 4294967295 (about 49.7 days, the longest quiet
     // a member can report); a longer value counts as that. 0 = off: a session stays until its client logs out or a login
-    // replaces it, and no member stands in.
+    // replaces it, and no member stands in. Rolling upgrade: a member on 6.0.51 or older can't vouch for the client
+    // (its replies read as not reported), so until every member is upgraded, a client the leader can't hear that
+    // reaches only such members is logged out (it re-attaches; no acknowledged write is lost). Set 0 for the upgrade
+    // to avoid that.
     craft_lease_timeout_ms: uint64 = 300000;
 
     // Maximum byte length (in MiB) accepted for a single CRAFT write() or read() call. Requests

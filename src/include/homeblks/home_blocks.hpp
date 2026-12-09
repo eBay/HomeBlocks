@@ -246,7 +246,7 @@ async_status async_unmap(volume_handle const& vol, uint64_t addr, uint64_t len);
 // STALE_TERM, OFFLINE before the group is ready for traffic, device_or_resource_busy while another login runs there
 // (the leader's stand-in's included), timed_out past craft_login_timeout_ms. A login that fails after fencing the
 // members ends with LoginAborted, which re-admits the old session. client_token 0 is the leader's stand-in's (see
-// logout()): a client logs in with any other. See docs/craft/api.md for where this still differs from
+// logout()), and a client's login with it is invalid_argument. See docs/craft/api.md for where this still differs from
 // docs/craft/resync.md §4.6 (HomeBlocks #198).
 [[nodiscard]] async_result< craft::LoginResult > login(volume_handle const& vol, uint64_t client_token);
 

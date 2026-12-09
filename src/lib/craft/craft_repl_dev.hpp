@@ -713,7 +713,7 @@ public:
     // Not abandonable: its caller lets it run to completion (homeblocks::login() does), since a proposal it awaits
     // completes into its frame. Its waits end by themselves or through its deadline, which completes them.
     // client_token 0 is the leader's stand-in's (k_stand_in_token): a session installed with it has no client, so the
-    // lease never ends it (check_lease()).
+    // lease never ends it (check_lease()). A client's login with it is invalid_argument.
     static constexpr uint64_t k_stand_in_token = 0;
     async_result< craft::LoginResult > login(uint64_t client_token) {
         return login_with(client_token, std::make_shared< Canceller >());

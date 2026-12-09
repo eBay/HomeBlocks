@@ -70,7 +70,8 @@ id every follow-on connection presents in HELO (see the wire doc in `craft_clien
 starting per-partition LSN. `lba_size` is the volume block size in bytes — the client aligns every
 addr/len to it and presents the geometry to the filesystem. `capacity` is the volume size in bytes and
 `max_tx` the largest single IO payload, so the device is self-describing over the wire
-(CRAFT-on-HomeBlocks wiki); every member must accept an IO of `max_tx` bytes.
+(CRAFT-on-HomeBlocks wiki); every member must accept an IO of `max_tx` bytes. `client_token` 0 is reserved for
+the leader's stand-in (#11): a login with it fails with `invalid_argument`, on a follower too.
 
 HomeBlocks handler: `CraftReplDev::login()`
 

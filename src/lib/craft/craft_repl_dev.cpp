@@ -1441,6 +1441,13 @@ void CraftReplDev::wake_login_waiters() {
 //     rather than treat the member as down.
 async_result< craft::LoginResult > CraftReplDev::login_with(uint64_t client_token, std::shared_ptr< Canceller > cancel,
                                                             std::optional< uint64_t > stand_in) {
+    // client_token 0 is the stand-in's (k_stand_in_token). A client's session with it would be taken for the
+    // stand-in's: healed, and never logged out by the lease (check_lease()). So a client's login with it is refused
+    // before anything else, on a follower too.
+    if (client_token == k_stand_in_token && !stand_in) {
+        LOGE("login rejected: client_token {} is reserved for the leader's stand-in", client_token);
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
     // A snapshot install drains every op in progress and admits none until it completes (see
     // begin_snapshot_install()).
     auto const admission = admit_op();

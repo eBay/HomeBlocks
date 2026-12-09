@@ -1577,6 +1577,36 @@ TEST_F(CraftLoginTest, LoginInstallsTheNextSession) {
     EXPECT_TRUE(w->value().has_value()) << w->value().error().message();
 }
 
+// client_token 0 is the leader's stand-in's (k_stand_in_token). A client's session with it would be taken for the
+// stand-in's, and the lease would never log it out. So a client's login with it is refused before it polls or proposes
+// anything, on a follower too (no redirect), here with everything set up for the login above to succeed.
+TEST_F(CraftLoginTest, ALoginWithTheStandInsTokenIsRefused) {
+    loop_back_proposals();
+    dev_->seed_lsns(4, {});
+    poller_.replies = {reply(1, 4), reply(2, 3)};
+    poller_.fetched = {holding(1), holding(2)};
+
+    auto const r = do_login(CraftReplDev::k_stand_in_token);
+
+    ASSERT_FALSE(r.has_value());
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::invalid_argument));
+    EXPECT_EQ(poller_.poll_calls, 0);
+    EXPECT_TRUE(proposer_.proposed.empty());
+    EXPECT_EQ(dev_->term(), 0u);
+
+    proposer_.leader = false;
+    auto const on_follower = do_login(CraftReplDev::k_stand_in_token);
+    ASSERT_FALSE(on_follower.has_value());
+    EXPECT_EQ(on_follower.error(), std::make_error_condition(std::errc::invalid_argument));
+
+    // Any other token logs in as before.
+    proposer_.leader = true;
+    auto const ok_login = do_login(/*client_token=*/42);
+    ASSERT_TRUE(ok_login.has_value()) << ok_login.error().message();
+    EXPECT_EQ(ok_login->term, 1u);
+    EXPECT_EQ(dev_->client_token(), 42u);
+}
+
 // The resolve's verdicts ride the login's Sync: a slot no quiesced member holds is Empty.
 TEST_F(CraftLoginTest, LoginCarriesTheResolvedEmpties) {
     loop_back_proposals();

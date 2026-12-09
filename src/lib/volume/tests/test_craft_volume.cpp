@@ -320,6 +320,24 @@ TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
     EXPECT_EQ((*vol)->craft_dev()->term(), 1u);
 }
 
+// client_token 0 is the leader's stand-in's: the public login refuses it, and installs no session.
+TEST_F(CraftVolumeTest, LoginRefusesTheStandInsToken) {
+    auto info = craft_vol_info("craft_vol_login_token_0");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol) << vol.error().message();
+    RemoveAtExit< CraftVolumeTest > const cleanup{id};
+    NoPeers peers;
+    (*vol)->craft_dev()->set_peer_fetcher(&peers);
+
+    auto const r = homeblocks::detail::sync_get(homeblocks::login(*vol, 0 /* client_token */));
+    (*vol)->craft_dev()->set_peer_fetcher(nullptr); // before any assertion can return: `peers` is this frame's
+
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error(), std::make_error_condition(std::errc::invalid_argument));
+    EXPECT_EQ((*vol)->craft_dev()->term(), 0u);
+}
+
 TEST_F(CraftVolumeTest, CreateRetryReturnsTheVolume) {
     auto const info = craft_vol_info("craft_vol_retry");
     auto const id = info.id;
