@@ -746,11 +746,10 @@ private:
 };
 } // namespace
 
-// Until payload transfer lands (resync.md §4.3, "Open: payload transfer"), a responder's fetch_data() returns a data
-// slot's journal record without its bytes. Over HomeStore on both sides, the lagging member refuses such slots: none
-// is journalled, they stay missing, commit_lsn stays below them, and the runner (on an IO reactor, off the apply
-// queue) backs off and retries rather than installing them empty.
-TEST_F(CraftVolumeTest, CatchUpRefusesASlotServedWithoutItsPayload) {
+// Payload transfer (resync.md §4.3): over HomeStore on both sides, a responder serves a data slot's bytes through its
+// own journal record's blocks, and the lagging member's catch-up journals them under the slot's checksums. The slots
+// commit, and read back with the holder's bytes.
+TEST_F(CraftVolumeTest, CatchUpInstallsTheBytesAPeerServes) {
     auto holder_info = craft_vol_info("craft_vol_catch_up_holder");
     auto const holder_id = holder_info.id;
     auto holder = create(std::move(holder_info));
@@ -775,20 +774,17 @@ TEST_F(CraftVolumeTest, CatchUpRefusesASlotServedWithoutItsPayload) {
     PeerDevice peer{(*holder)->craft_dev()};
     (*lagging)->craft_dev()->set_peer_fetcher(&peer);
     commit_sync(*lagging, 2 /* rs_commit_lsn */, 42 /* client_token */, 7 /* term */, 1001 /* raft_lsn */);
-    // A second request is the retry after a pass without progress: the first pass, its installs included, is over.
-    bool const retried = wait_until([&peer] { return peer.range_calls.load() >= 2; });
-    auto const commit_lsn = (*lagging)->craft_dev()->commit_lsn();
+    bool const committed = wait_until([&lagging] { return (*lagging)->craft_dev()->commit_lsn() == 2; });
     auto const missing = (*lagging)->craft_dev()->missing_count();
     // Stopped and joined before `peer`, this frame's, goes, whether or not the wait timed out: a runner still fetching
     // or retrying would use it freed. Reads need no apply.
     auto const stopped = homeblocks::detail::sync_get((*lagging)->craft_dev()->stop_apply());
     (*lagging)->craft_dev()->set_peer_fetcher(nullptr);
-
     ASSERT_TRUE(stopped);
-    ASSERT_TRUE(retried);
-    EXPECT_EQ(commit_lsn, -1);
-    EXPECT_EQ(missing, 3u);
-    EXPECT_FALSE(reads_back(*lagging, hdr, 2 /* read_lsn */, 0 /* dlsn */));
+    ASSERT_TRUE(committed) << "commit_lsn=" << (*lagging)->craft_dev()->commit_lsn();
+    EXPECT_EQ(missing, 0u);
+    for (int64_t dlsn = 0; dlsn < 3; ++dlsn)
+        EXPECT_TRUE(reads_back(*lagging, hdr, 2 /* read_lsn */, dlsn)) << "slot " << dlsn;
 }
 
 // Slots a SyncRSCommitLSN committed to the index read back after a restart, as do those it left in the journal.

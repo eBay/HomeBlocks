@@ -99,6 +99,11 @@ struct JournalSlot {
     std::vector< homestore::csum_t > csums{}; // one per LBA in range; empty for all_zeros
 };
 
+// Whether a fetched slot can be journalled as it is: an Empty or all-zeros slot always; a data slot only with all its
+// bytes, matching its checksums (one per LBA of lba_size). A requester checks every fetched slot this way before
+// journalling it, and the peer transport before accepting a reply, so a donor sending bad bytes isn't picked again.
+bool carries_payload(JournalSlot const& slot, uint32_t lba_size);
+
 // One replica-set member's fetch_data-shaped reply to a pre-resolution broadcast (S5 / SDSTOR-22907).
 // Reuses JournalSlot's existing four-way per-LSN contract (is_empty / present+data / present+zero /
 // omitted-not-held-here) as-is. `member` is the responder, tagged by the transport (the wire carries no
@@ -539,6 +544,13 @@ struct CraftDurableState {
     // request from a leader below it is refused (CraftReplDev::refuse_raft_term()). Persisted, because the entries that
     // carried it may be compacted away once a checkpoint covers them, and a restart must not lower the fence.
     uint64_t raft_term{0};
+    // A superseded block stays allocated until the journal has reclaimed past the slot that replaced it (version 8), so
+    // a peer can be served a journalled slot's bytes through the block in its record. Code from before that freed one
+    // once the durable commit frontier passed: a block of a slot at or below this may already be freed, and is neither
+    // served nor held again after a restart. -1 on a partition that never ran the older code; a v7 or older image
+    // decodes with k_hold_unknown, which recovery replaces with the journal's tail.
+    int64_t hold_superseded_from{-1};
+    static constexpr int64_t k_hold_unknown = std::numeric_limits< int64_t >::max();
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -1121,6 +1133,11 @@ public:
     // Seeds partition watermarks and the missing set directly, bypassing write().
     // Only compiled when _PRERELEASE is defined; never present in production binaries.
     void seed_lsns(int64_t last_append, std::initializer_list< int64_t > missing = {});
+    // Verdicts lsn Empty, as a committed Sync's verdict does, and nothing else.
+    void mark_empty_for_test(int64_t lsn) {
+        std::lock_guard lk{state_mu_};
+        empty_lsns_.insert(lsn);
+    }
     // Seeds commit_lsn, raising last_append_lsn to it and dropping missing slots at or below it, so the state stays
     // reachable (seed_lsns only touches last_append and missing).
     void seed_commit_lsn(int64_t commit);
@@ -1153,6 +1170,21 @@ public:
     async_result< craft::read_result > read_with(int64_t read_lsn, uint64_t addr, uint64_t len, sisl::sg_list dest,
                                                  read_index_fn_t read_fn,
                                                  std::optional< uint64_t > term = std::nullopt);
+
+    // Test seam for the restart's hold_superseded_blocks(), over a fake index.
+    // A coroutine, so read_fn lives in its frame while the scan that uses it runs. Out of line: an inline coroutine is
+    // emitted wherever the header is, and some test binaries don't link this class.
+    async_status hold_superseded_blocks_with(read_index_fn_t read_fn);
+    // The superseded blocks waiting to be freed (deferred_frees_).
+    size_t held_block_count() const {
+        std::lock_guard lk{state_mu_};
+        return deferred_frees_.size();
+    }
+    // The journalled data records whose blocks journal_blocks_ knows.
+    size_t journal_block_record_count() const {
+        std::lock_guard lk{state_mu_};
+        return journal_block_keys_.size();
+    }
 
     // Test-only observability for the watchdog: counts ticks that found the session stale, on any member
     // (counted before the leader check, so it's independent of whether a CraftRaftProposer is wired).
@@ -1700,6 +1732,30 @@ private:
     // Frees blocks an index write superseded: at once without a state store, otherwise once the durable commit frontier
     // reaches replacing_lsn (until then a restart re-applies older slots, which may still need them).
     async_status release_superseded(int64_t replacing_lsn, std::vector< homestore::blk_id > blocks);
+    // Frees the superseded blocks whose replacing slot is under the durable frontier and whose owner's record is under
+    // the persisted journal floor.
+    async_status release_held_blocks();
+    // After a restart, refills journal_blocks_ from the records in (floor, commit_lsn], and puts back on
+    // deferred_frees_ the blocks of those records the index no longer maps: superseded before the restart, owned by
+    // their records. Takes no locks across its index and journal reads.
+    async_status hold_superseded_blocks(read_index_fn_t const* read_fn = nullptr);
+    // Whether a slot's bytes can be served through the block in its record: its blocks are held (not freed and handed
+    // out again) while the slot is live in the journal. Checked again after the read: a free happens only after the
+    // change that makes the slot unservable (reclaim, an Empty verdict, a login's drop), so a read that still finds it
+    // servable read none of a block freed since.
+    bool payload_servable_locked(int64_t lsn, uint64_t term) const;
+    // journal_blocks_: a data record's blocks once it is published (above holding's start), forgotten when its blocks
+    // are freed with it (a drop, an Empty verdict) or once the persisted journal floor passes it.
+    void note_journal_blocks_locked(int64_t lsn, homestore::multi_blk_id const& blkid);
+    void forget_journal_blocks_locked(int64_t lsn);
+    void forget_journal_blocks_upto_locked(int64_t floor);
+    // The dLSN of the journalled record above the floor that names `block`, or -1.
+    int64_t journal_owner_locked(homestore::blk_id const& block) const;
+    // undurable_owners_: drops those whose replacing slot the persisted frontier has passed.
+    void prune_undurable_owners_locked();
+    // Reads a data slot's bytes into slot.data / slot.owned_data, if payload_servable_locked() holds before and after.
+    // Leaves the slot without them otherwise, or on a read error.
+    sisl::async::task< void > fill_payload(JournalSlot& slot);
     // For slot lsn applied again after a restart: removes from blocks the ones a replay-window slot at or above lsn
     // owns (replay_blocks_), which the index still needs. Takes state_mu_.
     void keep_replay_owned(int64_t lsn, std::vector< homestore::blk_id >& blocks);
@@ -1722,7 +1778,7 @@ private:
     // expire_overdue(), which catches a floor writes and reads raised; one runner at a time. Never without a state
     // store (the journal is then the only copy), nor once the partition faulted.
     int64_t reclaim_floor_locked() const;
-    void request_reclaim();
+    void request_reclaim(bool release = false);
     // Raises all_committed_lsn, the reclaim floor's input, to a client's value: never lowers it, so a stale or
     // reordered message can't. -1 means unset and any other negative value is malformed: both are ignored. Nothing
     // bounds a value that is too large here: the floor takes the min with the persisted durable commit frontier. Under
@@ -2094,9 +2150,37 @@ private:
     // by the overlay rebuild at a restart and dropped once commit_lsn passes replay_upto_. Guarded by state_mu_.
     std::map< std::pair< homestore::chunk_num_t, homestore::blk_num_t >, std::pair< homestore::blk_count_t, int64_t > >
         replay_blocks_;
-    // Blocks an index write superseded, each with the slot that replaced it, until the durable commit frontier reaches
-    // that slot. Lost on a crash: a bounded leak. Guarded by state_mu_.
-    std::vector< std::pair< int64_t, homestore::blk_id > > deferred_frees_;
+    // Blocks an index write superseded, each with the slot that replaced it, until the journal has reclaimed past that
+    // slot (release_held_blocks()). Rebuilt after a restart (hold_superseded_blocks()). Guarded by state_mu_.
+    // A superseded block, held until both the slot that replaced it is under the durable frontier and the record of the
+    // slot that wrote it (owner) is under the persisted journal floor (release_held_blocks()). owner is -1 when no
+    // journalled record above the floor names the block: it was reclaimed already (an overwrite of cold data), or
+    // journalled before holding started.
+    struct HeldBlock {
+        int64_t replacing{-1};
+        int64_t owner{-1};
+        homestore::blk_id block{};
+    };
+    std::vector< HeldBlock > deferred_frees_;
+    // The blocks each journalled data record above the persisted journal floor names, by (chunk, first block) ->
+    // (block count, its dLSN), and each such record's keys: so a block an index write supersedes is known to be that
+    // record's (journal_owner_locked()). Derived from the journal and rebuilt from it at a restart (rebuild_overlay(),
+    // hold_superseded_blocks()); kept with a state store only. Guarded by state_mu_.
+    std::map< std::pair< homestore::chunk_num_t, homestore::blk_num_t >, std::pair< homestore::blk_count_t, int64_t > >
+        journal_blocks_;
+    std::map< int64_t, std::vector< std::pair< homestore::chunk_num_t, homestore::blk_num_t > > > journal_block_keys_;
+    // The owners of held blocks whose replacing slot is above the persisted frontier, by replacing slot, and the same
+    // owners sorted: the reclaim stays below them (reclaim_floor_locked()). Until the frontier passes the replacing
+    // slot, a restart may find the index already flushed past it, so replaying it supersedes nothing: the owner's
+    // record is then the block's only way back. Guarded by state_mu_.
+    std::multimap< int64_t, int64_t > undurable_owners_;
+    std::multiset< int64_t > undurable_owner_lsns_;
+    // The journal floor as last persisted in the image (journal_floor): superseded blocks are freed only below it,
+    // as the log store's own truncation can come back after a crash. Guarded by state_mu_.
+    int64_t persisted_reclaim_floor_{-1};
+    // Holding turned off (a journal that can't reclaim, hold_superseded_from unknown) is in a persisted image: the
+    // blocks records name can go at the frontier. Guarded by state_mu_.
+    bool hold_off_durable_{false};
     std::atomic< uint64_t > blocks_freed_epoch_{0};
 
     // ── snapshot install ──
