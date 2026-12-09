@@ -3505,6 +3505,31 @@ TEST_F(CraftRaftEntriesTest, ABlockHeldWithoutARecordComesBackAfterARestart) {
     EXPECT_EQ(dev_->held_block_count(), 0u);
 }
 
+// A save of the image without a released block that fails puts the block back, held and listed; the next successful
+// save releases it again, though neither the frontier nor the floor has moved since.
+TEST_F(CraftRaftEntriesTest, AReleaseWhoseSaveFailedIsRetriedByTheNextSave) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1}, /*zeros=*/true);
+    dev_->seed_lsns(1, {});
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    trigger_.flushed = false;
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(0, replace_on_write, replace_on_delete)).has_value());
+    ASSERT_EQ(dev_->durable_state().held_blocks.size(), 1u);
+
+    store->fail_if = [](CraftDurableState const& s) { return s.held_blocks.empty(); }; // the release's save fails
+    trigger_.flushed = true;
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, replace_on_write, replace_on_delete)).has_value());
+    EXPECT_EQ(journal_->free_data_calls, 0);
+    EXPECT_EQ(dev_->held_block_count(), 2u) << "put back";
+
+    store->fail_if = nullptr;
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->save_state()).has_value()); // a checkpoint's save, say
+    EXPECT_EQ(journal_->free_data_calls, 2);
+    EXPECT_EQ(dev_->held_block_count(), 0u);
+    EXPECT_TRUE(store->saved->held_blocks.empty());
+}
+
 // Without a store nothing is applied again after a restart, so superseded blocks are freed at once, as before S8.
 TEST_F(CraftRaftEntriesTest, SupersededBlocksAreFreedAtOnceWithoutAStore) {
     journal_->slots = page_slots({0}, /*zeros=*/true);
@@ -4426,6 +4451,33 @@ TEST_F(CraftRaftEntriesTest, ARestartHoldsAgainTheBlocksTheIndexNoLongerMaps) {
     journal_->freed.clear();
     ASSERT_TRUE(keep_alive_with(*dev_, 2).has_value());
     EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{102}));
+}
+
+// A block superseded while a reclaim is already dropping its owner's record is listed in the image (that record won't
+// bring it back after a crash), but its owner still bounds its free: if that reclaim fails, the record is servable
+// again, and the block must still be its own.
+TEST_F(CraftRaftEntriesTest, ABlockSupersededDuringItsOwnersReclaimWaitsForTheReclaimToStick) {
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = 0;
+    restart(image, lba0_slots({0, 1})); // slot 1 overwrites slot 0's LBA
+    MapIndex index;
+    index.mapped[0] = homestore::blk_id{100, 1, 0}; // slot 0's
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+
+    journal_->hold_reclaim = true;
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value()); // its reclaim to slot 0 waits at the gate
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, index.writes(), index.deletes())).has_value());
+    EXPECT_EQ(dev_->durable_state().held_blocks,
+              (std::vector< CraftHeldBlock >{{.replacing = 1, .owner = 0, .chunk = 0, .blk = 100}}));
+
+    journal_->fail_reclaim = true;
+    journal_->reclaim_gate.complete(true); // the reclaim fails: slot 0's record stays, servable
+    EXPECT_EQ(dev_->reclaimed_upto(), -1);
+    EXPECT_TRUE(journal_->freed.empty()) << "freed under a record that is still served";
+    EXPECT_EQ(dev_->held_block_count(), 1u);
 }
 
 // The reclaim doesn't pass the record of a held block whose replacing slot isn't durable yet: a restart may find the

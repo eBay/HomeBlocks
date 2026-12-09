@@ -2424,13 +2424,17 @@ async_status CraftReplDev::release_held_blocks() {
         });
         released.assign(keep, deferred_frees_.end());
         deferred_frees_.erase(keep, deferred_frees_.end());
+        // The listed ones leave the image in one pass.
+        std::set< std::pair< homestore::chunk_num_t, homestore::blk_num_t > > delisted;
         for (auto const& e : released) {
             held_keys_.erase({e.block.chunk_num(), e.block.blk_num()});
-            if (e.owner >= 0) continue;
-            auto const n = std::erase_if(durable_.held_blocks, [&e](CraftHeldBlock const& h) {
-                return h.chunk == e.block.chunk_num() && h.blk == e.block.blk_num();
+            if (e.listed) delisted.insert({e.block.chunk_num(), e.block.blk_num()});
+        }
+        if (!delisted.empty()) {
+            std::erase_if(durable_.held_blocks, [&delisted](CraftHeldBlock const& h) {
+                return delisted.contains(std::pair{h.chunk, h.blk});
             });
-            unsaved = unsaved || n > 0;
+            unsaved = true;
         }
     }
     // Out of the image before they are freed: an image that still held one, restored after a crash, would free it again
@@ -2439,18 +2443,19 @@ async_status CraftReplDev::release_held_blocks() {
         if (auto r = co_await persist_state(); !r) {
             LOGE("saving the image without {} released blocks failed: {} -- held until the next save", released.size(),
                  r.error().message());
-            std::vector< homestore::blk_id > owned;
+            std::vector< homestore::blk_id > unlisted_frees;
             {
                 std::lock_guard lk{state_mu_};
                 for (auto const& e : released) {
-                    if (e.owner >= 0) {
-                        owned.push_back(e.block); // never in the image: freed as usual
+                    if (!e.listed) {
+                        unlisted_frees.push_back(e.block); // never in the image: freed as usual
                     } else {
-                        hold_block_locked(e.replacing, e.owner, e.block);
+                        hold_block_locked(e.replacing, e.owner, e.block, /*listed=*/true);
                     }
                 }
+                release_retry_ = true; // run_persist() releases them once a save succeeds
             }
-            co_return co_await free_blocks(frontier, std::move(owned));
+            co_return co_await free_blocks(frontier, std::move(unlisted_frees));
         }
     }
     std::vector< homestore::blk_id > releasable;
@@ -2493,10 +2498,12 @@ async_status CraftReplDev::release_superseded(int64_t replacing_lsn, std::vector
     if (state_store_) {
         std::lock_guard lk{state_mu_};
         for (auto const& b : blocks) {
-            auto owner = journal_owner_locked(b);
-            // A record a reclaim already running is dropping is no way back after a crash: held as one with none.
-            if (owner >= 0 && owner <= std::max(reclaimed_upto_, reclaim_target_)) owner = -1;
-            hold_block_locked(replacing_lsn, owner, b);
+            auto const owner = journal_owner_locked(b);
+            // Listed in the image when no record is sure to bring it back after a crash: none names it, or the record
+            // that does is one a reclaim already running is dropping. The owner still bounds the free: a reclaim that
+            // fails leaves the record servable.
+            bool const listed = owner < 0 || owner <= std::max(reclaimed_upto_, reclaim_target_);
+            hold_block_locked(replacing_lsn, owner, b, listed);
         }
         co_return ok();
     }
@@ -2530,13 +2537,13 @@ void CraftReplDev::forget_journal_blocks_upto_locked(int64_t floor) {
         forget_journal_blocks_locked(journal_block_keys_.begin()->first);
 }
 
-void CraftReplDev::hold_block_locked(int64_t replacing, int64_t owner, homestore::blk_id const& block) {
+void CraftReplDev::hold_block_locked(int64_t replacing, int64_t owner, homestore::blk_id const& block, bool listed) {
     if (!held_keys_.insert({block.chunk_num(), block.blk_num()}).second) return; // held already
-    deferred_frees_.push_back({.replacing = replacing, .owner = owner, .block = block});
-    if (owner < 0) {
-        // Nothing else finds it after a crash: saved with the next image, kept there until it is freed.
+    deferred_frees_.push_back({.replacing = replacing, .owner = owner, .block = block, .listed = listed});
+    if (listed) {
+        // Nothing else is sure to find it after a crash: saved with the next image, kept there until it is freed.
         durable_.held_blocks.push_back(
-            CraftHeldBlock{.replacing = replacing, .chunk = block.chunk_num(), .blk = block.blk_num()});
+            CraftHeldBlock{.replacing = replacing, .owner = owner, .chunk = block.chunk_num(), .blk = block.blk_num()});
     } else if (replacing > persisted_durable_commit_) {
         undurable_owners_.emplace(replacing, owner);
         undurable_owner_lsns_.insert(owner);
@@ -3958,7 +3965,7 @@ async_status CraftReplDev::hold_superseded_blocks(read_index_fn_t const* read_fn
         held += superseded.size();
         std::lock_guard lk{state_mu_};
         for (auto const& b : superseded)
-            hold_block_locked(replacing, lsn, b);
+            hold_block_locked(replacing, lsn, b, /*listed=*/false);
     }
     if (held > 0) LOGI("restart: {} superseded blocks of slots in [{}, {}] held again", held, lo, hi);
     co_return ok();
@@ -5007,6 +5014,7 @@ struct DurableHeader : DurableHeaderV8 {
 };
 struct HeldRecord {
     int64_t replacing;
+    int64_t owner;
     uint32_t chunk;
     uint32_t blk;
 };
@@ -5017,7 +5025,7 @@ static_assert(sizeof(DurableHeaderV6) == sizeof(DurableHeaderV5) + 5 * sizeof(in
 static_assert(sizeof(DurableHeaderV7) == sizeof(DurableHeaderV6) + sizeof(uint64_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV8) == sizeof(DurableHeaderV7) + sizeof(int64_t), "the image header is packed");
 static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV8) + sizeof(uint32_t), "the image header is packed");
-static_assert(sizeof(HeldRecord) == 16, "the image's held records are packed");
+static_assert(sizeof(HeldRecord) == 24, "the image's held records are packed");
 struct PinRecord {
     int64_t raft_idx;
     uint32_t digest;
@@ -5125,7 +5133,7 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
         off += sizeof(lsn);
     }
     for (auto const& b : s.held_blocks) {
-        HeldRecord const r{.replacing = b.replacing, .chunk = b.chunk, .blk = b.blk};
+        HeldRecord const r{.replacing = b.replacing, .owner = b.owner, .chunk = b.chunk, .blk = b.blk};
         std::memcpy(out.data() + off, &r, sizeof(r));
         off += sizeof(r);
     }
@@ -5262,7 +5270,9 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         std::memcpy(&r, buf + off, sizeof(r));
         off += sizeof(r);
         if (r.chunk > std::numeric_limits< homestore::chunk_num_t >::max()) return std::nullopt;
+        if (r.owner < -1 || r.owner >= r.replacing) return std::nullopt; // the owner wrote it before it was superseded
         s.held_blocks.push_back(CraftHeldBlock{.replacing = r.replacing,
+                                               .owner = r.owner,
                                                .chunk = static_cast< homestore::chunk_num_t >(r.chunk),
                                                .blk = static_cast< homestore::blk_num_t >(r.blk)});
     }
@@ -5466,6 +5476,8 @@ async_status CraftReplDev::run_persist() {
                 hold_off_durable_ = true;
                 floor_persisted = true;
             }
+            // A release whose save failed: released again now, though neither bound may have moved.
+            if (std::exchange(release_retry_, false)) floor_persisted = true;
         }
         round->complete(static_cast< bool >(r)); // never under state_mu_: resumes the round's callers
         if (frontier_persisted || floor_persisted) request_reclaim(/*release=*/floor_persisted);
@@ -5526,7 +5538,7 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         for (auto const& h : d.held_blocks) {
             homestore::blk_id const b{h.blk, 1, h.chunk};
             if (held_keys_.insert({h.chunk, h.blk}).second)
-                deferred_frees_.push_back({.replacing = h.replacing, .owner = -1, .block = b});
+                deferred_frees_.push_back({.replacing = h.replacing, .owner = h.owner, .block = b, .listed = true});
         }
         persisted_durable_commit_ = d.durable_commit_lsn;
         read_gate_ = d.read_gate;
@@ -7004,6 +7016,16 @@ void CraftReplDev::release_snapshot_frees() {
     {
         std::lock_guard lk{state_mu_};
         frees.swap(snapshot_frees_);
+        // A block the held list has is its to free: one restored from an image saved ahead of the index can still be
+        // mapped when the install replaces that mapping, and freed here too, it would be freed twice.
+        std::vector< homestore::blk_id > own;
+        for (auto const& blk : frees) {
+            for (homestore::blk_count_t i = 0; i < blk.blk_count(); ++i) {
+                auto const n = static_cast< homestore::blk_num_t >(blk.blk_num() + i);
+                if (!held_keys_.contains(std::pair{blk.chunk_num(), n})) own.emplace_back(n, 1, blk.chunk_num());
+            }
+        }
+        frees = std::move(own);
     }
     for (auto const& blk : frees) {
         homestore::multi_blk_id const m{blk.blk_num(), blk.blk_count(), blk.chunk_num()};

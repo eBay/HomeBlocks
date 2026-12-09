@@ -500,11 +500,13 @@ struct CraftRetainPin {
     bool operator==(CraftRetainPin const&) const = default;
 };
 
-// A superseded block held while no journalled record names it (CraftDurableState::held_blocks, version 9): an
-// overwrite of cold data, or one racing the reclaim of its owner's record. Nothing else would find it after a crash
-// once the index is flushed past the slot that replaced it, so it is saved with the image until it is freed.
+// A superseded block held while no journalled record is sure to name it after a crash (CraftDurableState::held_blocks,
+// version 9): an overwrite of cold data (no owner), or one racing the reclaim of its owner's record. Nothing else would
+// find it once the index is flushed past the slot that replaced it, so it is saved with the image until it is freed.
+// The owner is kept: the block goes only once that record is under the persisted floor, a reclaim that fails included.
 struct CraftHeldBlock {
     int64_t replacing{-1}; // the slot whose index write superseded it
+    int64_t owner{-1};     // the slot that wrote it, if its record was still in the journal (being reclaimed); else -1
     homestore::chunk_num_t chunk{0};
     homestore::blk_num_t blk{0};
     bool operator==(CraftHeldBlock const&) const = default;
@@ -1766,8 +1768,8 @@ private:
     int64_t journal_owner_locked(homestore::blk_id const& block) const;
     // undurable_owners_: drops those whose replacing slot the persisted frontier has passed.
     void prune_undurable_owners_locked();
-    // Puts a superseded block on deferred_frees_, once: with no owner, also on the image's held_blocks.
-    void hold_block_locked(int64_t replacing, int64_t owner, homestore::blk_id const& block);
+    // Puts a superseded block on deferred_frees_, once; listed, also on the image's held_blocks.
+    void hold_block_locked(int64_t replacing, int64_t owner, homestore::blk_id const& block, bool listed);
     // Reads a data slot's bytes into slot.data / slot.owned_data, if payload_servable_locked() holds before and after.
     // Leaves the slot without them otherwise, or on a read error.
     sisl::async::task< void > fill_payload(JournalSlot& slot);
@@ -2175,11 +2177,15 @@ private:
         int64_t replacing{-1};
         int64_t owner{-1};
         homestore::blk_id block{};
+        bool listed{false}; // in durable_.held_blocks: out of it, saved, before the block is freed
     };
     std::vector< HeldBlock > deferred_frees_;
     // The blocks on deferred_frees_, so a block is held once: a restart can find one again through the image, its
     // record and the replay. Guarded by state_mu_.
     std::set< std::pair< homestore::chunk_num_t, homestore::blk_num_t > > held_keys_;
+    // A release whose save failed put its listed blocks back: the next successful save releases them again, frontier
+    // and floor moved or not. Guarded by state_mu_.
+    bool release_retry_{false};
     // The blocks each journalled data record above the persisted journal floor names, by (chunk, first block) ->
     // (block count, its dLSN), and each such record's keys: so a block an index write supersedes is known to be that
     // record's (journal_owner_locked()). Derived from the journal and rebuilt from it at a restart (rebuild_overlay(),
