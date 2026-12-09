@@ -237,11 +237,45 @@ keep_alive, Resolve) fails with `craft_error::STALE_TERM`, and the watchdog runs
 - `craft_error::NOT_LEADER` on a follower; `std::errc::device_or_resource_busy` while a login runs on the leader,
   including one that started while the logout waited for a round, because that login replaces the session the logout
   names (retry).
-- No final `SyncRSCommitLSN`: settling a detached volume is the leader stand-in's (S10), which a committed logout
-  authorizes. Lease expiry (a logout the watchdog proposes) is S10 too.
+- No final `SyncRSCommitLSN`: settling a detached volume is the leader stand-in's, which a committed logout
+  authorizes (see "Detached operation" below, with lease expiry).
 - A logout whose proposal timed out may still have committed. Retrying it with the same term then returns
   `craft_error::STALE_TERM`, because the session is already ended: the caller should take that as "logged out". Only a
   duplicate `InternalLogout` entry for the same term (a forwarded or re-proposed one) is idempotent at commit.
+
+---
+
+### Detached operation (lease and stand-in)
+
+Not a call: what the RAFT leader does for a session whose client has gone ([resync.md](resync.md) §4.10, Case 9, in
+#198), while `craft_lease_timeout_ms` is set. Off by default (0). HomeBlocks' 1 s timer checks, on the leader only:
+
+| The session | Quiet for the lease | The leader |
+|---|---|---|
+| a client's | yes | logs it out (the `InternalLogout` its `logout` would propose), then stands in at once |
+| logged out (by its client or by the lease) | yes | stands in |
+| the stand-in's | either | heals it, once a lease |
+| anything else | | nothing |
+
+- **Quiet**: no term-valid write, read, `keep_alive`, Resolve, `login` or `logout` from the client has reached this leader for
+  `craft_lease_timeout_ms`. The lease also starts again when a member becomes the leader (or starts), so a new leader
+  gives the client a whole lease.
+- **The stand-in** is a login with no client, `client_token` 0, through the client login's steps: the poll fences the
+  members, the resolution fills or verdicts `Empty` every slot up to the highest any member holds, and the
+  `SyncRSCommitLSN` and `InternalLogin` commit it. So every member converges to one watermark with no client attached.
+  After a client's own logout it waits for a lease, so a client that logs out to move logs in again first.
+- **Healing**: a member's catch-up gives up after 10 failed passes and starts again only on a `SyncRSCommitLSN`, which no
+  client sends now. While a member in the stand-in's session is behind its watermark, the leader proposes the watermark
+  again, once a lease.
+- **Yielding**: a client's login replaces the stand-in's session as it would any other. A login that finds the
+  stand-in's running is `std::errc::device_or_resource_busy` (retry), and a stand-in that finds a client's session in
+  place stops. `client_token` 0 is the stand-in's: a session with it is healed, never logged out by the lease.
+- **Leader-only**, which is why it's off by default: the lease is this leader's view, so a client that still reaches the
+  other members but not the leader is logged out too, and gets `craft_error::STALE_TERM` until it logs in again.
+  Asking the members for the client's last contact (a peer-wire change, craft_client) would close that; not done.
+- A step that fails (no quorum, say) is tried again a lease later. `stop()` cancels a step in progress and waits for
+  it.
+
 ---
 
 ### `keep_alive`

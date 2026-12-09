@@ -265,6 +265,9 @@ without losing durability or read-safety. See the CRAFT Design wiki page for the
 - Promotion (learner -> voter) gated by CRAFT's `commit_lsn ≥ startLSN` (carried in the keep_alive response), interposed on `complete_replace_member`.
 - No removal fence: the live tail across removal is covered by broadcast + at-least-one-surviving-holder + server-side resync; tail loss requires a dual failure (see the wiki's Reconfiguration live-tail note).
 - Detached recovery: a committed logout / lease record lets the RAFT leader self-elect to drive resync while no client is attached; it yields on the next committed `InternalLogin`.
+  **Status:** done (Case 9, `CraftReplDev::check_lease()`), behind `craft_lease_timeout_ms` (off by default): the lease
+  is the leader's own, and the stand-in is a login with `client_token` 0 that heals members whose catch-up stopped. See
+  [api.md](api.md), "Detached operation".
 - Term-bump / re-login on `HS_CTRL_COMPLETE_REPLACE` so an attached client refreshes its member set.
 - Integration test (in-process, multiple `HomeBlkDisk` instances): replace a member, verify catch-up + promotion, no data loss, reads stay safe.
 

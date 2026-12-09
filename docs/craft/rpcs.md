@@ -385,12 +385,13 @@ RAFT entry payload: { version, client_token, term }   (CraftEntryType::InternalL
 ```
 
 Records logout or lease expiry: proposed by the leader on an explicit **Logout** (#6), or once the
-watchdog lease has lapsed (S10). At commit, in log order, each replica marks "no active client" and clears
+client has been quiet for `craft_lease_timeout_ms` ([api.md](api.md), "Detached operation"). At commit, in log
+order, each replica marks "no active client" and clears
 `client_token`, so IO from the old client fails with `STALE_TERM`. The `term` is kept, because terms only increase
 (the next login takes a higher one). One for a session a committed login already replaced is rejected
 (`STALE_TERM`). A committed logout is what
-authorizes the leader to act as the stand-in client for detached recovery; it yields on the next
-committed `InternalLogin`.
+authorizes the leader to act as the stand-in client for detached recovery: a login with `client_token` 0, once
+the session has been quiet for the lease. It yields to the next client's login, which replaces its session.
 
 ---
 

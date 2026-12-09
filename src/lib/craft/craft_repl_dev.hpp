@@ -692,7 +692,12 @@ public:
     // docs/craft/resync.md §4.6, and where it still differs (no pre-sync phase), is listed at its definition.
     // Not abandonable: its caller lets it run to completion (homeblocks::login() does), since a proposal it awaits
     // completes into its frame. Its waits end by themselves or through its deadline, which completes them.
-    async_result< craft::LoginResult > login(uint64_t client_token);
+    // client_token 0 is the leader's stand-in's (k_stand_in_token): a session installed with it has no client, so the
+    // lease never ends it (check_lease()).
+    static constexpr uint64_t k_stand_in_token = 0;
+    async_result< craft::LoginResult > login(uint64_t client_token) {
+        return login_with(client_token, std::make_shared< Canceller >());
+    }
 
     // Explicit end of session. Term-fenced (hdr.term must be the current, not logged-out session, else STALE_TERM).
     // The leader proposes InternalLogout, which at commit marks "no active client" on every member and clears the
@@ -927,9 +932,9 @@ public:
     // HomeBlocks' timer, every second: a login past craft_login_timeout_ms has its waits ended, the proposals
     // (CraftRaftProposer::expire_overdue()) and the journal writes
     // (CraftJournalBackend::expire_overdue()) past their deadline fail, and a checkpoint trigger that didn't checkpoint
-    // is tried again (retry_checkpoint()), the journal is reclaimed up to a floor that moved (request_reclaim()), and a
-    // catch-up whose backoff has passed runs again (retry_catch_up()): none of these three once the partition faulted
-    // (see faulted_).
+    // is tried again (retry_checkpoint()), the journal is reclaimed up to a floor that moved (request_reclaim()), a
+    // catch-up whose backoff has passed runs again (retry_catch_up()), and the leader takes the next step for a session
+    // its client has gone from (check_lease()): none of these four once the partition faulted (see faulted_).
     void expire_overdue() {
         auto const now = std::chrono::steady_clock::now();
         expire_login_deadline(now);
@@ -940,6 +945,7 @@ public:
         retry_checkpoint();
         request_reclaim(); // up to a floor writes and reads raised
         retry_catch_up(now);
+        check_lease(now);
     }
     // Ends the proposals in flight (timed_out: they may still commit) and fails every later one, as stop() does. A
     // shutdown calls it before it waits for the requests in flight: one waiting on a proposal without a deadline
@@ -1199,7 +1205,6 @@ public:
     // The watermark mutex, so a test that isn't a friend can hold it the way a login does.
     AsyncMutex& watermark_mutex() { return watermark_mu_; }
 
-    // Ends the unfinished-login cleanup's backoff, as if it had passed: the timer's next call retries at once.
     // A committed InternalLogout ended the applied session (logged_out_term_).
     bool logged_out() const {
         std::lock_guard lk{state_mu_};
@@ -1209,9 +1214,25 @@ public:
         std::lock_guard lk{state_mu_};
         return logged_out_term_;
     }
+    // Ends the unfinished-login cleanup's backoff, as if it had passed: the timer's next call retries at once.
     void end_unfinished_login_backoff() {
         std::lock_guard lk{state_mu_};
         unfinished_login_retry_at_ = {};
+    }
+
+    // The lease (check_lease()) as if `by` more had passed: since the client's last op, since this member became the
+    // leader, and of a detached step's backoff.
+    void age_lease(std::chrono::nanoseconds by) {
+        auto const ticks = std::chrono::duration_cast< std::chrono::steady_clock::duration >(by).count();
+        lease_contact_ns_.fetch_sub(ticks, std::memory_order_relaxed);
+        leader_since_ns_.fetch_sub(ticks, std::memory_order_relaxed);
+        std::lock_guard lk{state_mu_};
+        detached_retry_at_ns_ -= ticks;
+    }
+    // A detached step (check_lease()) is running.
+    bool detached_running() const {
+        std::lock_guard lk{state_mu_};
+        return detached_running_;
     }
 
     // The commit mutex, so a test can hold a Sync's apply in its commit advance (advance_commit_for_sync()).
@@ -1468,9 +1489,11 @@ private:
     // this member knows that login fenced members. Any other abort is the leader's alone (propose_entry()).
     async_status propose_login_aborted(AsyncMutex::Lock const& lock, uint64_t client_token, uint64_t session_term,
                                        uint64_t aborted_term, bool own = false);
-    // login()'s steps, once it is the one login running here; `cancel` is its deadline's.
+    // login()'s steps, once it is the one login running here; `cancel` is its deadline's. A stand-in replaces only a
+    // session that is logged out (STALE_TERM otherwise): a client that logged in meanwhile keeps its session.
     async_result< craft::LoginResult > run_login(uint64_t client_token, Canceller& cancel,
-                                                 std::optional< std::chrono::steady_clock::time_point > deadline);
+                                                 std::optional< std::chrono::steady_clock::time_point > deadline,
+                                                 bool stand_in = false);
     // on_become_leader()'s work: once this member can serve and is caught up, polls every member without fencing and
     // proposes LoginAborted for the highest fence above its session, unless a login of its own is running.
     // `cancel` is stop()'s: it ends the waits.
@@ -1881,6 +1904,37 @@ private:
     // SEGFAULT under the previous design).
     void on_watchdog_tick();
 
+    // ── detached operation (docs/craft/resync.md 4.10, Case 9) ──
+    // login(), with the canceller that ends its waits at its deadline (the stand-in's, stop() cancels too), and whether
+    // it is the stand-in's (run_login()).
+    async_result< craft::LoginResult > login_with(uint64_t client_token, std::shared_ptr< Canceller > cancel,
+                                                  bool stand_in = false);
+    // The leader's next step for a session whose client has gone, from HomeBlocks' timer (expire_overdue()), while
+    // craft_lease_timeout_ms is set. One runs at a time (detached_running_):
+    //   logout:   the client has been quiet for the lease: InternalLogout (lease_logout()), then the stand-in.
+    //   stand_in: a logged-out session, quiet for the lease: a login with no client (stand_in()).
+    //   heal:     the stand-in's session: re-propose its watermark while a member is behind it (heal_detached()).
+    // A heal, or a step that failed, isn't followed by another for a lease.
+    enum class DetachedStep { logout, stand_in, heal };
+    void check_lease(std::chrono::steady_clock::time_point now);
+    async_status run_detached_step(DetachedStep step, uint64_t term, int64_t lease_ns,
+                                   std::shared_ptr< Canceller > cancel);
+    async_status lease_logout(uint64_t term, int64_t lease_ns, Canceller& cancel);
+    async_status stand_in(std::shared_ptr< Canceller > cancel);
+    async_status heal_detached(uint64_t term);
+    // Proposes InternalLogout for the session at term (logout(), lease_logout()).
+    async_status propose_logout(AsyncMutex::Lock const& lock, uint64_t client_token, uint64_t term);
+    // The client's term-valid op (write, read, keep_alive, Resolve, login, logout): the lease starts again.
+    void note_client_contact() {
+        lease_contact_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+    }
+    // When the lease started: the client's last term-valid op, or when this member started or became the leader,
+    // whichever is later, so a new leader gives the client a whole lease.
+    int64_t lease_start_ns() const {
+        return std::max(lease_contact_ns_.load(std::memory_order_relaxed),
+                        leader_since_ns_.load(std::memory_order_relaxed));
+    }
+
     // Queues again, in log order, the entries an image held as committed but not applied (those above its
     // last_applied_raft_idx); the log replay skips them from then on. See the .cpp for what applying them again leaves
     // out.
@@ -1998,6 +2052,17 @@ private:
     shared< sisl::async::value_awaitable< bool > > unfinished_login_idle_;
     std::chrono::steady_clock::time_point unfinished_login_retry_at_{};
     std::shared_ptr< Canceller > unfinished_login_cancel_; // the running cleanup's; stop() cancels it
+    // Guarded by state_mu_, as the cleanup's are: a detached step (check_lease()) is running, with its canceller, which
+    // stop() cancels before it waits for the step (detached_idle_). No step starts before detached_retry_at_ns_.
+    bool detached_running_{false};
+    bool detached_stopped_{false};
+    shared< sisl::async::value_awaitable< bool > > detached_idle_;
+    std::shared_ptr< Canceller > detached_cancel_;
+    int64_t detached_retry_at_ns_{0};
+    // The lease's clock (lease_start_ns()): the client's last term-valid op, and when this member started or last
+    // became the leader. steady_clock ticks, as last_contact_ns_'s.
+    std::atomic< int64_t > lease_contact_ns_{0};
+    std::atomic< int64_t > leader_since_ns_{std::chrono::steady_clock::now().time_since_epoch().count()};
     // Guarded by state_mu_: the terms of logins this member led whose LoginAborted didn't commit. Retried by the
     // cleanup even once this member no longer leads (propose() forwards it), because an old leader's poll still in
     // flight can fence a member after a new leader's cleanup looked, and only this abort (or a later login) ends it.

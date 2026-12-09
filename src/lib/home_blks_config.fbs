@@ -40,6 +40,17 @@ table HomeBlksSettings{
     // 0 = watchdog disabled.
     craft_watchdog_timeout_ms: uint64 = 30000;
 
+    // CRAFT detached operation (docs/craft/resync.md 4.10, Case 9; docs/craft/api.md): the RAFT leader logs a session
+    // out once it has heard nothing from its client (no term-valid write, read, keep_alive, Resolve, login or logout) for this
+    // many milliseconds, and then stands in for the client: a login with no client (token 0), which converges every
+    // member as a client's login does. Until a client logs in again, it proposes that login's watermark again once per
+    // lease while a member is behind it, so the member's catch-up runs again. A session its client logged out of is
+    // stood in for once it has been quiet this long too. Set it well above the client's keep_alive interval (ublkpp
+    // sends one every 20 s on an idle queue). 0 = off: a session stays until its client logs out or a login replaces
+    // it, and no member stands in. Off by default: the lease is the leader's own, so a client that still reaches the
+    // other members but not the leader is logged out, and must log in again.
+    craft_lease_timeout_ms: uint64 = 0;
+
     // Maximum byte length (in MiB) accepted for a single CRAFT write() or read() call. Requests
     // larger than this are rejected with invalid_argument -- both paths are reachable from the
     // client wire, so an unbounded len would allow a malformed frame to drive an unbounded index
