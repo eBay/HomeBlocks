@@ -145,6 +145,7 @@ public:
     std::optional< CraftDurableState > saved;
     int persist_calls{0};
     bool fail_persist{false};
+    std::function< bool(CraftDurableState const&) > fail_if; // fails the persist of an image it matches
     bool fail_load{false};
     bool hold{false};
     sisl::async::value_awaitable< bool > gate;
@@ -170,7 +171,7 @@ public:
         ++persist_calls;
         bool const through = std::exchange(write_through_fault, false) && !fail_persist && !faulted;
         if (std::exchange(hold, false)) co_await gate;
-        if (!through && (fail_persist || faulted))
+        if (!through && (fail_persist || faulted || (fail_if && fail_if(s))))
             co_return std::unexpected(std::make_error_condition(std::errc::io_error));
         saved = s;
         co_return ok();

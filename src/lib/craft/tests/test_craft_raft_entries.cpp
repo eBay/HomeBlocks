@@ -2741,14 +2741,15 @@ struct MapIndex {
     }
 };
 
-// An index that applies nothing and replaces block 7 at every LBA it unmaps or remaps.
+// An index that applies nothing and replaces block 7 + LBA at every LBA it unmaps or remaps (a block is superseded
+// once).
 status replace_on_write(lba_t, lba_t, std::unordered_map< lba_t, BlockInfo >& info) {
-    for (auto& [_, b] : info)
-        b.old_blkid = homestore::blk_id{7, 1, 0};
+    for (auto& [lba, b] : info)
+        b.old_blkid = homestore::blk_id{static_cast< homestore::blk_num_t >(7 + lba), 1, 0};
     return ok();
 }
-status replace_on_delete(lba_t, lba_t, std::vector< homestore::blk_id >& freed) {
-    freed.push_back(homestore::blk_id{7, 1, 0});
+status replace_on_delete(lba_t start, lba_t, std::vector< homestore::blk_id >& freed) {
+    freed.push_back(homestore::blk_id{static_cast< homestore::blk_num_t >(7 + start), 1, 0});
     return ok();
 }
 
@@ -3028,7 +3029,8 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
 
 // ── codec ──
 
-// v8 carries where superseded blocks started being held, v7 the RAFT term of the entries committed, v6 a snapshot
+// v9 carries the superseded blocks held with no record naming them, v8 where superseded blocks started being held, v7
+// the RAFT term of the entries committed, v6 a snapshot
 // install's journal floor, read gate and snapshot index and the RetainFrom pins, v5 logged_out_term, v4 the fence and
 // aborted_upto. An older image decodes with the fields it lacks at their defaults, because none of them existed when it
 // was written; a v7 or older one with the hold unknown, as the code that wrote it freed superseded blocks earlier.
@@ -3045,20 +3047,29 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     s.install_voided = {12, 13, 15};
     s.raft_term = 6;
     s.hold_superseded_from = 14;
+    s.held_blocks = {CraftHeldBlock{.replacing = 15, .chunk = 2, .blk = 77},
+                     CraftHeldBlock{.replacing = 16, .chunk = 3, .blk = 5}};
     {
-        auto const v8 = encode_durable_state(s);
-        auto const d8 = decode_durable_state(v8.data(), v8.size());
-        ASSERT_TRUE(d8);
-        EXPECT_EQ(*d8, s);
+        auto const v9 = encode_durable_state(s);
+        auto const d9 = decode_durable_state(v9.data(), v9.size());
+        ASSERT_TRUE(d9);
+        EXPECT_EQ(*d9, s);
+        auto img = v9;
+        img.resize(img.size() - 1); // a held record cut short
+        EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
+    }
+    s.held_blocks.clear();
+    {
+        auto const v9 = encode_durable_state(s);
         auto bad = s;
         bad.install_voided.clear();
         auto img = encode_durable_state(bad);
-        img.insert(img.end(), v8.end() - sizeof(int64_t), v8.end()); // a voided dLSN the header doesn't count
+        img.insert(img.end(), v9.end() - sizeof(int64_t), v9.end()); // a voided dLSN the header doesn't count
         EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
     }
-    // The older images below are cut from one with nothing voided, as the voided dLSNs end the image.
+    // The older images below are cut from one with nothing voided and nothing held, as those end the image.
     s.install_voided.clear();
-    auto const v8 = encode_durable_state(s);
+    auto const v9 = encode_durable_state(s);
 
     constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
@@ -3067,13 +3078,19 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     constexpr size_t k_v6_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t);
     constexpr size_t k_v7_header = k_v6_header + sizeof(uint64_t); // the RAFT term
     constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);  // where superseded blocks started being held
+    constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t); // the held blocks' count
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
-    auto const older = [&v8](size_t header, uint32_t version) {
-        std::vector< uint8_t > img(v8.begin(), v8.begin() + header);
-        img.insert(img.end(), v8.begin() + k_v8_header, v8.end());
+    auto const older = [&v9](size_t header, uint32_t version) {
+        std::vector< uint8_t > img(v9.begin(), v9.begin() + header);
+        img.insert(img.end(), v9.begin() + k_v9_header, v9.end());
         std::memcpy(img.data() + 8, &version, sizeof(version));
         return img;
     };
+
+    auto const v8 = older(k_v8_header, 8); // nothing held without a record saved
+    auto const d8 = decode_durable_state(v8.data(), v8.size());
+    ASSERT_TRUE(d8);
+    EXPECT_EQ(*d8, s);
 
     auto const v7 = older(k_v7_header, 7); // superseded blocks freed at the durable frontier
     auto const d7 = decode_durable_state(v7.data(), v7.size());
@@ -3440,6 +3457,92 @@ TEST_F(CraftRaftEntriesTest, SupersededBlocksWaitForTheDurableFrontier) {
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, replace_on_write, replace_on_delete)).has_value());
     EXPECT_EQ(dev_->durable_state().durable_commit_lsn, 1);
     EXPECT_EQ(journal_->free_data_calls, 2);
+}
+
+// A superseded block no journalled record names (an overwrite of cold data) has nothing else to find it after a crash
+// once the index is flushed past the slot that replaced it: it is saved with the image while held, and leaves the
+// image, saved, before it is freed (an image still listing it, restored, would free it twice).
+TEST_F(CraftRaftEntriesTest, ABlockNoRecordNamesIsSavedUntilItIsFreed) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1}, /*zeros=*/true);
+    dev_->seed_lsns(1, {});
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+
+    trigger_.flushed = false; // the index moves, the frontier doesn't
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(0, replace_on_write, replace_on_delete)).has_value());
+    ASSERT_EQ(dev_->durable_state().held_blocks,
+              (std::vector< CraftHeldBlock >{{.replacing = 0, .chunk = 0, .blk = 7}}));
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->save_state()).has_value());
+    ASSERT_TRUE(store->saved.has_value());
+    EXPECT_EQ(store->saved->held_blocks.size(), 1u) << "saved while held";
+    EXPECT_EQ(journal_->free_data_calls, 0);
+
+    trigger_.flushed = true; // the frontier passes both replacing slots
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, replace_on_write, replace_on_delete)).has_value());
+    EXPECT_EQ(journal_->free_data_calls, 2);
+    EXPECT_TRUE(dev_->durable_state().held_blocks.empty());
+    EXPECT_TRUE(store->saved->held_blocks.empty()) << "out of the saved image before the frees";
+}
+
+// The saved held blocks come back with the image after a crash, and go once the frontier passes their replacing slot,
+// whatever the restored index says.
+TEST_F(CraftRaftEntriesTest, ABlockHeldWithoutARecordComesBackAfterARestart) {
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = 0;
+    image.held_blocks = {CraftHeldBlock{.replacing = 1, .chunk = 0, .blk = 77}};
+    restart(image, page_slots({0, 1}, /*zeros=*/true));
+    EXPECT_EQ(dev_->held_block_count(), 1u);
+    MapIndex index;
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, index.writes(), index.deletes())).has_value());
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{77}));
+    EXPECT_TRUE(dev_->durable_state().held_blocks.empty());
+    EXPECT_EQ(dev_->held_block_count(), 0u);
+}
+
+// A crash after the frontier was saved, before the release saved the image without the block: the restored block's
+// bounds are already met, and the restart releases it, on a partition where nothing else may happen.
+TEST_F(CraftRaftEntriesTest, ARestartReleasesARestoredBlockWhoseBoundsAreMet) {
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = 1;
+    image.held_blocks = {CraftHeldBlock{.replacing = 1, .chunk = 0, .blk = 77}};
+    auto* store = restart(image, page_slots({0, 1}, /*zeros=*/true));
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{77}));
+    EXPECT_EQ(dev_->held_block_count(), 0u);
+    ASSERT_TRUE(store->saved.has_value());
+    EXPECT_TRUE(store->saved->held_blocks.empty());
+}
+
+// A save of the image without a released block that fails puts the block back, held and listed; the next successful
+// save releases it again, though neither the frontier nor the floor has moved since.
+TEST_F(CraftRaftEntriesTest, AReleaseWhoseSaveFailedIsRetriedByTheNextSave) {
+    auto* store = with_store();
+    journal_->slots = page_slots({0, 1}, /*zeros=*/true);
+    dev_->seed_lsns(1, {});
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    trigger_.flushed = false;
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(0, replace_on_write, replace_on_delete)).has_value());
+    ASSERT_EQ(dev_->durable_state().held_blocks.size(), 1u);
+
+    store->fail_if = [](CraftDurableState const& s) { return s.held_blocks.empty(); }; // the release's save fails
+    trigger_.flushed = true;
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, replace_on_write, replace_on_delete)).has_value());
+    EXPECT_EQ(journal_->free_data_calls, 0);
+    EXPECT_EQ(dev_->held_block_count(), 2u) << "put back";
+
+    store->fail_if = nullptr;
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->save_state()).has_value()); // a checkpoint's save, say
+    EXPECT_EQ(journal_->free_data_calls, 2);
+    EXPECT_EQ(dev_->held_block_count(), 0u);
+    EXPECT_TRUE(store->saved->held_blocks.empty());
 }
 
 // Without a store nothing is applied again after a restart, so superseded blocks are freed at once, as before S8.
@@ -4365,6 +4468,33 @@ TEST_F(CraftRaftEntriesTest, ARestartHoldsAgainTheBlocksTheIndexNoLongerMaps) {
     EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{102}));
 }
 
+// A block superseded while a reclaim is already dropping its owner's record is listed in the image (that record won't
+// bring it back after a crash), but its owner still bounds its free: if that reclaim fails, the record is servable
+// again, and the block must still be its own.
+TEST_F(CraftRaftEntriesTest, ABlockSupersededDuringItsOwnersReclaimWaitsForTheReclaimToStick) {
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = 0;
+    restart(image, lba0_slots({0, 1})); // slot 1 overwrites slot 0's LBA
+    MapIndex index;
+    index.mapped[0] = homestore::blk_id{100, 1, 0}; // slot 0's
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+
+    journal_->hold_reclaim = true;
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value()); // its reclaim to slot 0 waits at the gate
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, index.writes(), index.deletes())).has_value());
+    EXPECT_EQ(dev_->durable_state().held_blocks,
+              (std::vector< CraftHeldBlock >{{.replacing = 1, .owner = 0, .chunk = 0, .blk = 100}}));
+
+    journal_->fail_reclaim = true;
+    journal_->reclaim_gate.complete(true); // the reclaim fails: slot 0's record stays, servable
+    EXPECT_EQ(dev_->reclaimed_upto(), -1);
+    EXPECT_TRUE(journal_->freed.empty()) << "freed under a record that is still served";
+    EXPECT_EQ(dev_->held_block_count(), 1u);
+}
+
 // The reclaim doesn't pass the record of a held block whose replacing slot isn't durable yet: a restart may find the
 // index already flushed past that slot, so its replay supersedes nothing, and the record is the block's only way back.
 // Once the frontier passes the replacing slot, the reclaim goes on and frees the block.
@@ -4584,12 +4714,13 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
 
     constexpr size_t k_v5_header = 8 + 4 * 4 + 5 * 8 + 3 * sizeof(uint64_t);
     constexpr size_t k_v7_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t) + sizeof(uint64_t);
-    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t); // hold_superseded_from
+    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);  // hold_superseded_from
+    constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t); // the held blocks' count
     constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
     std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);
     uint32_t const five = 5;
     std::memcpy(v5.data() + 8, &five, sizeof(five));
-    size_t off = k_v8_header;
+    size_t off = k_v9_header;
     size_t const lists = s.empty_lsns.size() * sizeof(int64_t) + s.logins.size() * 2 * sizeof(int64_t);
     v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + lists);
     off += lists;
