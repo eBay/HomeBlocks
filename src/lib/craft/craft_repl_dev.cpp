@@ -2402,9 +2402,12 @@ async_status CraftReplDev::advance_durable_commit(int64_t lsn) {
 //     the block, a peer fetching the slot is served its bytes through it (fill_payload()), and a restart that finds the
 //     block unmapped holds it again (hold_superseded_blocks()).
 // Both, and no more: a block whose owner was reclaimed already (an overwrite of cold data) goes at the frontier, as
-// before payload transfer. Waiting for the floor to pass the replacing slot instead would let the owner's record go
-// while the block is held only in memory, and a restart then would lose it. A journal that can't reclaim goes by the
-// frontier alone, and no payload is served there (payload_servable_locked()).
+// before payload transfer. And the reclaim doesn't pass an owner until its block's replacing slot is under the
+// persisted frontier (reclaim_floor_locked()): a restart before that may find the index flushed past the replacing
+// slot, so its replay supersedes nothing, and the owner's record is the block's only way back. Waiting for the floor to
+// pass the replacing slot instead would let the owner's record go while the block is held only in memory, and a restart
+// then would lose it. A journal that can't reclaim goes by the frontier alone, and no payload is served there
+// (payload_servable_locked()).
 async_status CraftReplDev::release_held_blocks() {
     std::vector< homestore::blk_id > releasable;
     int64_t frontier;
@@ -2457,8 +2460,14 @@ async_status CraftReplDev::release_superseded(int64_t replacing_lsn, std::vector
     if (blocks.empty()) co_return ok();
     if (state_store_) {
         std::lock_guard lk{state_mu_};
-        for (auto const& b : blocks)
-            deferred_frees_.push_back({.replacing = replacing_lsn, .owner = journal_owner_locked(b), .block = b});
+        for (auto const& b : blocks) {
+            auto const owner = journal_owner_locked(b);
+            deferred_frees_.push_back({.replacing = replacing_lsn, .owner = owner, .block = b});
+            if (owner >= 0 && replacing_lsn > persisted_durable_commit_) {
+                undurable_owners_.emplace(replacing_lsn, owner);
+                undurable_owner_lsns_.insert(owner);
+            }
+        }
         co_return ok();
     }
     co_return co_await free_blocks(replacing_lsn, std::move(blocks));
@@ -2489,6 +2498,14 @@ void CraftReplDev::forget_journal_blocks_locked(int64_t lsn) {
 void CraftReplDev::forget_journal_blocks_upto_locked(int64_t floor) {
     while (!journal_block_keys_.empty() && journal_block_keys_.begin()->first <= floor)
         forget_journal_blocks_locked(journal_block_keys_.begin()->first);
+}
+
+void CraftReplDev::prune_undurable_owners_locked() {
+    while (!undurable_owners_.empty() && undurable_owners_.begin()->first <= persisted_durable_commit_) {
+        if (auto it = undurable_owner_lsns_.find(undurable_owners_.begin()->second); it != undurable_owner_lsns_.end())
+            undurable_owner_lsns_.erase(it);
+        undurable_owners_.erase(undurable_owners_.begin());
+    }
 }
 
 int64_t CraftReplDev::journal_owner_locked(homestore::blk_id const& block) const {
@@ -5354,6 +5371,7 @@ async_status CraftReplDev::run_persist() {
             std::erase_if(unvoided_unsaved_, [&image](int64_t l) { return !image.install_voided.contains(l); });
             if (image.durable_commit_lsn > persisted_durable_commit_) {
                 persisted_durable_commit_ = image.durable_commit_lsn;
+                prune_undurable_owners_locked();
                 frontier_persisted = true;
             }
             // So is the journal floor, whichever round writes it: a reclaim whose own save failed has its blocks
@@ -5470,6 +5488,8 @@ int64_t CraftReplDev::reclaim_floor_locked() const {
     auto floor = std::min(persisted_durable_commit_, state_.all_committed_lsn);
     for (auto const& [_, pin] : retain_pins_)
         floor = std::min(floor, pin.w); // a snapshot receiver replays every slot above W from the journals
+    // Nor past the record of a held block whose replacing slot isn't durable yet (undurable_owners_).
+    if (!undurable_owner_lsns_.empty()) floor = std::min(floor, *undurable_owner_lsns_.begin() - 1);
     return awaiting_free_.empty() ? floor : std::min(floor, *awaiting_free_.begin() - 1);
 }
 
@@ -6809,6 +6829,7 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
         std::lock_guard lk{state_mu_};
         install_barrier_durable_ = true;
         persisted_durable_commit_ = std::max(persisted_durable_commit_, own_commit);
+        prune_undurable_owners_locked();
         last_checkpoint_lsn_ = std::max(last_checkpoint_lsn_, own_commit);
     }
     LOGI("snapshot install: barrier up, P={}", p);
@@ -7004,6 +7025,7 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, last_append);
         last_checkpoint_lsn_ = commit;
         persisted_durable_commit_ = commit;
+        prune_undurable_owners_locked();
         replay_upto_ = std::max(replay_upto_, commit);
         durable_.term = state_.term;
         durable_.client_token = state_.client_token;

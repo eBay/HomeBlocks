@@ -1752,6 +1752,8 @@ private:
     void forget_journal_blocks_upto_locked(int64_t floor);
     // The dLSN of the journalled record above the floor that names `block`, or -1.
     int64_t journal_owner_locked(homestore::blk_id const& block) const;
+    // undurable_owners_: drops those whose replacing slot the persisted frontier has passed.
+    void prune_undurable_owners_locked();
     // Reads a data slot's bytes into slot.data / slot.owned_data, if payload_servable_locked() holds before and after.
     // Leaves the slot without them otherwise, or on a read error.
     sisl::async::task< void > fill_payload(JournalSlot& slot);
@@ -2168,6 +2170,12 @@ private:
     std::map< std::pair< homestore::chunk_num_t, homestore::blk_num_t >, std::pair< homestore::blk_count_t, int64_t > >
         journal_blocks_;
     std::map< int64_t, std::vector< std::pair< homestore::chunk_num_t, homestore::blk_num_t > > > journal_block_keys_;
+    // The owners of held blocks whose replacing slot is above the persisted frontier, by replacing slot, and the same
+    // owners sorted: the reclaim stays below them (reclaim_floor_locked()). Until the frontier passes the replacing
+    // slot, a restart may find the index already flushed past it, so replaying it supersedes nothing: the owner's
+    // record is then the block's only way back. Guarded by state_mu_.
+    std::multimap< int64_t, int64_t > undurable_owners_;
+    std::multiset< int64_t > undurable_owner_lsns_;
     // The journal floor as last persisted in the image (journal_floor): superseded blocks are freed only below it,
     // as the log store's own truncation can come back after a crash. Guarded by state_mu_.
     int64_t persisted_reclaim_floor_{-1};

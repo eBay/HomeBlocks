@@ -4365,6 +4365,36 @@ TEST_F(CraftRaftEntriesTest, ARestartHoldsAgainTheBlocksTheIndexNoLongerMaps) {
     EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{102}));
 }
 
+// The reclaim doesn't pass the record of a held block whose replacing slot isn't durable yet: a restart may find the
+// index already flushed past that slot, so its replay supersedes nothing, and the record is the block's only way back.
+// Once the frontier passes the replacing slot, the reclaim goes on and frees the block.
+TEST_F(CraftRaftEntriesTest, TheReclaimWaitsForAHeldBlocksReplacementToBeDurable) {
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = 0;
+    auto slots = lba0_slots({0, 1, 2});       // slot 1 overwrites slot 0's LBA
+    slots[2].lba_off_bytes = 2 * k_page_size; // slot 2 writes elsewhere
+    restart(image, std::move(slots));
+    MapIndex index;
+    index.mapped[0] = homestore::blk_id{100, 1, 0}; // slot 0's, at the frontier
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+
+    trigger_.flushed = false; // the index is written, the frontier doesn't move
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, index.writes(), index.deletes())).has_value());
+    ASSERT_EQ(dev_->held_block_count(), 1u);
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), -1) << "slot 0's record stays while slot 1 isn't durable";
+    EXPECT_TRUE(journal_->freed.empty());
+
+    trigger_.flushed = true; // the frontier passes slot 1 (and 2)
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(2, index.writes(), index.deletes())).has_value());
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 1);
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{100}));
+}
+
 // A block held again at a restart goes with its record's reclaim, even with an unrelated slot above the frontier: the
 // slot that replaced it is at or below the frontier, or an index write already flushed, and nothing can supersede it
 // again. Held until the frontier passed the journal's tail instead, it would outlive its record, and a second restart
