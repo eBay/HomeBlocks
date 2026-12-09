@@ -86,7 +86,11 @@ public:
     }
     // peer_log_positions(): where each other member stands in this member's log, as a leader sees it.
     std::vector< PeerLogPosition > positions;
-    std::vector< PeerLogPosition > peer_log_positions() const override { return positions; }
+    std::function< void() > reading_positions; // runs as peer_log_positions() reads them, outside the device's locks
+    std::vector< PeerLogPosition > peer_log_positions() const override {
+        if (reading_positions) reading_positions();
+        return positions;
+    }
     int64_t last_log{-1}; // last_log_index()
     int64_t last_log_index() const override { return last_log; }
 

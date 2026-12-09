@@ -5174,7 +5174,7 @@ TEST_F(CraftRaftEntriesTest, TheRetentionCapStopsAtTheDurableFrontierAndAPin) {
     EXPECT_EQ(dev_->reclaimed_upto(), 9);
 }
 
-// Each member keeps the Syncs it commits that raise the watermark, with their RAFT index; the ones the reclaim passed
+// Each member keeps the Syncs it commits that raise the watermark, with their RAFT index; the ones below the reclaim
 // go.
 TEST_F(CraftRaftEntriesTest, CommittedSyncsAreKeptForTheLogCompaction) {
     with_store();
@@ -5193,7 +5193,7 @@ TEST_F(CraftRaftEntriesTest, CommittedSyncsAreKeptForTheLogCompaction) {
     EXPECT_EQ(dev_->sync_marks_for_test(), (sync_marks{{6, 22}, {10, 23}}));
 }
 
-// Past 1024 kept Syncs every other one goes, except the first above the reclaim and the newest.
+// Past 1024 kept Syncs every other one goes, except the first at or above the reclaim and the newest.
 TEST_F(CraftRaftEntriesTest, TheSyncsKeptAreThinnedPastTheirCap) {
     for (int64_t i = 0; i < 1025; ++i)
         note_sync_mark(/*watermark=*/i, /*raft_idx=*/100 + i);
@@ -5221,9 +5221,9 @@ TEST_F(CraftRaftEntriesTest, ASnapshotInstallForgetsTheKeptSyncs) {
     EXPECT_TRUE(dev_->sync_marks_for_test().empty());
 }
 
-// The leader whose journal the cap reclaimed past all_committed_lsn compacts its RAFT log through the first Sync above
-// the reclaimed slots once a member lacks it: exactly the members without it are then behind the log. Not again for it
-// once done; again if the compaction took no snapshot.
+// The leader whose journal the cap reclaimed past all_committed_lsn compacts its RAFT log through the first Sync at or
+// above the reclaimed slots once a member lacks it: exactly the members without it are then behind the log. Not again
+// for it once done; again if the compaction took no snapshot.
 TEST_F(CraftRaftEntriesTest, TheLeaderCompactsItsLogPastAMemberTheCapLeftBehind) {
     with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));
@@ -5240,17 +5240,44 @@ TEST_F(CraftRaftEntriesTest, TheLeaderCompactsItsLogPastAMemberTheCapLeftBehind)
     MockCraftRaftProposer proposer;
     dev_->set_raft_proposer(&proposer);
 
-    // The first Sync above the reclaimed 6 is the one at 22.
-    proposer.positions = {replied_at(1, 22), replied_at(2, 22)};
+    // The first Sync at or above the reclaimed 6 is the one at 21: a member that has it settled the reclaimed slots.
+    proposer.positions = {replied_at(1, 22), replied_at(2, 21)};
     EXPECT_FALSE(dev_->claim_log_compaction().has_value()) << "every member has it";
 
     proposer.positions = {replied_at(1, 22), replied_at(2, 17)};
-    EXPECT_EQ(dev_->claim_log_compaction(), 22);
+    EXPECT_EQ(dev_->claim_log_compaction(), 21);
     EXPECT_FALSE(dev_->claim_log_compaction().has_value()) << "one claim at a time";
-    dev_->log_compaction_done(22, /*done=*/false);
-    EXPECT_EQ(dev_->claim_log_compaction(), 22) << "no snapshot was taken: claimed again";
-    dev_->log_compaction_done(22, /*done=*/true);
+    dev_->log_compaction_done(21, /*done=*/false);
+    EXPECT_EQ(dev_->claim_log_compaction(), 21) << "no snapshot was taken: claimed again";
+    dev_->log_compaction_done(21, /*done=*/true);
     EXPECT_FALSE(dev_->claim_log_compaction().has_value()) << "member 2 is behind the log";
+    dev_->set_raft_proposer(nullptr);
+}
+
+// The reclaim stops at the durable frontier, which the last Sync applied set: that Sync stays the one a member must
+// have, so a member without it is still compacted past once writes stop.
+TEST_F(CraftRaftEntriesTest, AnIdlePartitionKeepsTheSyncAtTheReclaim) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, /*zeros=*/true);
+    dev_->seed_lsns(14, {});
+    commit_sync(20, 6);
+    commit_sync(22, 10);
+    ASSERT_EQ(dev_->commit_lsn(), 10);
+    RetentionSettings const settings{/*slots=*/2, /*interval_s=*/60}; // the cap alone would reclaim to 12
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());               // a silent member holds all_committed_lsn at 1
+    ASSERT_EQ(dev_->reclaimed_upto(), 10) << "the durable frontier, which the Sync at 22 set";
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 22), replied_at(2, 17)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+
+    // Nothing more is written or committed.
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value());
+    EXPECT_EQ(dev_->sync_marks_for_test(), (sync_marks{{10, 22}}));
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{60}), 22) << "member 2 lacks it";
+    dev_->log_compaction_done(22, /*done=*/true, t0 + std::chrono::seconds{60});
     dev_->set_raft_proposer(nullptr);
 }
 
@@ -5326,9 +5353,9 @@ TEST_F(CraftRaftEntriesTest, AMovingReclaimDoesntPostponeTheCompaction) {
 }
 
 // nuraft keeps the index a member last accepted from this member in any term this member led, and the log may have lost
-// entries since: a new leader trusts a member's index only once it has replied. One that hasn't may lack the Sync, but
-// has nothing past this member's log at the election that matches it: once the log is compacted past there, it is
-// behind the log already.
+// entries since: a new leader trusts a member's index only once it has replied, and the index has moved since the
+// election. One that hasn't may lack the Sync, but has nothing past this member's log at the election that matches it:
+// once the log is compacted past there, it is behind the log already.
 TEST_F(CraftRaftEntriesTest, ANewLeaderTrustsAMembersIndexOnlyOnceItReplied) {
     with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));
@@ -5349,7 +5376,8 @@ TEST_F(CraftRaftEntriesTest, ANewLeaderTrustsAMembersIndexOnlyOnceItReplied) {
     dev_->set_raft_proposer(&proposer);
     auto const t0 = std::chrono::steady_clock::now();
     dev_->on_become_leader();
-    proposer.last_log = 70; // read at the election only
+    proposer.last_log = 70;                                     // read at the election only
+    proposer.positions = {replied_at(1, 70), silent_at(2, 50)}; // member 1 takes this leader's appends
 
     EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}).has_value());
     EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{61}), 45) << "its 50 is of entries since lost";
@@ -5364,9 +5392,81 @@ TEST_F(CraftRaftEntriesTest, ANewLeaderTrustsAMembersIndexOnlyOnceItReplied) {
     // An election that couldn't read its log: member 2 may be anywhere.
     proposer.last_log = -1;
     dev_->on_become_leader();
+    proposer.positions = {replied_at(1, 75), silent_at(2, 50)};
     EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{122}).has_value());
     EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{182}), 55);
     dev_->log_compaction_done(55, /*done=*/true, t0 + std::chrono::seconds{182});
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A reply since the election may be to a vote, which leaves the index the member accepted in an earlier term: that one
+// counts only once it has moved. Member 2 accepted up to 50 when this member last led, of entries this member's log has
+// lost since, and its vote comes in after the election.
+TEST_F(CraftRaftEntriesTest, ALateVoteDoesntMakeAStaleIndexCount) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, /*zeros=*/true);
+    dev_->seed_lsns(14, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/6, /*client_token=*/0).has_value());
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/60};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    note_sync_mark(/*watermark=*/7, /*raft_idx=*/45);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 40), silent_at(2, 50)};
+    proposer.last_log = 40;
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    dev_->on_become_leader();
+    proposer.positions = {replied_at(1, 46), replied_at(2, 50)}; // member 1 takes appends, member 2's vote comes in
+
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}).has_value());
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{61}), 45) << "its 50 is of entries since lost";
+    dev_->log_compaction_done(45, /*done=*/false, t0 + std::chrono::seconds{61});
+
+    // Its first append from this leader moves it: now its index counts, and it has the Sync.
+    proposer.positions = {replied_at(1, 46), replied_at(2, 46)};
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{121}).has_value());
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A snapshot pinned while a claim reads the members' positions bounds the claim. One pinned after the claim is refused
+// (log_compacted_past()) while the compaction runs, and after it once done: its receiver would install it and find no
+// entry after it in this member's log.
+TEST_F(CraftRaftEntriesTest, ASnapshotPinnedDuringAClaimBoundsItOrIsRefused) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    note_sync_mark(/*watermark=*/10, /*raft_idx=*/25);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 25), replied_at(2, 17)};
+    dev_->set_raft_proposer(&proposer);
+
+    proposer.reading_positions = [this] { dev_->pin_retain(20 /* L */, 7 /* digest */, 10 /* W */); };
+    EXPECT_EQ(dev_->claim_log_compaction(), 20) << "pinned as the claim read the members' positions";
+    proposer.reading_positions = nullptr;
+    EXPECT_FALSE(dev_->log_compacted_past(20)) << "its receiver goes on from 21";
+    EXPECT_TRUE(dev_->log_compacted_past(19));
+    dev_->log_compaction_done(20, /*done=*/true);
+    dev_->unpin_retain(20, 7);
+
+    // Member 2, past that compaction, is still without the Sync.
+    proposer.positions = {replied_at(1, 25), replied_at(2, 22)};
+    EXPECT_EQ(dev_->claim_log_compaction(), 25);
+    EXPECT_TRUE(dev_->log_compacted_past(24)) << "claimed";
+    EXPECT_FALSE(dev_->log_compacted_past(25));
+    dev_->log_compaction_done(25, /*done=*/false);
+    EXPECT_FALSE(dev_->log_compacted_past(24)) << "nothing was compacted";
+    EXPECT_EQ(dev_->claim_log_compaction(), 25);
+    dev_->log_compaction_done(25, /*done=*/true);
+    EXPECT_TRUE(dev_->log_compacted_past(24));
     dev_->set_raft_proposer(nullptr);
 }
 

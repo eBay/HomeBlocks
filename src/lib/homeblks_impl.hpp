@@ -225,6 +225,9 @@ private:
     // CRAFT: held by a DeleteVolume's apply and a purge across their check that the group isn't leaving already and
     // their leave: HomeStore's leave() assumes one caller at a time.
     std::mutex craft_leave_mu_;
+    // CRAFT: set while compact_craft_logs() claims a compaction or one runs. Each blocks on two forced checkpoints, and
+    // checkpoints are the process's, so a member that leads many groups doesn't start a thread for each.
+    std::atomic< bool > craft_log_compacting_{false};
 
     HomeBlocksMetrics metrics_;
 
@@ -464,7 +467,7 @@ public:
     void retry_craft_handoffs();
     // CRAFT, every second from the same timer, while craft_snapshot_enabled: compacts the RAFT log of each group this
     // member leads past a member the journal retention cap left behind (CraftReplDev::claim_log_compaction()), so
-    // nuraft sends that member a snapshot (resync.md 4.8).
+    // nuraft sends that member a snapshot (resync.md 4.8). One compaction runs at a time in the process.
     void compact_craft_logs();
     // A trigger_snapshot_creation() of compact_craft_logs(). HomeStore takes that snapshot on the calling thread, off
     // nuraft's commit thread, compacts the log only if it took one, and reports nothing: the group's listener reads the

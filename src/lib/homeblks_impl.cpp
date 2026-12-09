@@ -790,7 +790,9 @@ void HomeBlocksImpl::expire_overdue_craft_waits() {
 }
 
 // HomeStore's trigger_snapshot_creation() takes a snapshot at the last commit and compacts the log through `through`.
-// It blocks on two forced checkpoints, so it runs on a thread of its own, which holds off shutdown.
+// It blocks on two forced checkpoints, so it runs on a thread of its own, which holds off shutdown. One runs at a time:
+// checkpoints are the process's, so more at once would only wait on each other's, each on a thread of its own. A sweep
+// that finds one running claims nothing; the next, a second later, claims again, from the first group on.
 void HomeBlocksImpl::compact_craft_logs() {
     // Off, a member put behind the log would wait for a snapshot no leader serves.
     if (!HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
@@ -799,15 +801,21 @@ void HomeBlocksImpl::compact_craft_logs() {
         auto const dev = vol->craft_dev_ref();
         auto const rd = vol->rd();
         if (!dev || !rd) { continue; }
+        // Taken before the claim, which a sweep running meanwhile (a late timer) mustn't make too.
+        if (craft_log_compacting_.exchange(true, std::memory_order_acq_rel)) { return; }
         auto const through = dev->claim_log_compaction();
-        if (!through) { continue; }
+        if (!through) {
+            craft_log_compacting_.store(false, std::memory_order_release);
+            continue;
+        }
         auto hold = hold_off_shutdown();
         if (!hold || is_going_away(*rd)) {
             dev->log_compaction_done(*through, false);
+            craft_log_compacting_.store(false, std::memory_order_release);
             continue;
         }
         try {
-            std::thread{[hold = std::move(hold), dev, rd, through = *through, id = vol->id()] {
+            std::thread{[this, hold = std::move(hold), dev, rd, through = *through, id = vol->id()] {
                 // It reports nothing, and compacts the log only if it took a snapshot: none while nuraft takes one
                 // already, nor with one at the last commit already (it raised the truncation boundary first, so a later
                 // snapshot compacts through `through`, but only as far as nuraft keeps its reserved entries). Its
@@ -831,10 +839,13 @@ void HomeBlocksImpl::compact_craft_logs() {
                          boost::uuids::to_string(id), through);
                 }
                 dev->log_compaction_done(through, done);
+                craft_log_compacting_.store(false, std::memory_order_release); // before the hold ends: `this` lives
             }}.detach();
+            return; // one at a time
         } catch (std::exception const& e) {
             LOGE("vol={}: no thread to compact the RAFT log through {}: {}", vol->id_str(), *through, e.what());
             dev->log_compaction_done(*through, false);
+            craft_log_compacting_.store(false, std::memory_order_release);
         }
     }
 }
