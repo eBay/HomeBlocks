@@ -7025,19 +7025,54 @@ status CraftReplDev::install_snapshot_batch(craft_snapshot::region_batch const& 
 
 void CraftReplDev::release_snapshot_frees() {
     std::vector< homestore::blk_id > frees;
+    std::vector< HeldBlock > taken; // the held list's, freed here instead
+    bool unsaved = false;
     {
         std::lock_guard lk{state_mu_};
-        frees.swap(snapshot_frees_);
-        // A block the held list has is its to free: one restored from an image saved ahead of the index can still be
-        // mapped when the install replaces that mapping, and freed here too, it would be freed twice.
-        std::vector< homestore::blk_id > own;
-        for (auto const& blk : frees) {
+        std::vector< homestore::blk_id > replaced;
+        replaced.swap(snapshot_frees_);
+        // A block the held list has is taken off it and freed here: one restored from an image saved ahead of the
+        // index can still be mapped when the install replaces that mapping. Freed by both, it would be freed twice;
+        // left to the held list, it would wait for a frontier the install doesn't move, and a full volume's install,
+        // which needs the space, could never finish. The install checkpointed the new index first and drops the
+        // journal, so nothing maps or names it any more.
+        std::set< std::pair< homestore::chunk_num_t, homestore::blk_num_t > > held;
+        for (auto const& blk : replaced) {
             for (homestore::blk_count_t i = 0; i < blk.blk_count(); ++i) {
                 auto const n = static_cast< homestore::blk_num_t >(blk.blk_num() + i);
-                if (!held_keys_.contains(std::pair{blk.chunk_num(), n})) own.emplace_back(n, 1, blk.chunk_num());
+                if (held_keys_.erase(std::pair{blk.chunk_num(), n}) > 0) held.insert({blk.chunk_num(), n});
+                frees.emplace_back(n, 1, blk.chunk_num());
             }
         }
-        frees = std::move(own);
+        if (!held.empty()) {
+            auto const keep =
+                std::stable_partition(deferred_frees_.begin(), deferred_frees_.end(), [&held](auto const& e) {
+                    return !held.contains(std::pair{e.block.chunk_num(), e.block.blk_num()});
+                });
+            taken.assign(keep, deferred_frees_.end());
+            deferred_frees_.erase(keep, deferred_frees_.end());
+            auto const n = std::erase_if(durable_.held_blocks, [&held](CraftHeldBlock const& h) {
+                return held.contains(std::pair{h.chunk, h.blk});
+            });
+            unsaved = n > 0;
+        }
+    }
+    // Out of the image before they are freed, as in release_held_blocks(); if that can't be saved, they stay held.
+    if (unsaved) {
+        if (auto r = detail::sync_get(persist_state()); !r) {
+            LOGW("snapshot install: saving the image without {} held blocks failed: {} -- they stay held", taken.size(),
+                 r.error().message());
+            std::lock_guard lk{state_mu_};
+            std::set< std::pair< homestore::chunk_num_t, homestore::blk_num_t > > kept;
+            for (auto const& e : taken) {
+                hold_block_locked(e.replacing, e.owner, e.block, e.listed);
+                kept.insert({e.block.chunk_num(), e.block.blk_num()});
+            }
+            std::erase_if(frees, [&kept](homestore::blk_id const& b) {
+                return kept.contains(std::pair{b.chunk_num(), b.blk_num()});
+            });
+            release_retry_ = true;
+        }
     }
     for (auto const& blk : frees) {
         homestore::multi_blk_id const m{blk.blk_num(), blk.blk_count(), blk.chunk_num()};
