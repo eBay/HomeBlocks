@@ -3423,9 +3423,9 @@ TEST_F(CraftRaftEntriesTest, DurableCommitNeverRegressesAndSurvivesAPersistFailu
 // ── superseded blocks ──
 
 // With a state store, a block an index write supersedes is freed only once a checkpoint covering the replacing slot is
-// durable (until then a restart could apply the older slot again, which still needs its block) and the journal has
-// reclaimed past it (until then the older slot's record names the block, and a peer may be served its bytes).
-TEST_F(CraftRaftEntriesTest, SupersededBlocksWaitForTheDurableFrontierAndTheReclaim) {
+// durable: until then a restart applies that slot again, which may supersede the block a second time. One that no
+// journalled record names (its slot was reclaimed already: an overwrite of cold data) waits for nothing else.
+TEST_F(CraftRaftEntriesTest, SupersededBlocksWaitForTheDurableFrontier) {
     with_store();
     journal_->slots = page_slots({0, 1}, /*zeros=*/true);
     dev_->seed_lsns(1, {});
@@ -3439,17 +3439,7 @@ TEST_F(CraftRaftEntriesTest, SupersededBlocksWaitForTheDurableFrontierAndTheRecl
     trigger_.flushed = true; // a flushed checkpoint at commit 1 covers both replacing slots
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, replace_on_write, replace_on_delete)).has_value());
     EXPECT_EQ(dev_->durable_state().durable_commit_lsn, 1);
-    EXPECT_EQ(journal_->free_data_calls, 0) << "the journal still holds the slots that name them";
-    EXPECT_EQ(dev_->held_block_count(), 2u);
-
-    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value()); // the journal reclaimed past slot 0 only
-    EXPECT_EQ(dev_->reclaimed_upto(), 0);
-    EXPECT_EQ(journal_->free_data_calls, 1);
-
-    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
-    EXPECT_EQ(dev_->reclaimed_upto(), 1);
     EXPECT_EQ(journal_->free_data_calls, 2);
-    EXPECT_EQ(dev_->held_block_count(), 0u);
 }
 
 // Without a store nothing is applied again after a restart, so superseded blocks are freed at once, as before S8.
@@ -4312,9 +4302,37 @@ TEST_F(CraftRaftEntriesTest, RestartReplayKeepsANewerSlotsBlock) {
     EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{102})) << "slot 2's block, superseded by slot 3";
 }
 
+// A block a journalled record still names waits, past the frontier, for that record to be reclaimed: until then the
+// record is served, and a restart finding the block unmapped holds it again. No longer: once its own record is gone,
+// whatever has become of the record of the slot that replaced it. Waiting for that one instead would let a reclaim drop
+// the owner's record while the block was held only in memory, and a restart then would lose the block for good.
+TEST_F(CraftRaftEntriesTest, ASupersededBlockGoesOnceItsOwnRecordIsReclaimed) {
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = -1;
+    restart(image, lba0_slots({0, 1})); // slot 1 overwrites slot 0's LBA: blocks 100, 101
+    EXPECT_EQ(dev_->journal_block_record_count(), 2u);
+    MapIndex index;
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(1, index.writes(), index.deletes())).has_value());
+    EXPECT_EQ(dev_->durable_state().durable_commit_lsn, 1);
+    EXPECT_TRUE(journal_->freed.empty()) << "slot 0's record still names block 100";
+    EXPECT_EQ(dev_->held_block_count(), 1u);
+
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value()); // the journal reclaimed past slot 0, not slot 1
+    EXPECT_EQ(dev_->reclaimed_upto(), 0);
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{100}));
+    EXPECT_EQ(dev_->held_block_count(), 0u);
+    EXPECT_EQ(dev_->journal_block_record_count(), 1u) << "slot 0's blocks forgotten with its record";
+}
+
 // After a restart, the slots at or below the restored frontier whose blocks the index no longer maps were superseded
-// before it: their blocks are held again, until the journal reclaims past the journal's tail. One the index still maps
-// is live, and one at or below hold_superseded_from may have been freed by older code already: neither is held.
+// before it: their blocks are held again, each owned by its record, and go once the frontier has passed the journal's
+// tail (the latest that can have replaced them) and the reclaim has passed their record. One the index still maps is
+// live, and one at or below hold_superseded_from may have been freed by older code already: neither is held.
 TEST_F(CraftRaftEntriesTest, ARestartHoldsAgainTheBlocksTheIndexNoLongerMaps) {
     auto image = sample_state(); // frontier 1
     image.empty_lsns.clear();
@@ -4333,15 +4351,18 @@ TEST_F(CraftRaftEntriesTest, ARestartHoldsAgainTheBlocksTheIndexNoLongerMaps) {
     EXPECT_EQ(dev_->held_block_count(), 2u);
     EXPECT_TRUE(journal_->freed.empty());
 
-    // Freed once the reclaim passes the tail (slot 3), the latest any of them can have been replaced by.
+    // The replay applies slot 3 again, superseding slot 2's block; the frontier passes the tail.
     dev_->set_checkpoint_trigger(std::ref(trigger_));
     dev_->set_checkpoint_lsn_interval(1);
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(3, index.writes(), index.deletes())).has_value());
-    ASSERT_TRUE(keep_alive_with(*dev_, 2).has_value());
-    EXPECT_TRUE(journal_->freed.empty()) << "slots 0 and 1's wait for the tail, slot 2's for slot 3";
-    ASSERT_TRUE(keep_alive_with(*dev_, 3).has_value());
+    EXPECT_TRUE(journal_->freed.empty()) << "their records are all still in the journal";
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
     EXPECT_EQ(std::set< homestore::blk_num_t >(journal_->freed.begin(), journal_->freed.end()),
-              (std::set< homestore::blk_num_t >{100, 101, 102}));
+              (std::set< homestore::blk_num_t >{100, 101}))
+        << "slots 0 and 1's records reclaimed";
+    journal_->freed.clear();
+    ASSERT_TRUE(keep_alive_with(*dev_, 2).has_value());
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{102}));
 }
 
 // An image from code that freed superseded blocks at the durable frontier: nothing journalled before the upgrade is
@@ -4356,6 +4377,7 @@ TEST_F(CraftRaftEntriesTest, AnUpgradeHoldsNothingJournalledBeforeIt) {
     auto const reads = [](lba_t, lba_t, auto&) -> status { return ok(); }; // nothing mapped
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->hold_superseded_blocks_with(reads)).has_value());
     EXPECT_EQ(dev_->held_block_count(), 0u);
+    EXPECT_EQ(dev_->journal_block_record_count(), 0u) << "their blocks may be other slots' by now";
 }
 
 // A slot applied again after a restart supersedes what it replaces unless a window slot at or above it owns it: here
@@ -4372,14 +4394,13 @@ TEST_F(CraftRaftEntriesTest, RestartReplayFreesTheBlockItSupersedes) {
 
     auto const c = homeblocks::detail::sync_get(dev_->commit_with(2, index.writes(), index.deletes()));
     ASSERT_TRUE(c.has_value());
-    EXPECT_TRUE(journal_->freed.empty()) << "held until the reclaim passes the slot that replaced it";
-    ASSERT_TRUE(keep_alive_with(*dev_, 2).has_value());
-    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{50}));
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{50})) << "no journalled record names it";
 }
 
-// A shutdown takes the durable frontier to commit_lsn with one forced checkpoint. The blocks the slots up to it
-// superseded stay held: the journal still names them, and the restart holds them again (hold_superseded_blocks()).
-TEST_F(CraftRaftEntriesTest, ShutdownMakesTheFrontierDurableAndKeepsTheHeldBlocks) {
+// A shutdown takes the durable frontier to commit_lsn with one forced checkpoint, freeing the blocks the slots up to it
+// superseded that no journalled record names (here none is known: the records were put in the journal directly), for
+// HomeStore's last checkpoint to persist. One a record names stays held, and the restart holds it again from it.
+TEST_F(CraftRaftEntriesTest, ShutdownFreesTheBlocksWaitingOnTheFrontier) {
     auto* store = with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));
     dev_->set_checkpoint_lsn_interval(1000); // no checkpoint on the way
@@ -4394,7 +4415,7 @@ TEST_F(CraftRaftEntriesTest, ShutdownMakesTheFrontierDurableAndKeepsTheHeldBlock
     EXPECT_TRUE(trigger_.last_force);
     ASSERT_TRUE(store->saved.has_value());
     EXPECT_EQ(store->saved->durable_commit_lsn, 1);
-    EXPECT_TRUE(journal_->freed.empty()) << "slot 0's record still names its block";
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{100}));
 }
 
 // End to end: what one device persisted restores the next. The last Sync frees nothing, so a checkpoint's save is what

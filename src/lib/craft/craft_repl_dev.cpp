@@ -1275,6 +1275,11 @@ async_status CraftReplDev::finish_tail_truncation(std::vector< int64_t > const& 
 }
 
 sisl::async::task< void > CraftReplDev::free_slots(std::vector< int64_t > const& lsns, std::string_view who) {
+    {
+        std::lock_guard lk{state_mu_};
+        for (int64_t lsn : lsns)
+            forget_journal_blocks_locked(lsn); // their blocks go with them, not as superseded slots'
+    }
     for (int64_t lsn : lsns) {
         if (auto r = co_await journal_->free_slot(lsn); !r)
             LOGE("{}: free_slot failed lsn={}: {} -- blocks may leak", who, lsn, r.error().message());
@@ -2230,6 +2235,7 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
             // write above or retires this entry.
             populate_overlay(dlsn, static_cast< lba_t >(addr) / lba_size_, static_cast< uint32_t >(len / lba_size_),
                              all_zeros, blkid, csums);
+            if (blkid_allocated) note_journal_blocks_locked(dlsn, blkid);
             kept = !session_current_locked(hdr.term) || write_quiesced_locked(hdr.term);
         }
     }
@@ -2390,27 +2396,33 @@ async_status CraftReplDev::advance_durable_commit(int64_t lsn) {
 }
 
 // A superseded block waits for two things (resync.md §4.3, "Payload transfer"):
-//   - the durable commit frontier past the slot that replaced it: until then a restart applies the older slot again
-//     from the journal and points the index at the block;
-//   - the journal reclaimed past that slot: until then the older slot's record still names the block, and a peer
-//     fetching the slot is served its bytes through it (fill_payload()).
-// The reclaim floor never passes the persisted frontier, so the second implies the first. A journal that can't reclaim
-// would hold them for good: there they go at the frontier, as before, and no payload is served
-// (payload_servable_locked()).
+//   - the durable commit frontier past the slot that replaced it: until then a restart applies that slot again from
+//     the journal, which may supersede the block a second time;
+//   - the persisted journal floor past the record of the slot that wrote it (its owner): until then the record names
+//     the block, a peer fetching the slot is served its bytes through it (fill_payload()), and a restart that finds the
+//     block unmapped holds it again (hold_superseded_blocks()).
+// Both, and no more: a block whose owner was reclaimed already (an overwrite of cold data) goes at the frontier, as
+// before payload transfer. Waiting for the floor to pass the replacing slot instead would let the owner's record go
+// while the block is held only in memory, and a restart then would lose it. A journal that can't reclaim goes by the
+// frontier alone, and no payload is served there (payload_servable_locked()).
 async_status CraftReplDev::release_held_blocks() {
     std::vector< homestore::blk_id > releasable;
-    int64_t bound;
+    int64_t frontier;
     {
         std::lock_guard lk{state_mu_};
-        bound = reclaim_unsupported_ ? persisted_durable_commit_
-                                     : std::min(persisted_reclaim_floor_, persisted_durable_commit_);
-        auto const keep = std::stable_partition(deferred_frees_.begin(), deferred_frees_.end(),
-                                                [bound](auto const& e) { return e.first > bound; });
+        frontier = persisted_durable_commit_;
+        // A journal that can't reclaim: owned blocks go at the frontier too, once the image says no record is served or
+        // held again (run_reclaim()).
+        int64_t const floor = reclaim_unsupported_ && hold_off_durable_ ? std::numeric_limits< int64_t >::max()
+                                                                        : persisted_reclaim_floor_;
+        auto const keep = std::stable_partition(deferred_frees_.begin(), deferred_frees_.end(), [&](auto const& e) {
+            return e.replacing > frontier || e.owner > floor;
+        });
         for (auto it = keep; it != deferred_frees_.end(); ++it)
-            releasable.push_back(it->second);
+            releasable.push_back(it->block);
         deferred_frees_.erase(keep, deferred_frees_.end());
     }
-    co_return co_await free_blocks(bound, std::move(releasable));
+    co_return co_await free_blocks(frontier, std::move(releasable));
 }
 
 // Without it a shutdown leaves the blocks the slots above the frontier superseded waiting in memory (deferred_frees_)
@@ -2436,20 +2448,56 @@ sisl::async::task< void > CraftReplDev::advance_frontier_to_commit() {
 }
 
 // A block an index write replaces belongs to an OLDER slot. With a state store, freeing it at once is unsafe: until a
-// checkpoint covering the replacing slot completes, a restart applies the older slot again from the journal and points
-// the index at a block that may belong to someone else by then; and while the older slot's record is in the journal, a
-// peer may be served its bytes through it. So the free waits for both (release_held_blocks()). A restart puts the
-// blocks still waiting back on the list (hold_superseded_blocks()). Without a store nothing is restored after a restart
-// and nothing is served, so they go at once.
+// checkpoint covering the replacing slot completes, a restart applies that slot again from the journal; and while the
+// older slot's record is in the journal, a peer may be served its bytes through it. So it is held, with the slot that
+// wrote it if the journal still names it, until both are past (release_held_blocks()). A restart puts the blocks still
+// held back on the list from their records (hold_superseded_blocks()). Without a store nothing is restored after a
+// restart and nothing is served, so they go at once.
 async_status CraftReplDev::release_superseded(int64_t replacing_lsn, std::vector< homestore::blk_id > blocks) {
     if (blocks.empty()) co_return ok();
     if (state_store_) {
         std::lock_guard lk{state_mu_};
         for (auto const& b : blocks)
-            deferred_frees_.emplace_back(replacing_lsn, b);
+            deferred_frees_.push_back({.replacing = replacing_lsn, .owner = journal_owner_locked(b), .block = b});
         co_return ok();
     }
     co_return co_await free_blocks(replacing_lsn, std::move(blocks));
+}
+
+void CraftReplDev::note_journal_blocks_locked(int64_t lsn, homestore::multi_blk_id const& blkid) {
+    if (!state_store_ || !blkid.is_valid()) return;
+    auto& keys = journal_block_keys_[lsn];
+    auto blocks = blkid; // iterated on a copy
+    auto pieces = blocks.iterate();
+    while (auto piece = pieces.next()) {
+        std::pair const key{piece->chunk_num(), piece->blk_num()};
+        journal_blocks_[key] = {piece->blk_count(), lsn};
+        keys.push_back(key);
+    }
+}
+
+void CraftReplDev::forget_journal_blocks_locked(int64_t lsn) {
+    auto const it = journal_block_keys_.find(lsn);
+    if (it == journal_block_keys_.end()) return;
+    for (auto const& key : it->second) {
+        if (auto b = journal_blocks_.find(key); b != journal_blocks_.end() && b->second.second == lsn)
+            journal_blocks_.erase(b);
+    }
+    journal_block_keys_.erase(it);
+}
+
+void CraftReplDev::forget_journal_blocks_upto_locked(int64_t floor) {
+    while (!journal_block_keys_.empty() && journal_block_keys_.begin()->first <= floor)
+        forget_journal_blocks_locked(journal_block_keys_.begin()->first);
+}
+
+int64_t CraftReplDev::journal_owner_locked(homestore::blk_id const& block) const {
+    auto it = journal_blocks_.upper_bound({block.chunk_num(), block.blk_num()});
+    if (it == journal_blocks_.begin()) return -1;
+    --it;
+    auto const& [first, extent] = *it;
+    bool const inside = first.first == block.chunk_num() && block.blk_num() < first.second + extent.first;
+    return inside ? extent.second : -1;
 }
 
 // The index a restart finds may already hold a slot of the replay window, flushed by a checkpoint after the durable
@@ -2485,6 +2533,10 @@ async_status CraftReplDev::free_blocks(int64_t lsn, std::vector< homestore::blk_
 // counts the record live, and the login applied again frees its blocks a second time. If the image can't be made
 // durable, the blocks leak.
 async_status CraftReplDev::free_once_durable(int64_t lsn, homestore::multi_blk_id blkid) {
+    {
+        std::lock_guard lk{state_mu_};
+        forget_journal_blocks_locked(lsn); // its blocks go with it, not as a superseded slot's
+    }
     if (auto r = co_await persist_state(); !r) {
         LOGE("lsn={} voided or dropped, not durable: {} -- leaking its blocks rather than risk freeing them twice", lsn,
              r.error().message());
@@ -3768,27 +3820,28 @@ sisl::async::task< void > CraftReplDev::fill_payload(JournalSlot& slot) {
     slot.owned_data = std::move(bytes);
 }
 
-// After a restart deferred_frees_ is empty. The blocks the slots in (floor, commit_lsn] superseded before it are still
-// allocated: they wait for the reclaim (release_superseded()), and the allocator kept them, as the checkpoint behind
-// the restored frontier did. A record whose block the restored index doesn't map is such a slot's: superseded (by a
-// slot below commit_lsn, or one in the replay window the index may already hold). Each goes back on the list, owned by
-// the journal's tail: no later than the slot that replaced it, which is at most the tail. The slots above commit_lsn
-// are applied again from the journal, which supersedes their blocks anew (keep_replay_owned()). Slots at or below
-// hold_superseded_from are skipped: older code may have freed their blocks already, and freeing them again is worse
-// than leaking them.
+// After a restart deferred_frees_ and journal_blocks_ are empty; rebuild_overlay() refilled journal_blocks_ above
+// commit_lsn. This reads the records in (floor, commit_lsn]: their blocks go into journal_blocks_, so an index write
+// superseding one knows its owner, and a block one names that the restored index no longer maps was superseded before
+// the restart and is still allocated (a block is freed only once its record is under the persisted floor). Each such
+// block is held again, owned by its record, with the journal's tail as the slot that replaced it: no earlier than the
+// real one. The slots above commit_lsn are applied again from the journal, which supersedes their blocks anew
+// (keep_replay_owned()). Records at or below hold_superseded_from are skipped: older code may have freed their blocks
+// already, and freeing them again is worse than leaking them.
 async_status CraftReplDev::hold_superseded_blocks(read_index_fn_t const* read_fn) {
-    if (!state_store_ || (!read_fn && !indx_tbl_)) co_return ok();
+    if (!state_store_) co_return ok();
     // Not behind an install barrier: the index is partly replaced, and the install may have freed blocks records below
     // the frontier still name (release_snapshot_frees()). Its completion drops the journal up to its commit, records
     // and all, so nothing is left for this to hold; a block it would have held leaks rather than being freed twice.
     if (installing_.load()) co_return ok();
-    int64_t lo, hi, owner;
+    bool const compare = read_fn || indx_tbl_;
+    int64_t lo, hi, replacing;
     {
         std::lock_guard lk{state_mu_};
         if (durable_.hold_superseded_from == CraftDurableState::k_hold_unknown) co_return ok();
         lo = std::max({reclaimed_upto_, durable_.hold_superseded_from, int64_t{-1}}) + 1;
         hi = state_.commit_lsn;
-        owner = state_.last_append_lsn;
+        replacing = state_.last_append_lsn;
     }
     size_t held = 0;
     for (int64_t lsn = lo; lsn <= hi; ++lsn) {
@@ -3806,7 +3859,9 @@ async_status CraftReplDev::hold_superseded_blocks(read_index_fn_t const* read_fn
         {
             std::lock_guard lk{state_mu_};
             if (dropped_by_login_locked(lsn, slot->term)) continue; // its blocks went with the login
+            note_journal_blocks_locked(lsn, slot->blkid);
         }
+        if (!compare) continue;
         auto const nlbas = static_cast< lba_t >(slot->len_bytes / lba_size_);
         auto const start = static_cast< lba_t >(slot->lba_off_bytes / lba_size_);
         index_kv_list_t kvs;
@@ -3833,9 +3888,9 @@ async_status CraftReplDev::hold_superseded_blocks(read_index_fn_t const* read_fn
         held += superseded.size();
         std::lock_guard lk{state_mu_};
         for (auto const& b : superseded)
-            deferred_frees_.emplace_back(owner, b);
+            deferred_frees_.push_back({.replacing = replacing, .owner = lsn, .block = b});
     }
-    if (held > 0) LOGI("restart: {} superseded blocks of slots in [{}, {}] held again until the reclaim", held, lo, hi);
+    if (held > 0) LOGI("restart: {} superseded blocks of slots in [{}, {}] held again", held, lo, hi);
     co_return ok();
 }
 
@@ -4017,6 +4072,12 @@ async_result< int64_t > CraftReplDev::rebuild_overlay() {
         if (!slot_r->all_zeros) {
             if (auto r = journal_->commit_data(slot_r->blkid, /* recovering = */ true); !r)
                 co_return std::unexpected(r.error());
+            // Applied again later, its index writes supersede blocks whose owners journal_blocks_ must know. A record
+            // journalled before holding started isn't one (its blocks may have been freed and handed out since).
+            std::lock_guard lk{state_mu_};
+            auto const hold_from = durable_.hold_superseded_from;
+            if (hold_from != CraftDurableState::k_hold_unknown && lsn > hold_from)
+                note_journal_blocks_locked(lsn, slot_r->blkid);
         }
         // A malformed record is skipped, not fatal: the replayed journal isn't being mutated.
         populate_overlay_from_slot(lsn, *slot_r, slot_r->blkid);
@@ -5283,6 +5344,7 @@ async_status CraftReplDev::run_persist() {
         // Whichever round makes a durable commit frontier durable -- the checkpoint's own, or a later one after that
         // failed -- is what the journal reclaim follows.
         bool frontier_persisted = false;
+        bool floor_persisted = false;
         if (r) {
             std::lock_guard lk{state_mu_};
             std::erase_if(unvoided_unsaved_, [&image](int64_t l) { return !image.install_voided.contains(l); });
@@ -5290,9 +5352,21 @@ async_status CraftReplDev::run_persist() {
                 persisted_durable_commit_ = image.durable_commit_lsn;
                 frontier_persisted = true;
             }
+            // So is the journal floor, whichever round writes it: a reclaim whose own save failed has its blocks
+            // released by a later one, without waiting for another truncation.
+            if (image.journal_floor > persisted_reclaim_floor_) {
+                persisted_reclaim_floor_ = image.journal_floor;
+                forget_journal_blocks_upto_locked(persisted_reclaim_floor_);
+                floor_persisted = true;
+            }
+            if (reclaim_unsupported_ && image.hold_superseded_from == CraftDurableState::k_hold_unknown &&
+                !hold_off_durable_) {
+                hold_off_durable_ = true;
+                floor_persisted = true;
+            }
         }
         round->complete(static_cast< bool >(r)); // never under state_mu_: resumes the round's callers
-        if (frontier_persisted) request_reclaim();
+        if (frontier_persisted || floor_persisted) request_reclaim(/*release=*/floor_persisted);
     }
 }
 
@@ -5395,13 +5469,14 @@ int64_t CraftReplDev::reclaim_floor_locked() const {
     return awaiting_free_.empty() ? floor : std::min(floor, *awaiting_free_.begin() - 1);
 }
 
-void CraftReplDev::request_reclaim() {
+void CraftReplDev::request_reclaim(bool release) {
     {
         std::lock_guard lk{state_mu_};
         prune_retain_pins_locked();
-        if (reclaim_running_ || reclaim_unsupported_ || reclaim_stopped_ || reclaim_floor_locked() <= reclaimed_upto_ ||
-            installing_.load())
-            return;
+        if (reclaim_running_ || reclaim_stopped_ || installing_.load()) return;
+        // With nothing to reclaim, the runner still runs to free what a newly persisted floor releases.
+        bool const reclaim = !reclaim_unsupported_ && reclaim_floor_locked() > reclaimed_upto_;
+        if (!reclaim && !release) return;
         reclaim_running_ = true;
     }
     detail::detach(run_reclaim());
@@ -5418,7 +5493,9 @@ async_status CraftReplDev::run_reclaim() {
             std::lock_guard lk{state_mu_};
             floor = reclaim_floor_locked();
             // A faulted partition's journal stays as the fault left it, a runner already going included.
-            if (reclaim_stopped_ || faulted_.load(std::memory_order_acquire) || floor <= reclaimed_upto_) break;
+            if (reclaim_stopped_ || reclaim_unsupported_ || faulted_.load(std::memory_order_acquire) ||
+                floor <= reclaimed_upto_)
+                break;
             reclaim_target_ = floor;
         }
         // An escaping exception would end the runner with reclaim_running_ still set: no reclaim would run again.
@@ -5433,6 +5510,10 @@ async_status CraftReplDev::run_reclaim() {
         if (!r) {
             if (r.error() == std::errc::operation_not_supported) {
                 reclaim_unsupported_ = true;
+                // Its superseded blocks go at the frontier from now on, while their records stay: no record is served
+                // any more, and the image says so before the first of those frees, so a restart neither serves nor
+                // holds again a block freed this way (it reads the journal as written before holding started).
+                durable_.hold_superseded_from = CraftDurableState::k_hold_unknown;
             } else {
                 LOGE("journal reclaim to {} failed: {} -- tried again on the next trigger", floor, r.error().message());
             }
@@ -5449,10 +5530,10 @@ async_status CraftReplDev::run_reclaim() {
     int64_t floor = -1;
     {
         std::lock_guard lk{state_mu_};
-        if (reclaimed_upto_ > durable_.journal_floor) {
-            durable_.journal_floor = reclaimed_upto_;
-            floor = reclaimed_upto_;
-        }
+        if (reclaimed_upto_ > durable_.journal_floor) durable_.journal_floor = reclaimed_upto_;
+        // Also one an earlier save failed to write, or holding turned off: saved now, not at the next truncation.
+        if (durable_.journal_floor > persisted_reclaim_floor_ || (reclaim_unsupported_ && !hold_off_durable_))
+            floor = durable_.journal_floor;
     }
     if (floor >= 0) {
         if (auto p = co_await persist_state(); !p) {
@@ -5461,6 +5542,10 @@ async_status CraftReplDev::run_reclaim() {
         } else {
             std::lock_guard lk{state_mu_};
             persisted_reclaim_floor_ = std::max(persisted_reclaim_floor_, floor);
+            if (reclaim_unsupported_) hold_off_durable_ = true;
+            // Only now: a block superseded before this would be taken for a reclaimed slot's (owner -1) and freed at
+            // the frontier, while a restart behind the old floor could still find its record.
+            forget_journal_blocks_upto_locked(persisted_reclaim_floor_);
         }
     }
     (void)co_await release_held_blocks();
@@ -5767,6 +5852,7 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
                 // Readable like a write()'s slot until commit indexes it. A later Empty verdict finds the slot
                 // present and retires this entry.
                 populate_overlay_from_slot(slot->lsn, *slot, blkid);
+                if (blkid_allocated) note_journal_blocks_locked(slot->lsn, blkid);
             }
             fenced = !session_current_locked(term);
         }
@@ -6367,6 +6453,7 @@ async_result< bool > CraftReplDev::install_fetched_slot(JournalSlot& slot) {
                 missing_lsns_.erase(slot.lsn);
                 if (durable_.install_voided.erase(slot.lsn) > 0) unvoided_unsaved_.insert(slot.lsn); // as above
                 populate_overlay_from_slot(slot.lsn, slot, blkid);
+                if (blkid_allocated) note_journal_blocks_locked(slot.lsn, blkid);
             }
         }
     }
@@ -6987,6 +7074,7 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     {
         std::lock_guard lk{state_mu_};
         persisted_reclaim_floor_ = std::max(persisted_reclaim_floor_, durable_.journal_floor);
+        forget_journal_blocks_upto_locked(persisted_reclaim_floor_);
     }
     std::vector< int64_t > covered_frees;
     {
@@ -6996,6 +7084,11 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
     // After the persist, as finish_sync_rs_commit_lsn() frees after its verdicts are durable: the image no longer
     // holds the covered entries, so a restart can't apply one again and free the same blocks twice. A crash before
     // these frees leaks them.
+    {
+        std::lock_guard lk{state_mu_};
+        for (int64_t lsn : covered_frees)
+            forget_journal_blocks_locked(lsn);
+    }
     for (int64_t lsn : covered_frees) {
         if (auto r = detail::sync_get(journal_->free_slot(lsn)); !r)
             LOGE("snapshot install: free_slot failed lsn={}: {} -- blocks may leak", lsn, r.error().message());

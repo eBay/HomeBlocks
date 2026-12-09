@@ -261,7 +261,8 @@ TEST_F(CraftVolumeMultiTest, CreateReachesEveryMember) {
     EXPECT_EQ(rd->get_replication_quorum().size(), num_members());
     // The replica starts at the RAFT term of the CreateVolume that made it, not at 0 (which any responder accepts),
     // before the group commits anything else.
-    EXPECT_GE((*hb()->get_volume(id))->craft_dev()->raft_term(), 1u);
+    // Waited for: the listener records it just after the create publishes the device.
+    EXPECT_TRUE(wait_until([&id] { return (*hb()->get_volume(id))->craft_dev()->raft_term() >= 1u; }));
     // A follower's apply is in flight, as a create is, only until it has published the replica: a create retried
     // there then hands that replica back, its members named in any order.
     if (me() != 0) {

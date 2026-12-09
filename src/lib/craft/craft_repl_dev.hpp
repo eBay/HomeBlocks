@@ -1171,10 +1171,15 @@ public:
     async_status hold_superseded_blocks_with(read_index_fn_t read_fn) {
         co_return co_await hold_superseded_blocks(&read_fn);
     }
-    // The superseded blocks waiting for the journal reclaim (deferred_frees_).
+    // The superseded blocks waiting to be freed (deferred_frees_).
     size_t held_block_count() const {
         std::lock_guard lk{state_mu_};
         return deferred_frees_.size();
+    }
+    // The journalled data records whose blocks journal_blocks_ knows.
+    size_t journal_block_record_count() const {
+        std::lock_guard lk{state_mu_};
+        return journal_block_keys_.size();
     }
 
     // Test-only observability for the watchdog: counts ticks that found the session stale, on any member
@@ -1723,17 +1728,25 @@ private:
     // Frees blocks an index write superseded: at once without a state store, otherwise once the durable commit frontier
     // reaches replacing_lsn (until then a restart re-applies older slots, which may still need them).
     async_status release_superseded(int64_t replacing_lsn, std::vector< homestore::blk_id > blocks);
-    // Frees the superseded blocks whose replacing slot the journal has reclaimed past (and the durable frontier too).
+    // Frees the superseded blocks whose replacing slot is under the durable frontier and whose owner's record is under
+    // the persisted journal floor.
     async_status release_held_blocks();
-    // After a restart, puts back on deferred_frees_ the blocks of journalled slots at or below commit_lsn that the
-    // index no longer maps: superseded before the restart, they wait for the reclaim as before it. Takes no locks
-    // across its index and journal reads.
+    // After a restart, refills journal_blocks_ from the records in (floor, commit_lsn], and puts back on
+    // deferred_frees_ the blocks of those records the index no longer maps: superseded before the restart, owned by
+    // their records. Takes no locks across its index and journal reads.
     async_status hold_superseded_blocks(read_index_fn_t const* read_fn = nullptr);
     // Whether a slot's bytes can be served through the block in its record: its blocks are held (not freed and handed
     // out again) while the slot is live in the journal. Checked again after the read: a free happens only after the
     // change that makes the slot unservable (reclaim, an Empty verdict, a login's drop), so a read that still finds it
     // servable read none of a block freed since.
     bool payload_servable_locked(int64_t lsn, uint64_t term) const;
+    // journal_blocks_: a data record's blocks once it is published (above holding's start), forgotten when its blocks
+    // are freed with it (a drop, an Empty verdict) or once the persisted journal floor passes it.
+    void note_journal_blocks_locked(int64_t lsn, homestore::multi_blk_id const& blkid);
+    void forget_journal_blocks_locked(int64_t lsn);
+    void forget_journal_blocks_upto_locked(int64_t floor);
+    // The dLSN of the journalled record above the floor that names `block`, or -1.
+    int64_t journal_owner_locked(homestore::blk_id const& block) const;
     // Reads a data slot's bytes into slot.data / slot.owned_data, if payload_servable_locked() holds before and after.
     // Leaves the slot without them otherwise, or on a read error.
     sisl::async::task< void > fill_payload(JournalSlot& slot);
@@ -1759,7 +1772,7 @@ private:
     // expire_overdue(), which catches a floor writes and reads raised; one runner at a time. Never without a state
     // store (the journal is then the only copy), nor once the partition faulted.
     int64_t reclaim_floor_locked() const;
-    void request_reclaim();
+    void request_reclaim(bool release = false);
     // Raises all_committed_lsn, the reclaim floor's input, to a client's value: never lowers it, so a stale or
     // reordered message can't. -1 means unset and any other negative value is malformed: both are ignored. Nothing
     // bounds a value that is too large here: the floor takes the min with the persisted durable commit frontier. Under
@@ -2133,10 +2146,29 @@ private:
         replay_blocks_;
     // Blocks an index write superseded, each with the slot that replaced it, until the journal has reclaimed past that
     // slot (release_held_blocks()). Rebuilt after a restart (hold_superseded_blocks()). Guarded by state_mu_.
-    std::vector< std::pair< int64_t, homestore::blk_id > > deferred_frees_;
+    // A superseded block, held until both the slot that replaced it is under the durable frontier and the record of the
+    // slot that wrote it (owner) is under the persisted journal floor (release_held_blocks()). owner is -1 when no
+    // journalled record above the floor names the block: it was reclaimed already (an overwrite of cold data), or
+    // journalled before holding started.
+    struct HeldBlock {
+        int64_t replacing{-1};
+        int64_t owner{-1};
+        homestore::blk_id block{};
+    };
+    std::vector< HeldBlock > deferred_frees_;
+    // The blocks each journalled data record above the persisted journal floor names, by (chunk, first block) ->
+    // (block count, its dLSN), and each such record's keys: so a block an index write supersedes is known to be that
+    // record's (journal_owner_locked()). Derived from the journal and rebuilt from it at a restart (rebuild_overlay(),
+    // hold_superseded_blocks()); kept with a state store only. Guarded by state_mu_.
+    std::map< std::pair< homestore::chunk_num_t, homestore::blk_num_t >, std::pair< homestore::blk_count_t, int64_t > >
+        journal_blocks_;
+    std::map< int64_t, std::vector< std::pair< homestore::chunk_num_t, homestore::blk_num_t > > > journal_block_keys_;
     // The journal floor as last persisted in the image (journal_floor): superseded blocks are freed only below it,
     // as the log store's own truncation can come back after a crash. Guarded by state_mu_.
     int64_t persisted_reclaim_floor_{-1};
+    // Holding turned off (a journal that can't reclaim, hold_superseded_from unknown) is in a persisted image: the
+    // blocks records name can go at the frontier. Guarded by state_mu_.
+    bool hold_off_durable_{false};
     std::atomic< uint64_t > blocks_freed_epoch_{0};
 
     // ── snapshot install ──
