@@ -5984,7 +5984,7 @@ void CraftReplDev::note_retention_cap_locked() {
              HB_DYNAMIC_CONFIG(craft_journal_retention_slots), state_.all_committed_lsn, retained,
              state_.last_append_lsn);
     } else {
-        LOGI("journal retention cap released: all_committed_lsn={} is within it again (tail {})",
+        LOGI("journal retention cap released: the reclaim waits for all_committed_lsn={} again (tail {})",
              state_.all_committed_lsn, state_.last_append_lsn);
     }
 }

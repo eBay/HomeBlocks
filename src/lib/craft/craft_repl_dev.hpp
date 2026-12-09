@@ -1894,7 +1894,8 @@ private:
     int64_t reclaim_floor_locked() const;
     void request_reclaim(bool release = false);
     // all_committed_lsn as the floor takes it: raised, while the cap is on, to keep at most
-    // craft_journal_retention_slots slots below last_append_lsn. Under state_mu_.
+    // craft_journal_retention_slots slots below last_append_lsn, though not past the newest Sync this member applied
+    // (sync_marks_), nor at all without one. Under state_mu_.
     int64_t retained_all_committed_locked() const;
     // Logs the cap starting, or ceasing, to raise all_committed_lsn. Under state_mu_.
     void note_retention_cap_locked();
