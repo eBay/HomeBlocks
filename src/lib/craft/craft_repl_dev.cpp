@@ -7742,7 +7742,10 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         durable_.aborted_upto = aborted_upto_;
         durable_.logged_out_term = logged_out_term_;
         reclaimed_upto_ = std::max(reclaimed_upto_, commit); // a fetch at or below gets reclaimed_below
-        sync_marks_.clear(); // the Syncs this member committed before the snapshot: its log now starts after them
+        // The Syncs this member committed at or below the snapshot: its log now starts after them. One above it,
+        // committed behind the barrier, stays in the log and keeps its effects (above), so it is kept too.
+        while (!sync_marks_.empty() && sync_marks_.front().raft_idx <= meta.raft_idx)
+            sync_marks_.pop_front();
         read_gate_ = gate;
         last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, last_append);
         last_checkpoint_lsn_ = commit;

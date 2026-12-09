@@ -107,10 +107,11 @@ table HomeBlksSettings{
     // The journal retention cap (resync.md 4.8): a member keeps at most this many journal slots below its tail. The
     // set-wide committed prefix (all_committed_lsn) floors the reclaim, and a silent member's stale commit_lsn holds it
     // back; past the cap the reclaim stops waiting for it, up to the newest SyncRSCommitLSN this member has applied
-    // since it started, and that member, once back, needs a snapshot. Only that input is relaxed: a member never
-    // reclaims past its own durable commit, a RetainFrom pin, or a block still held. A local decision, which can't tell
-    // a silent member from a slow one: set it well above the expected catch-up lag. With craft_snapshot_enabled off, a
-    // member it passes stays behind until a partition move replaces it. 0 = no cap.
+    // since it started and above any snapshot it installed since, and that member, once back, needs a snapshot. Only
+    // that input is relaxed: a member never reclaims past its own durable commit, a RetainFrom pin, or a block still
+    // held. A local decision, which can't tell a silent member from a slow one: set it well above the expected catch-up
+    // lag. With craft_snapshot_enabled off, a member it passes stays behind until a partition move replaces it. 0 = no
+    // cap.
     craft_journal_retention_slots: uint64 = 0;
     // With the cap and craft_snapshot_enabled on, a leader compacts its RAFT log past a member the cap left behind, so
     // nuraft sends that member a snapshot: at most once per this many seconds, and only for a member still without a

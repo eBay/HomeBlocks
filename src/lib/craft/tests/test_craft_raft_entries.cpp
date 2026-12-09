@@ -4077,6 +4077,8 @@ TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApp
         EXPECT_TRUE(dev_->is_missing(l)) << "slot " << l;
     EXPECT_FALSE(dev_->is_missing(7));
     EXPECT_TRUE(dev_->durable_state().empty_lsns.contains(7));
+    EXPECT_EQ(dev_->sync_marks_for_test(), (std::vector< std::pair< int64_t, int64_t > >{{8, 110}}))
+        << "still in the log: kept for the log compaction";
     auto const w = homeblocks::detail::sync_get(
         dev_->write(craft::client_hdr{.term = 0, .commit_lsn = -1, .all_committed_lsn = -1}, /*dlsn=*/7,
                     /*addr=*/0, /*len=*/k_page_size, sisl::sg_list{}));
@@ -5205,8 +5207,9 @@ TEST_F(CraftRaftEntriesTest, TheSyncsKeptAreThinnedPastTheirCap) {
     EXPECT_EQ(marks.back(), (std::pair< int64_t, int64_t >{1024, 1124}));
 }
 
-// A snapshot install replaces the log the kept Syncs were in.
-TEST_F(CraftRaftEntriesTest, ASnapshotInstallForgetsTheKeptSyncs) {
+// A snapshot install replaces the log the kept Syncs at or below it were in. One above it stays in the log
+// (AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApplied).
+TEST_F(CraftRaftEntriesTest, ASnapshotInstallForgetsTheSyncsItCovers) {
     with_store();
     journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
     dev_->seed_lsns(5, {});

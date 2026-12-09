@@ -840,6 +840,13 @@ void HomeBlocksImpl::compact_craft_logs() {
                 // nuraft reads the log off its lock against its own compactions anyway; left to HomeStore: the
                 // compacted index it records can go back (bounding later truncations only), and it reads the durable
                 // index unlocked, as get_last_append_lsn() does.
+                // ponytail: `through` bounds what this asks for, not what nuraft compacts on the snapshot: as on each
+                // of its own, its reserved entries back, up to HomeStore's truncation boundary, which only rises. That
+                // is past a pinned snapshot only if raised past it from the members' indexes before the receiver
+                // needed it (it joined, or lost its log, since) or while it joins (nuraft reports members only): the
+                // receiver installs it, then gets a newer one, and log_compacted_past() knows only the claims. No
+                // further than nuraft's next snapshot of its own; bounding it, or knowing it, needs HomeStore, whose
+                // ReplDev exposes neither the boundary nor the index it compacted through.
                 manual_craft_snapshot snap;
                 t_manual_craft_snapshot = &snap;
                 try {
