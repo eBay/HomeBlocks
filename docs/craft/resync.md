@@ -13,7 +13,8 @@
 > and where it disagrees with the design.
 > **As built (December 2026).** S7 (login, abort, logout) has since landed (#227, #228, #230), and in places it departs
 > from this design. [s7-departures.md](s7-departures.md) lists each departure, why it was made, and the work it needs.
-> Several departures are intentional, and this design should adopt them.
+> Several departures are intentional, and this design should adopt them. Payload transfer (§4.3, E2) is built
+> (#237–#239, #241). Detached operation (Case 9, §4.10) is described as #242 builds it; that PR is in review.
 
 ## Overview: resync by case
 
@@ -492,19 +493,24 @@ sequenceDiagram
 
 ### Case 9: UBD disappears
 
-If UBD stops without logging out, the leader BM detects it through its lease, heals what
-it safely can, and then takes over as a stand-in so that the replicas fully converge before the next attach.
+If UBD stops without logging out, the leader BM notices through its lease and heals what it safely can. It then
+checks with the other members that UBD is really gone, ends the session, and stands in for UBD, so that the replicas
+fully converge before the next attach. #242 builds this (§4.10).
 
 #### Flow
 
-1. Each BM keeps a lease that UBD's writes and keep-alives reset. BMs never ping UBD: UBD opens every
-   connection. When the leader's lease sees no traffic for T (watchdog), it heals up to UBD's last reported
-   commit point (Case 2).
-2. When UBD's lease expires, the leader commits **InternalLogout** through RAFT. Replicas reject the old
-   session from then on.
-3. The leader acts as a stand-in for UBD: it runs a login without a UBD (Case 4), which converges every replica
-   to one starting point.
-4. It keeps healing laggards until a real UBD logs in.
+1. Every BM notes when UBD last reached it: a term-valid write, read, keep-alive, Resolve, login or logout. BMs never
+   ping UBD, because UBD opens every connection. An idle UBD sends every member a keep-alive about every 20 s. When
+   the leader sees no UBD traffic for T (the watchdog, 30 s by default), it heals up to UBD's last reported commit
+   point (Case 2).
+2. When the leader has heard nothing from UBD for the lease (5 minutes by default), it asks the other members when
+   they last heard from UBD. UBD writes to every member, reads from any one and broadcasts its keep-alives, so a UBD
+   cut off from the leader alone is still working. If a member heard from it within the lease, the session stays.
+3. Otherwise the leader commits **InternalLogout** through RAFT. Replicas reject the old session from then on.
+4. The leader stands in for UBD at once. It runs a login without a UBD (Case 4), which fences the members and
+   converges every replica to one starting point, under the next term.
+5. Until a real UBD logs in, the leader proposes that starting point again, once a lease, while a replica is still
+   behind it.
 
 ![Figure 9](resync-diagrams/fig9.png)
 
@@ -516,12 +522,14 @@ sequenceDiagram
     participant L as Leader
     participant R as Replicas
     C-xC: stops (crash or detach)
-    Note over R: no UBD traffic for T: watchdog fires
+    Note over L: no UBD traffic for T: watchdog fires
     L->>R: heal up to UBD's last commit point (Case 2)
-    Note over L: lease expired
+    Note over L: no UBD traffic for the lease (5 min)
+    L->>R: when did you last hear from UBD?
+    R-->>L: longer ago than the lease
     L->>R: RAFT: InternalLogout
-    L->>R: stand-in login: fence, converge, InternalLogin (no UBD)
-    L->>R: keep healing laggards
+    L->>R: stand-in login: fence, converge, InternalLogin (no UBD, next term)
+    L->>R: once a lease, while a replica is behind: Sync to the same point again
     Note over L,R: The next real login finds every replica already converged
 ```
 
@@ -532,7 +540,14 @@ sequenceDiagram
 #### Guarantees
 
 - **Healing never depends on UBD being alive.**
+- **A UBD cut off from the leader alone keeps its session.** The leader logs UBD out only when it has heard nothing
+  for the lease, at least one other member in the session answers its question, and none of those heard from UBD
+  within the lease.
 - **The stand-in uses the login path**, so it inherits Case 4's safety argument instead of needing its own.
+- **A UBD that comes back** gets STALE_TERM on its next op and must re-attach. Its login takes a term above the
+  stand-in's. No acknowledged write is lost.
+- **After UBD's own logout** the leader waits a lease before standing in, so a UBD that logged out to move has time to
+  log in again first.
 
 ### Decisions taken
 
@@ -543,6 +558,7 @@ sequenceDiagram
 | Snapshot receive | Merge onto the existing B-tree; every batch replaces its whole LBA range | Open question 9 |
 | Failed writes | Error to the application, which (XFS) goes offline; the volume detaches and the slot is filled or marked Empty at the next login (Case 3) | UBD resending the write; a mid-session leader resolution round |
 | Who drives resync | The CRAFT BM side (leader BM); data moves BM to BM | UBD driving or carrying resync |
+| Detached UBD (Case 9) | A lease on the leader, checked with the other members before it logs UBD out; then a stand-in login with token 0, whose starting point is proposed again once a lease while a replica is behind (§4.10) | A lease on the leader alone; members resyncing on their own when keep-alives stop; followers vetoing the logout at pre-commit (§6) |
 | Region-level delta snapshots | Later optimization | — |
 
 ---
@@ -691,7 +707,7 @@ tooling, not for HomeBlocks.
 | Failed writes resolved at login only (§4.4) | `request_resolution` | **Keep as stub**; client side in craft_client (PR F) |
 | Reclaim floor, persistence (§4.8, §4.11) | `TODO(S8)` | **New** (S8) |
 | Snapshot (§4.9) | `CraftGroupListener` snapshot callbacks (stubs) forwarded to `CraftReplDev` | **New** (SN1–SN4) |
-| Lease, logout, stand-in (§4.10) | `touch_watchdog`, `logout` | **New** (later) |
+| Lease, logout, stand-in (§4.10) | `logout`, `check_lease`, `lease_logout`, `stand_in`, `heal_detached` | **Built**: logout #230; lease, stand-in and heal #242 (in review) |
 
 ## 4. Design
 
@@ -707,7 +723,8 @@ acked write) depends on which slots might still be in flight:
 | **Periodic checkpoint** (every *K* dLSNs or *T* seconds of applied progress) | leader | `F_seen` | Every slot ≤ `F` is resolved client-side (acked or provably Empty), so nothing is in flight |
 | **Watchdog** (no client IO for `T_ka`) | leader | `F_seen` | Same as periodic |
 | **Member catch-up** (after snapshot, or a returning voter) | leader | `F_seen` | Same as periodic |
-| **Stand-in** (after `InternalLogout` commits) | leader | `max(quorum.last_append)` under quiesce | Implemented as a **login with no client** (§4.10) |
+| **Stand-in** (after `InternalLogout` commits: at once after the lease's logout, a lease after the client's own) | leader | `max(quorum.last_append)` under quiesce | Implemented as a **login with no client** (§4.10, #242) |
+| **Stand-in heal** (once a lease, while a member in the stand-in's session is behind) | leader | The last Sync's watermark | No client is attached, and the watermark is already committed. The Sync carries no verdicts, so it only fills |
 
 `F_seen` is the highest `client_hdr.commit_lsn` the leader has received in the current term. The client
 broadcasts every write, so the leader sees `F` on its own IO path. After a leader change `F_seen` starts at the
@@ -812,8 +829,8 @@ abort/restart when: term changes (InternalLogin applied -> truncation happened),
 #### Payload transfer (E2)
 
 > **Status (2026-12-09).** Built. #237 wires the peer fetch verbs over the group's data RPC, #238 adds the RAFT-term
-> fence, and #239 serves a data slot's bytes. The rest of this section is the design as built. The one known gap left
-> is a bounded block leak at a crash (below), which a follow-up closes.
+> fence, #239 serves a data slot's bytes, and #241 closes the crash leak #239 left (below). The rest of this section
+> is the design as built.
 
 A first attempt inside #200 showed that reading a slot's bytes through the index is not enough: the index holds only
 each LBA's newest version, and a block freed after an overwrite can be handed to another write while an older
@@ -854,9 +871,10 @@ slot's journal record still names it. The design answers each question that rais
   checksums (`carries_payload()`). The peer transport applies the same check before accepting a reply, so a range
   fetch moves to the next member rather than being handed the same donor's bad bytes on every pass. When members'
   copies disagree, pre-resolution prefers one that passes.
-- **Restart.** The held list and the block map live in memory. Recovery reads the records in (floor, commit]: their
-  blocks go back into the map, and each block of theirs the restored index no longer maps goes back on the held
-  list, owned by its record. It is freed with that record's reclaim: nothing maps it, and its owner isn't applied
+- **Restart.** The block map and the held list live in memory. The exception is the held blocks that no record names:
+  the image keeps those (#241, below), and recovery restores them. Recovery reads the records in (floor, commit]:
+  their blocks go back into the map, and each block of theirs the restored index no longer maps goes back on the
+  held list, owned by its record. It is freed with that record's reclaim: nothing maps it, and its owner isn't applied
   again, so nothing can supersede it again. Slots above the frontier are applied again, which supersedes their blocks
   anew. Behind an unfinished snapshot install the scan is skipped, as the install drops those records when it
   completes.
@@ -867,16 +885,26 @@ slot's journal record still names it. The design answers each question that rais
   same way, durably, before it frees anything at the frontier.
 - **Cost.** Superseded blocks that a record still names stay allocated until that record is reclaimed: recently
   written blocks that were overwritten, which a lagging peer may still need. Cold overwrites cost nothing extra. The
-  journal block map costs memory in proportion to the journal window, about 80 bytes per data record.
+  journal block map costs memory in proportion to the journal window, about 80 bytes per data record. Each block
+  listed in the image (#241, below) adds 24 bytes to it until the block is freed.
 - **Memory bound and blocking reads.** One reply carries at most 1 MiB of slot data and 256 slots
   (`k_peer_fetch_max_slots`), and the requester follows `next`. Block reads go through `read_data` on a worker, never
   with `read_sync()` on the apply queue or a client reactor (SDSTOR-26851).
-- **Known gap: a bounded leak at a crash.** A block whose owner's record is already gone when it is superseded (a cold
+- **A crash leak, closed by #241.** A block whose owner's record is already gone when it is superseded (a cold
   overwrite, or a reclaim already running to a target past the owner) can come back after a crash only by replaying
   the overwrite. If a checkpoint flushed the index past the overwrite before the frontier recorded it, the replay
-  supersedes nothing and the block leaks. It is at most what one interval between frontier updates supersedes, and
-  never corruption. The code before E2 had the same exposure for every superseded block. A follow-up makes these
-  blocks durable themselves (a held list saved with each checkpoint and before each free).
+  supersedes nothing. With #239 alone the block then leaked, as every superseded block could before E2. #241 lists
+  such a block in the durable image (`CraftDurableState::held_blocks`, image v9: the replacing slot, the owner and
+  the block). The list is saved with every checkpoint's image (`CraftCheckpointConsumer`), alongside the index flush
+  that could strand the block, and restored at a restart.
+  - A listed block keeps its owner. It goes only once that owner's record is under the persisted floor, so a reclaim
+    that fails leaves the record servable.
+  - Before a listed block is freed, it is removed from the image and the image is saved: an image still listing it
+    would free it a second time after a crash, once the allocator may have handed it out. A crash between the two
+    leaks it instead. If the save fails, the block goes back on the list and the next successful save releases it.
+  - What is left: a crash in the middle of a checkpoint, after its index flush but before its image save (HomeStore
+    flushes its consumers in parallel), can still leak a block. Closing that would need an image save before every
+    index write that supersedes anything, a meta write on the commit path.
 - **Probe, then fetch from one holder (§4.2).** Pre-resolution still takes each payload from every member
   (`fetch_from_quorum`). That costs bandwidth only for slots the leader lacks, which are few in normal operation.
   Deciding from `probe_slots` (§4.7, craft_client 0.9.0) and fetching from one holder is deferred until that
@@ -1010,7 +1038,7 @@ The opcodes keep the request-odd/response-even convention. `k_max_op` is bumped.
 
 | Op | Code | Request | Response |
 |---|---|---|---|
-| `get_rs_commit_lsn` | 17/18 | add `partition_id[16]`, `leader_raft_term` | add `session_term`, `fence_term` (so a new leader can find unfinished logins, §4.6) |
+| `get_rs_commit_lsn` | 17/18 | add `partition_id[16]`, `leader_raft_term` | add `session_term`, `fence_term` (so a new leader can find unfinished logins, §4.6); `client_quiet_ms` (§4.10) |
 | `fetch_data` (v2) | 19/20 | `partition_id`, `session_term`, `range_count`, `max_bytes`, body: `[lo, hi]` i64 pairs | `session_term`, `slot_count`, `next` (continuation dLSN, −1 = done), `reclaimed_below` (−1 = none), then descriptors and data as today |
 | `probe_slots` (new) | 21/22 | `partition_id`, `leader_raft_term`, `session_term`, `[lo, hi]`; at login also the login term, which fences like the poll (§4.2) | `commit_lsn`, `last_append_lsn`, `journal_floor`, `session_term`, `fence_term`, `snapshot_receiving`, `snapshot_sessions_served`, body: run-length intervals tagged `held_data`, `held_zero`, `tombstone` (absent = gaps) |
 
@@ -1025,6 +1053,11 @@ The opcodes keep the request-odd/response-even convention. `k_max_op` is bumped.
   data from a responder whose `session_term` is below its own for any slot above that session's truncation point
   (the responder has not applied that `InternalLogin` yet, so its copy may be an old session's). Login's own rounds
   run before `InternalLogin`, at the current session, so they still pre-resolve earlier-session data as intended.
+- **The client's quiet time** (#242, craft_client 0.8.2). A `get_rs_commit_lsn` reply says how long ago its member
+  last took an op from the client of its session. A leader whose lease says the client is gone asks the other members
+  first (§4.10). The field takes reserved bytes, and the reply stays 48 bytes: flag bit 0 (`k_poll_rsp_client_quiet`)
+  at byte 41, and a saturating `uint32` of milliseconds at bytes 44–47. With the flag clear the member reports
+  nothing: it hasn't heard from the client since it started, or it runs older code.
 - **Ownership:** `do_fetch` returns `owned_data` (a refcount), so serialization outside `mu_` is safe (D7).
 - **Concurrency:** `CraftTcpPeer` gets a per-connection mutex now, and a small connection pool or io_uring
   multiplexing later (D8).
@@ -1041,7 +1074,8 @@ floor = min(checkpointed commit_lsn, all_committed_lsn)
 ```
 
 `all_committed_lsn` already arrives in every `client_hdr` (the client computes it as the min of the members'
-`commit_lsn`). The leader's stand-in computes it from probes when no client is attached. A member never re-fetches
+`commit_lsn`). With no client attached nothing raises it: the stand-in doesn't compute it (#242), so the floor stays at
+the client's last report until a client logs in again. That only delays reclaim. A member never re-fetches
 below its own monotonic `commit_lsn`, so a stale min is merely conservative. A replica that just installed a
 snapshot reports `commit_lsn = W` (§4.9), which holds every member's floor at or below `W` until it has fetched
 the writes above `W`. That report comes too late for the transfer itself, and a learner is not in UBD's member list,
@@ -1250,18 +1284,75 @@ member journals once the install has finished. A catching-up learner is not a cl
 
 ### 4.10 Detached operation: logout, lease, and the stand-in
 
-- **Lease detection:** each member arms a recurring `Watchdog` timer per active session, reset by every
-  term-valid IO or `keep_alive`. This finishes the "deferred seam" in `do_keep_alive`.
-- **Expiry on the leader:** the leader first runs a watchdog round (target `F_seen`, safe while the client may
-  still be alive). If the lease has fully expired, it proposes `InternalLogout{term}`. Once that commits, members
-  clear the session and reject old-term IO.
-- **Stand-in:** after `InternalLogout` commits, the leader runs **a login with no client**: a quiesce poll, a
-  round to `max(quorum.last_append)`, and `InternalLogin{token = 0, term + 1, rs}`. Reusing the login path means
-  the stand-in inherits its safety argument (quiesce plus apply-time truncation) instead of needing a separate
-  one. With no client attached there is no live tail, so the periodic trigger keeps healing laggards (target =
-  last `rs`) until the next real `InternalLogin`. Because the stand-in replaces the owner token with 0, the
-  previous client's re-login is a **fresh** login, not an owner-presented re-login (the wiki's "accept only the
-  current owner" rule). That is correct: its session ended at `InternalLogout`.
+> **Status (2026-12-09).** The client's own `logout()` is built (#230). The lease, the stand-in and its healing are
+> built in #242 (in review), on by default (`craft_lease_timeout_ms`, 5 minutes). The members' word needs craft_client
+> 0.8.2 (merged). This section is the design as #242 builds it.
+
+**Why the session ends first.** While a session is open, healing can go only up to `F_seen` (§4.1): a slot above it
+may still be in flight from a live client, and only a login's poll fences the members against that. So the leader
+logs out a client that has gone, and then runs a login of its own, the stand-in, to converge the rest.
+
+- **Contact, with no timer per session.** Every member notes the time of the client's last term-valid op: a write, a
+  read, a `keep_alive`, a Resolve, a login (at its start and at its end) or a logout. The stand-in's own login
+  doesn't count, and members never ping the client. The leader checks once a second, on the tick that expires
+  overdue requests (`check_lease()`). It does nothing while a login is running, while it isn't leading and ready for
+  traffic, or while a newer login hasn't applied here yet.
+- **The lease.** `craft_lease_timeout_ms` is 300000 by default, and 0 turns detached operation off. It is capped at
+  4294967295 ms (about 49.7 days), the longest quiet a member can report. A new leader starts the lease at its
+  election, so the client gets a whole lease from it. Five minutes is about 15 idle keep-alives (ublkpp sends one
+  every 20 s on an idle queue) and ten watchdog periods.
+- **The members' word.** Once the client has been quiet here for the lease, the leader asks every other member when it
+  last heard from the client (`client_quiet_ms` in the `get_rs_commit_lsn` reply, §4.7). The poll fences no one.
+  The client writes to every member, reads from any one and broadcasts its keep-alives, so a client cut off from the
+  leader alone still works, and logging it out would fail its next op. The rules:
+  - Only a member in the session can vouch. One behind it hasn't taken the session's ops yet. One past it has
+    committed a newer login, which ends the session anyway, so the leader leaves it alone.
+  - If a member in the session heard from the client within the lease, the session stays. The leader asks again once
+    that member's word is a lease old.
+  - If no member in the session answers (in a group that has others), the leader tries again a lease later. A peer
+    plane that stays down keeps the session, as with no lease.
+  - A member that reports nothing (it hasn't heard from the client since it started, or it runs older code) counts as
+    an answer that can't vouch.
+  - No clocks are compared: each member reports an age, measured on its own clock.
+- **Logout.** Otherwise the leader checks again under the locks a client's logout takes, and proposes the same
+  `InternalLogout` the client's `logout()` would. Once it commits, members reject the old session.
+- **Stand-in.** After the lease's own logout the leader stands in at once, because the client has been quiet for the
+  lease everywhere the leader asked. After the client's own logout it waits a lease, so a client that logged out to
+  move has time to log in again first. The stand-in is **a login with no client**: the poll fences the members, the
+  round fills or verdicts Empty every slot up to the highest any member holds (`max(quorum.last_append)`), and the
+  Sync and `InternalLogin{token = 0}` commit it, under a term above the old session's. Reusing the login path means
+  the stand-in inherits that path's safety argument (quiesce plus apply-time truncation) instead of needing its own.
+  Token 0 (`k_stand_in_token`) marks the stand-in's session, which the lease heals and never logs out, so a client's
+  login with token 0 is refused (`invalid_argument`).
+- **Healing.** A member's catch-up gives up after a few failed passes, and only a Sync starts it again, which no
+  client sends now. So once a lease the leader polls the members. While one in the stand-in's session is behind the
+  last Sync's watermark (the leader included), the leader proposes that watermark again, with no verdicts. That Sync
+  only fills: the watermark is already committed, and no client is attached. A heal gives way to a login or logout
+  that holds the round lock.
+- **Yielding.** The stand-in yields to a client's login, which replaces its session as it would any other. A login
+  that finds the stand-in's login running gets `busy` and retries. The stand-in replaces only the session it was
+  chosen for. If a login replaced that session meanwhile (even one logged out again since), the stand-in stops, and
+  the next tick looks at the new session afresh.
+- **A client that comes back.** Its session ended at `InternalLogout`, so its next op gets STALE_TERM (an I/O error
+  to the application), and it must re-attach. The re-attach is a **fresh** login, not an owner-presented re-login
+  (the wiki's "accept only the current owner" rule), and it takes a term above the stand-in's. No acknowledged write
+  is lost: the stand-in's round kept every slot that any member held.
+- **One step at a time, on the leader only.** One step (a logout, a stand-in or a heal) runs at a time. A failed step
+  is tried again a lease later: each step polls the members, and a member that's down makes every try last its whole
+  timeout. `stop()` cancels a running step. Only the leader acts, because only it can propose the logout and run the
+  stand-in's login, and the members' word decides only once its own lease has expired.
+- **Rolling upgrade.** A member on 6.0.51 or older can't report the client's quiet time. Until every member is
+  upgraded, only the leader and the upgraded members can keep a session. A client cut off from the leader that
+  reaches only old members is logged out: its next op gets STALE_TERM, it re-attaches, and no acknowledged write is
+  lost. Set `craft_lease_timeout_ms` to 0 for the upgrade to avoid that. A leader on older code has no lease.
+
+*Rejected:*
+- **A lease on the leader alone** (#242's first version). The client's IO doesn't go through the leader, so a client
+  cut off from the leader alone would be logged out while it still works.
+- **Members resyncing on their own when the keep-alives stop.** A member that stops hearing from the client may only
+  be cut off from it. Healing past `F_seen` needs the fence, which only a login's poll raises, and the Sync that
+  commits a watermark is the leader's to propose. Up to `F_seen`, the leader's watchdog already heals (§4.1).
+- **Followers vetoing the logout at pre-commit** (§6).
 
 ### 4.11 Threading, persistence, observability
 
@@ -1328,7 +1419,8 @@ N = 3, members A, B, C, leader A unless stated.
 | **C down for an hour (past retention)** | The RAFT log was compacted with the cleanup floor, so C is behind it and the leader's nuraft sends C a snapshot: control state and `W`, then every LBA region. C then fetches the writes above `W` from any member. The leader keeps C at priority 0 throughout. | Re-admitted when its `commit_lsn` certificate reaches the client's view. No promotion gate, because C is already a voter. |
 | **C online but its data path failed for hours** (current on RAFT) | Every RAFT entry was applied, but fetches kept failing until retention passed C, after which it gets `reclaimed_below` and says so in its probe replies. Compaction alone would never send C a snapshot, so the leader removes C and re-adds it as a learner (`replace_member`); nuraft then sends the snapshot as above, and C is promoted back once it passes the gate. | The C2 case: recovered, not stuck. C could not win an election meanwhile (priority 0). |
 | **The leader crashes mid-snapshot** | The new leader's nuraft sends C a snapshot of its own, with a new snapshot index. C sees the new index and starts over; every batch replaces its whole range, so what the old leader sent is overwritten. If C itself crashes instead, it resumes the same snapshot from its saved region cursor. | Correct, at the cost of a restart. |
-| **Client vanishes** | The watchdog round heals up to `F_seen`. The lease expires, `InternalLogout` commits, and the stand-in login converges everyone to `max(quorum.last_append)`. | The volume is fully converged before the next attach, so the next login is cheap. |
+| **Client vanishes** | The watchdog round heals up to `F_seen`. After the lease A asks B and C; neither heard from the client within it, so `InternalLogout` commits, and the stand-in login converges everyone to `max(quorum.last_append)`. Once a lease, while a member is behind, A proposes that watermark again. | The volume is fully converged before the next attach, so the next login is cheap. |
+| **The client is cut off from A only** | A hears nothing for the lease and asks B and C. B heard from the client within the lease, so the session stays, and A asks again once B's word is a lease old. | A working client keeps its session. Its writes still reach a quorum (B and C). |
 
 ---
 
@@ -1368,6 +1460,14 @@ by re-adding it as a learner instead (§4.9).
 `srv_state` (through our state manager and a group restart, or a small NuRaft fork API), or a leader-side fork API
 marking a peer as needing a snapshot. *Rejected for now:* both need NuRaft changes; `replace_member` already exists
 and is needed for S10 anyway.
+
+**Followers veto the logout at pre-commit.** The leader would propose `InternalLogout` on its own lease, and a
+follower that still hears from the client would refuse the entry in `on_pre_commit`. *Rejected:* RAFT can't do
+that. HomeStore ignores `on_pre_commit`'s result (`RaftStateMachine::pre_commit_ext`), and NuRaft has stored the
+entry before it calls it. The leader and one follower already make a majority, so the third member's refusal couldn't
+stop the commit. RAFT has no way to abort one entry either: an entry refused but kept would stall the log behind it.
+Deciding at commit from each member's own state (the keep-alives it saw) would make members apply the same entry
+differently. So the leader asks the members first, and proposes the logout only if none of them vouches (§4.10).
 
 **Server-side fan-out variant** (`docs/peer-plane.md`, parked). It would make the peer plane hot. Nothing here
 forecloses it. Its `appended_upto` watermark is computable from the same Missing intervals §4.3 maintains.
@@ -1437,14 +1537,15 @@ coverage** for `src/lib/craft/` and for every function a PR adds or changes (the
 | **E. Catch-up and fetch v2** | HomeBlocks + craft_client | this work, with S9 | Async catch-up with retry and backoff; chunked range fetch (`max_bytes`, continuation, `reclaimed_below`); term, session and partition fence on peer requests; periodic trigger; `peer.hpp` codec v2 + version bump | H4, H7, H8 |
 | **F. UBD side** | craft_client | this work | Stop calling `request_resolution` on a failed write; drop the connection on any send failure (D17); data digests on by default for peer traffic | D3, D4, D11, D17 |
 | **E1. Catch-up retry + range fetch** ([#200](https://github.com/eBay/HomeBlocks/pull/200)) | HomeBlocks | this work | Retry with backoff; range-based, byte-bounded `fetch_range` with continuation and `reclaimed_below` (callee side) | H4, H7 (callee) |
-| **E2. Payload transfer** | HomeBlocks | #237, #238, #239 (merged) | §4.3, "Payload transfer (E2)": bytes served through the journal record with a check after the read; a superseded block freed once the overwrite is durable and its owner's record reclaimed (journal block map), the reclaim waiting for durable overwrites; the floor durable before frees; the requester and transport checking bytes against checksums; restart and upgrade handling; 1 MiB / 256-slot replies. Follow-up: a durable held list for the bounded crash leak | H7 (data) |
+| **E2. Payload transfer** | HomeBlocks | #237, #238, #239, #241 (merged) | §4.3, "Payload transfer (E2)": bytes served through the journal record with a check after the read; a superseded block freed once the overwrite is durable and its owner's record reclaimed (journal block map), the reclaim waiting for durable overwrites; the floor durable before frees; the requester and transport checking bytes against checksums; restart and upgrade handling; 1 MiB / 256-slot replies; the held blocks no record names kept in the image, closing the crash leak (#241) | H7 (data) |
 | **S8a. Durable state + restart** | HomeBlocks | this work | `CraftStateStore` / `CraftDurableState` written ahead of each control change (§4.11); restart restores it and rebuilds the range from the journal; replay-safe re-apply; checkpoint trigger reports whether it flushed; Sync/catch-up advance goes through `commit()` | H6, H9 |
 | **S8b. Journal reclaim** | HomeBlocks | this work | Floor `min(durable_commit_lsn, all_committed_lsn)`; journal truncate below it; `fetch_range` reports `reclaimed_below` | — |
 | **SN1. Snapshot context** | HomeBlocks | this work | `CraftGroupListener` forwards the snapshot callbacks to `CraftReplDev`, and creates the volume from object `0 | 0` on a member that has none (bootstrap); `create_snapshot` / `last_snapshot` / `apply_snapshot` persist the context in a per-volume superblock | — |
 | **SN2. Snapshot donor** | HomeBlocks | this work | Object id codec, sealed object header, the region iterator in `read_snapshot_obj` (metadata, checksum-verified region batches, trailer with `W_hi`, resend and resume), `free_user_snp_ctx`; on the first object 0 of a context: pin `RetainFrom{W, L}`, wait for every journal source (not snapshot recipients) to apply it, then validate the retained tail, otherwise clear it and regenerate the snapshot; clear the pin when no transfer of `L` is active and every member reached `W` | — |
 | **SN3. Snapshot receiver** | HomeBlocks | this work | `write_snapshot_obj`: control-only install when `W` is below its own `commit_lsn` (uncertified tail dropped, reads gated); install barrier with drain and install epoch, range replace, resume on the same transfer identity only, resumable region cursor persisted after a checkpoint flush, completion (whole journal dropped, `journal_floor = W`, `commit_lsn = W`, `(W, S]` missing), IO gate while installing and a persisted read gate up to `G` after; control-state merge with fence reconciliation | — |
 | **SN4. Triggers** | HomeBlocks | this work | RAFT-log compaction following the cleanup floor (`trigger_snapshot_creation`); the C2 re-add as a learner (with S10) | C2 |
-| Later | HomeBlocks | tbd | Lease / `InternalLogout` / stand-in; membership promotion gate (S10) | — |
+| **Detached operation** | HomeBlocks + craft_client | #230 (merged), #242 (in review), craft_client #11 (0.8.2, merged) | §4.10, Case 9: the client's `logout()` (#230); the lease, checked with the members through `client_quiet_ms` in the `get_rs_commit_lsn` reply; `InternalLogout` on expiry; the stand-in login (token 0); healing once a lease | — |
+| Later | HomeBlocks | tbd | Membership promotion gate (S10) | — |
 
 PR A should land after the S7/S9 owner agrees the entry formats (`InternalLogin` v2, `LoginAborted`), because
 their login code proposes them.
@@ -1570,7 +1671,7 @@ non-convergence is open question 10.
 | **G12** | **A snapshot may never converge** under a sustained write rate. | The member never rejoins, and the source's journal pin keeps growing (one member, lease-bounded). | **Decide** (open question 10). |
 | **G13** | **No QoS.** Catch-up and snapshot traffic are unthrottled against client IO, or they starve behind it. | Latency spikes during resync, or resync never finishes. | **Design.** Token-bucket limits per partition and per node, with a floor that guarantees progress. |
 | **G14** | **Journal growth while a member lags or a snapshot is pinned.** Every member holds the journal. | Risk of a full disk on healthy members. | **Design.** A journal budget per partition, an alert, and the retention cap (open question 7 decides who owns it). |
-| **G15** | **No defaults for any configuration value:** probe timeout, periodic K/T, watchdog `T_ka`, backoff, `R`, freeze bound, chunk size, in-flight bytes. | The design cannot be sized or reviewed for latency or space. | **Design.** A defaults table, after measurements on the test cluster. |
+| **G15** | **Few measured defaults.** The code now has some, none of them measured: the watchdog `T_ka` (30 s), the lease (5 min), the probe and fetch timeout (5 s), the login timeout (30 s), the catch-up backoff (100 ms doubling to 5 s, stopping after 10 failed passes) and the reply size (1 MiB, 256 slots). Still none for periodic K/T, `R`, the freeze bound and in-flight bytes. | The design cannot be sized or reviewed for latency or space. | **Design.** A defaults table, after measurements on the test cluster. |
 
 ### 9.4 Operations and lifecycle
 
