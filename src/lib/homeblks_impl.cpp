@@ -789,6 +789,55 @@ void HomeBlocksImpl::expire_overdue_craft_waits() {
     }
 }
 
+// HomeStore's trigger_snapshot_creation() takes a snapshot at the last commit and compacts the log through `through`.
+// It blocks on two forced checkpoints, so it runs on a thread of its own, which holds off shutdown.
+void HomeBlocksImpl::compact_craft_logs() {
+    // Off, a member put behind the log would wait for a snapshot no leader serves.
+    if (!HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
+    for (auto const& vol : craft_volumes()) {
+        if (vol->is_destroying()) { continue; }
+        auto const dev = vol->craft_dev_ref();
+        auto const rd = vol->rd();
+        if (!dev || !rd) { continue; }
+        auto const through = dev->claim_log_compaction();
+        if (!through) { continue; }
+        auto hold = hold_off_shutdown();
+        if (!hold || is_going_away(*rd)) {
+            dev->log_compaction_done(*through, false);
+            continue;
+        }
+        try {
+            std::thread{[hold = std::move(hold), dev, rd, through = *through, id = vol->id()] {
+                // It reports nothing, and compacts the log only if it took a snapshot: none while nuraft takes one
+                // already, nor with one at the last commit already (it raised the truncation boundary first, so a later
+                // snapshot compacts through `through`, but only as far as nuraft keeps its reserved entries). Its
+                // snapshot is taken on this thread, at the last commit, which is at or past `through`, and counts only
+                // if it can be served (CraftGroupListener::create_snapshot()). Else the claim comes again after the
+                // interval.
+                manual_craft_snapshot snap;
+                t_manual_craft_snapshot = &snap;
+                try {
+                    rd->trigger_snapshot_creation(through, false /* wait_for_commit */);
+                } catch (std::exception const& e) {
+                    LOGE("vol={}: compacting the RAFT log through {} threw: {}", boost::uuids::to_string(id), through,
+                         e.what());
+                }
+                t_manual_craft_snapshot = nullptr;
+                bool const done = snap.taken >= through;
+                if (!done) {
+                    LOGW("vol={}: compacting the RAFT log through {} took no snapshot to serve (one at the last commit "
+                         "already, one being taken, or committing went on): tried again later",
+                         boost::uuids::to_string(id), through);
+                }
+                dev->log_compaction_done(through, done);
+            }}.detach();
+        } catch (std::exception const& e) {
+            LOGE("vol={}: no thread to compact the RAFT log through {}: {}", vol->id_str(), *through, e.what());
+            dev->log_compaction_done(*through, false);
+        }
+    }
+}
+
 void HomeBlocksImpl::stop_craft_proposals() {
     for (auto const& vol : craft_volumes()) {
         if (auto const dev = vol->craft_dev_ref()) { dev->stop_proposing(); }
@@ -851,6 +900,7 @@ void HomeBlocksImpl::start_reaper_thread() {
             [this](void*) {
                 expire_overdue_craft_waits();
                 retry_craft_handoffs();
+                compact_craft_logs();
             },
             true /* wait_to_schedule */);
     }

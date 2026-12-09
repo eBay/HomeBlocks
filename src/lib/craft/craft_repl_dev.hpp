@@ -317,6 +317,13 @@ public:
     virtual bool is_ready_for_traffic() const { return true; }
     // The current RAFT leader's id, nil if none is known: login()'s redirect on a follower.
     virtual craft::peer_id_t leader_id() const { return {}; }
+    // Every other member's last RAFT log index as this member last saw it, learners included: complete only on the
+    // leader (HomeStore's get_replication_status()), where nuraft reports 0 for one that hasn't answered it yet. Empty
+    // if unknown. claim_log_compaction() finds who is behind.
+    virtual std::vector< std::pair< craft::peer_id_t, int64_t > > peer_log_positions() const { return {}; }
+    // This member's last RAFT log index, -1 if unknown. Read at an election: a member that hasn't answered this leader
+    // has no entry past it, and claim_log_compaction() bounds such a member by it.
+    virtual int64_t last_log_index() const { return -1; }
     // Proposes a key-only RAFT entry (no data payload). Completes with the entry's outcome once it has committed and
     // applied on this member, or with an error if replication fails. `deadline`, if given, bounds the wait as
     // craft_raft_propose_timeout_ms does (the earlier of the two wins): a login's proposals end with its deadline.
@@ -1057,6 +1064,25 @@ public:
     }
     uint32_t lba_size() const { return lba_size_; }
 
+    // ── RAFT log compaction after the retention cap (resync.md 4.8, S8) ──
+    // On a leader whose journal the retention cap (craft_journal_retention_slots) reclaimed past the set-wide committed
+    // prefix: the RAFT index to compact the log through, so that every member without the first SyncRSCommitLSN above
+    // the reclaimed slots (one committed at least craft_log_compaction_interval_s ago) is behind the log and nuraft
+    // sends it a snapshot. A member that has that Sync applied every entry up to it, and if its data still fell behind,
+    // only an explicit trigger helps (C2). The least index that puts each such member behind the log: the highest of
+    // their log positions, plus one, where a member that hasn't answered this leader (nuraft reports 0) counts as at
+    // this member's log index at the election (last_log_index()), or at that Sync if that is unknown or later. nullopt
+    // when nothing needs compacting, a claimed compaction runs, the last one ended less than
+    // craft_log_compaction_interval_s ago, this member was elected less than that ago (nuraft knows no follower's
+    // position yet), or the log was compacted that far already. A claim is ended with log_compaction_done().
+    // HomeBlocks claims every second, and compacts with HomeStore's trigger_snapshot_creation() only while
+    // craft_snapshot_enabled: a member behind the log waits for a snapshot.
+    std::optional< int64_t >
+    claim_log_compaction(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    // Ends the claim: `done`, the log is compacted through `through` (no claim is made for it again).
+    void log_compaction_done(int64_t through, bool done,
+                             std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+
     // ── RetainFrom (resync.md 4.8) ──
     // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until unpin_retain(), or until
     // the pin is older than craft_retain_timeout_s or holds more than craft_retain_max_slots slots (then it is dropped
@@ -1167,6 +1193,14 @@ public:
     // Seeds commit_lsn, raising last_append_lsn to it and dropping missing slots at or below it, so the state stays
     // reachable (seed_lsns only touches last_append and missing).
     void seed_commit_lsn(int64_t commit);
+    // The Syncs claim_log_compaction() keeps, as {watermark, RAFT index}, front first.
+    std::vector< std::pair< int64_t, int64_t > > sync_marks_for_test() const {
+        std::lock_guard lk{state_mu_};
+        std::vector< std::pair< int64_t, int64_t > > marks;
+        for (auto const& m : sync_marks_)
+            marks.emplace_back(m.watermark, m.raft_idx);
+        return marks;
+    }
     // The journal's record of slot lsn.
     async_result< JournalSlot > journal_slot_for_test(int64_t lsn) { return journal_->read_slot(lsn); }
     // Seeds the Empty-verdict set and removes those LSNs from missing_lsns_ (resolving any gap they
@@ -1822,11 +1856,20 @@ private:
     //     safety: a fetch of a reclaimed slot fails, it never reads as not held);
     //   - a Sync's verdicts let the commit, and so both of the above, step over the slots they void long before its
     //     apply frees their blocks, which it reads from the slots' journal records (awaiting_free_).
-    // Recomputed when a durable frontier is persisted, on each keep_alive, after a Sync's frees, and every second from
-    // expire_overdue(), which catches a floor writes and reads raised; one runner at a time. Never without a state
-    // store (the journal is then the only copy), nor once the partition faulted.
+    // all_committed_lsn is the one input the retention cap (craft_journal_retention_slots) relaxes: a silent member's
+    // stale commit_lsn holds it back, and past the cap that member is left to a snapshot
+    // (retained_all_committed_locked()). Recomputed when a durable frontier is persisted, on each keep_alive, after a
+    // Sync's frees, and every second from expire_overdue(), which catches a floor writes and reads raised; one runner
+    // at a time. Never without a state store (the journal is then the only copy), nor once the partition faulted.
     int64_t reclaim_floor_locked() const;
     void request_reclaim(bool release = false);
+    // all_committed_lsn as the floor takes it: raised, while the cap is on, to keep at most
+    // craft_journal_retention_slots slots below last_append_lsn. Under state_mu_.
+    int64_t retained_all_committed_locked() const;
+    // Logs the cap starting, or ceasing, to raise all_committed_lsn. Under state_mu_.
+    void note_retention_cap_locked();
+    // Records a committed Sync's watermark and RAFT index for claim_log_compaction(), at its commit. Under state_mu_.
+    void note_sync_mark_locked(int64_t watermark, int64_t raft_idx, std::chrono::steady_clock::time_point at);
     // Raises all_committed_lsn, the reclaim floor's input, to a client's value: never lowers it, so a stale or
     // reordered message can't. -1 means unset and any other negative value is malformed: both are ignored. Nothing
     // bounds a value that is too large here: the floor takes the min with the persisted durable commit frontier. Under
@@ -2378,6 +2421,24 @@ private:
     void checkpoint_done();
     // Completed when the running reclaim ends, for a stop() waiting for it.
     shared< sisl::async::value_awaitable< bool > > reclaim_idle_;
+
+    // ── RAFT log compaction after the retention cap (claim_log_compaction()), all guarded by state_mu_ ──
+    bool retention_capped_{false}; // the cap raised all_committed_lsn when the floor was last requested
+    // Each committed Sync that raised the watermark, in log order: what the reclaim passed goes, so the front is the
+    // first above it, which claim_log_compaction() looks for. Past k_max_sync_marks, every other one behind the front
+    // goes: a member is then taken for behind a Sync a little later than the first above the reclaim.
+    struct SyncMark {
+        int64_t watermark{-1};
+        int64_t raft_idx{-1};
+        std::chrono::steady_clock::time_point at{}; // its commit here
+    };
+    static constexpr size_t k_max_sync_marks = 1024;
+    std::deque< SyncMark > sync_marks_;
+    int64_t log_compacted_through_{-1};
+    bool log_compaction_running_{false};
+    std::chrono::steady_clock::time_point next_log_compaction_{}; // no claim before this
+    std::chrono::steady_clock::time_point led_since_{};           // this member's last on_become_leader()
+    int64_t elected_log_idx_{-1}; // its last RAFT log index then (CraftRaftProposer::last_log_index())
 
     // ── follower catch-up (see request_catch_up()), all guarded by state_mu_ ──
     int64_t catch_up_target_{-1}; // highest Sync watermark handed to the runner

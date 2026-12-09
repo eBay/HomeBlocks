@@ -321,12 +321,38 @@ std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
 
 homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< homestore::snapshot_context > context) {
     auto const lsn = context->get_lsn();
+    auto* const manual = HomeBlocksImpl::t_manual_craft_snapshot; // read before any suspension: set on this thread
     auto const life = life_.enter();
     if (!life) co_return homestore::ok(); // the group is leaving: its record is being removed
     std::lock_guard lk{snapshot_mu_};
     if (auto const last = last_snapshot_locked(); last && lsn <= last->get_lsn()) { co_return homestore::ok(); }
     // Captured now, while the local state is L's: nuraft is still on L's commit (see capture_snapshot_tuple()).
-    auto const meta = capture_snapshot_meta(lsn);
+    std::vector< uint8_t > meta;
+    if (!manual) {
+        meta = capture_snapshot_meta(lsn);
+    } else {
+        // compact_craft_logs()' trigger runs off nuraft's commit thread, which may commit past L meanwhile: the state
+        // read is L's only if no commit ran as it was read and nothing past L had committed (as recapture_snapshot()).
+        // Else nothing is captured, and this snapshot isn't served; the compaction is tried again later.
+        auto const dev = craft_device();
+        auto const rd = device();
+        if (dev && rd && !is_going_away(*rd)) {
+            auto const calls = dev->commit_calls();
+            if (calls.first == calls.second && static_cast< int64_t >(rd->get_last_commit_lsn()) == lsn) {
+                meta = capture_snapshot_meta(lsn);
+                if (dev->commit_calls() != calls || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) {
+                    meta.clear();
+                }
+            }
+        }
+        if (meta.empty()) {
+            LOGW("group={}: snapshot at raft lsn {}, taken to compact the log: nothing captured (committing went on "
+                 "as it was taken, or no replica state to take)",
+                 boost::uuids::to_string(group_id_), lsn);
+        } else {
+            manual->taken = lsn;
+        }
+    }
     // Durable before nuraft compacts the log on it.
     hb_->save_craft_snapshot(group_id_, *context, meta);
     last_snapshot_ = std::move(context);

@@ -518,6 +518,15 @@ A partition's journal is reclaimed below the lower of its persisted durable fron
 `all_committed_lsn` (carried on every op), and below every slot a committed Sync has yet to free. It runs when the
 frontier is persisted, on each `keep_alive`, after a Sync's frees, and every second.
 
+A member that stops committing holds `all_committed_lsn`, and with it every member's journal. The retention cap,
+`craft_journal_retention_slots` (0, off, by default), bounds that: a member's reclaim may go past `all_committed_lsn`
+up to that many slots below its tail, though never past the other bounds above or a snapshot's `RetainFrom` pin. A
+member the cap passed needs a snapshot once back. With `craft_snapshot_enabled` on, the leader compacts its RAFT log
+(HomeStore's `trigger_snapshot_creation()`) past each member that lacks the first `SyncRSCommitLSN` above the reclaimed
+slots, so that nuraft sends it a snapshot: at most once per `craft_log_compaction_interval_s` (60 s), for a Sync
+committed at least that long ago, and not until that long after an election (nuraft knows no follower's position
+before it answers). A member not heard from since the election counts as anywhere in the log as it stood then.
+
 ### Proposals and leadership
 
 Each replica proposes through its volume's RAFT group: on the leader, a resolution (`request_resolution`) commits its
@@ -579,9 +588,10 @@ a restart also removes a replica whose group is gone.
 
 ### Snapshots and member changes
 
-HomeStore compacts each group's RAFT log. CRAFT can't serve a RAFT snapshot yet, so a member that falls behind the
-compaction isn't sent one: it stays behind until a partition move replaces it. `replace_member` returns
-`not_supported`, and membership changes reaching a group are logged, nothing more.
+HomeStore compacts each group's RAFT log, and the leader compacts it past a member the retention cap left behind
+(see Journal reclaim). A member behind the compaction is sent a snapshot while `craft_snapshot_enabled` is on (off by
+default, until every member of a group installs them); off, it stays behind until a partition move replaces it.
+`replace_member` returns `not_supported`, and membership changes reaching a group are logged, nothing more.
 
 ### Limitations
 
@@ -589,8 +599,12 @@ compaction isn't sent one: it stays behind until a partition move replaces it. `
   gives up on one it can't reach, and the receiver then rolls the create back. The partition contract wants the create
   to succeed once two of three members have it, the third joining when it is back (tracked with S8 in
   [subtasks.md](subtasks.md)).
-- No journal retention cap: a member that stops committing holds `all_committed_lsn`, and with it every member's
-  journal (S10).
+- The retention cap is off by default, and each member's own: it can't tell a silent member from a slow one, so a
+  slow member it passes is sent a snapshot it might not have needed.
+- The compaction only catches a member that lacks a Sync, and it waits for that Sync to be
+  `craft_log_compaction_interval_s` old (and, when the last snapshot is at the last RAFT commit already, for the next
+  RAFT entry). A member back before it is sent the Syncs it lacks and leaves the slots its peers reclaimed missing, its
+  `commit_lsn` stopped below them: nothing sends it a snapshot yet (C2 in [resync.md](resync.md), #198).
 - A crash leaks blocks, never frees one twice: those superseded since the last checkpoint, and those it catches
   between the persist of a verdict or a login and the frees that follow.
 - The Empty verdicts and the login history are kept for the partition's lifetime.

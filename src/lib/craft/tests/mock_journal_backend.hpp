@@ -84,6 +84,11 @@ public:
             ids.push_back(test_member_id(i));
         return ids;
     }
+    // peer_log_positions(): each other member's last RAFT log index, as a leader sees it.
+    std::vector< std::pair< craft::peer_id_t, int64_t > > positions;
+    std::vector< std::pair< craft::peer_id_t, int64_t > > peer_log_positions() const override { return positions; }
+    int64_t last_log{-1}; // last_log_index()
+    int64_t last_log_index() const override { return last_log; }
 
     std::optional< std::chrono::steady_clock::time_point > last_deadline; // the deadline the last proposal was given
     bool throw_on_propose{false}; // a proposal that throws, as an allocation failure would
