@@ -1440,7 +1440,7 @@ void CraftReplDev::wake_login_waiters() {
 //     craft_client 3.4); until it does, a CRAFT server maps it to the closest one, because the client must retry
 //     rather than treat the member as down.
 async_result< craft::LoginResult > CraftReplDev::login_with(uint64_t client_token, std::shared_ptr< Canceller > cancel,
-                                                            bool stand_in) {
+                                                            std::optional< uint64_t > stand_in) {
     // A snapshot install drains every op in progress and admits none until it completes (see
     // begin_snapshot_install()).
     auto const admission = admit_op();
@@ -1532,7 +1532,8 @@ async_result< craft::LoginResult > CraftReplDev::login_with(uint64_t client_toke
 
 async_result< craft::LoginResult >
 CraftReplDev::run_login(uint64_t client_token, Canceller& cancel,
-                        std::optional< std::chrono::steady_clock::time_point > deadline, bool stand_in) {
+                        std::optional< std::chrono::steady_clock::time_point > deadline,
+                        std::optional< uint64_t > stand_in) {
     auto const timed_out = [] { return std::unexpected(std::make_error_condition(std::errc::timed_out)); };
     // The session this login replaces: the latest committed login, from replicated state. Committed may not mean
     // applied here yet; the steps below check the session is current, so wait for its apply first.
@@ -1573,12 +1574,16 @@ CraftReplDev::run_login(uint64_t client_token, Canceller& cancel,
         term = latest;
         if (auto r = co_await wait_login_applied(term, cancel); !r) co_return std::unexpected(r.error());
     }
-    // A stand-in replaces only a session its client has left (logged out, by itself or the lease), checked with the
-    // lock held, because a client's login may have installed a session meanwhile: that session keeps its client.
+    // A stand-in replaces only the session it was chosen for (check_lease()), which its client has left (logged out, by
+    // itself or the lease), checked with the lock held, because a login may have committed meanwhile. A client's
+    // session keeps its client. So does one its client has logged out of again (through another leader, while this
+    // waited for the lock): the next tick looks at it afresh, and the election that brought leadership back here
+    // started the lease again, so that client gets a lease to log in again first, as after any logout.
     if (stand_in) {
         std::lock_guard lk{state_mu_};
-        if (!logged_out_at_locked(term)) {
-            LOGI("stand-in: session {} has a client -- not standing in", term);
+        if (term != *stand_in || !logged_out_at_locked(term)) {
+            LOGI("stand-in: chosen for the logged-out session {}, but the session is {} now -- not standing in",
+                 *stand_in, term);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
     }
@@ -3701,7 +3706,7 @@ async_status CraftReplDev::run_detached_step(DetachedStep step, uint64_t term, i
     case DetachedStep::stand_in:
         break;
     }
-    co_return co_await stand_in(std::move(cancel));
+    co_return co_await stand_in(term, std::move(cancel));
 }
 
 async_result< bool > CraftReplDev::lease_logout(uint64_t term, int64_t lease_ns, Canceller& cancel) {
@@ -3779,20 +3784,21 @@ async_result< bool > CraftReplDev::lease_logout(uint64_t term, int64_t lease_ns,
     co_return true;
 }
 
-async_status CraftReplDev::stand_in(std::shared_ptr< Canceller > cancel) {
-    auto const r = co_await login_with(k_stand_in_token, std::move(cancel), /*stand_in=*/true);
+async_status CraftReplDev::stand_in(uint64_t term, std::shared_ptr< Canceller > cancel) {
+    auto const r = co_await login_with(k_stand_in_token, std::move(cancel), /*stand_in=*/term);
     if (r && r->term == 0) // redirected: leadership moved before the login started
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     if (r) {
         LOGI("stand-in: session {} installed with no client, dLSN={}", r->term, r->dLSN);
         co_return ok();
     }
-    // Nothing left to do if a client's login is running, or the session isn't logged out any more: a client's login
-    // installed one (it stands), or this one installed after all (healed from the next tick).
+    // Nothing left to do if a client's login is running, or the session it was chosen for was replaced: by a client's
+    // login (that session stands, and the next tick looks at it, even logged out again), or by this one, installed
+    // after all (healed from the next tick).
     if (r.error() == std::errc::device_or_resource_busy) co_return ok();
     {
         std::lock_guard lk{state_mu_};
-        if (!logged_out_locked()) co_return ok();
+        if (state_.term != term || !logged_out_locked()) co_return ok();
     }
     co_return std::unexpected(r.error());
 }

@@ -286,7 +286,10 @@ checks, on the leader only:
   again, once a lease.
 - **Yielding**: a client's login replaces the stand-in's session as it would any other. A login that finds the
   stand-in's running is `std::errc::device_or_resource_busy` (retry), and a stand-in that finds a client's session in
-  place stops. `client_token` 0 is the stand-in's: a session with it is healed, never logged out by the lease.
+  place stops. A stand-in replaces only the logged-out session it was chosen for: if another session replaced it
+  meanwhile (leadership moved and came back while the stand-in waited, say), even one its client has logged out of
+  again, the stand-in stops, and that session's client gets a lease to log in again first, as after any logout.
+  `client_token` 0 is the stand-in's: a session with it is healed, never logged out by the lease.
 - **Leader-only**: only the leader proposes the logout and runs the stand-in's login. The members' word is asked only
   once this leader's own lease has expired.
 - **A client that comes back** after its session was logged out gets `craft_error::STALE_TERM` on its next op, and must

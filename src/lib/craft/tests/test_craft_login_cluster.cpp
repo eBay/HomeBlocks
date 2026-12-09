@@ -965,6 +965,44 @@ TEST_P(CraftLoginClusterTest, AClientsLogoutDuringTheLeasesPollIsStoodInForALeas
     EXPECT_EQ(cluster_.dev(0).client_token(), CraftReplDev::k_stand_in_token);
 }
 
+// The stand-in is chosen for session 1, which its client logged out of, and waits for the watermark lock. Meanwhile
+// leadership moves to member 1, where the client logs in (session 2) and out again, and comes back. The stand-in
+// leaves session 2 alone: its client gets a lease to log in again, as after any logout, before the leader stands in.
+TEST_P(CraftLoginClusterTest, AStandInLeavesAloneASessionThatReplacedTheOneItWasChosenFor) {
+    LeaseFor const lease{k_lease_ms};
+    auto first = cluster_.login(0, /*client_token=*/42);
+    ASSERT_TRUE(first.has_value()) << first.error().message();
+    ASSERT_TRUE(homeblocks::detail::sync_get(cluster_.dev(0).logout(craft::client_hdr{1, -1, -1})).has_value());
+    auto held = homeblocks::detail::sync_get(cluster_.dev(0).watermark_mutex().lock());
+
+    tick_past_lease(cluster_, 0);
+    ASSERT_TRUE(cluster_.dev(0).detached_running()) << "the stand-in waits for the lock";
+
+    cluster_.elect(1);
+    cluster_.dev(1).on_become_leader();
+    auto second = cluster_.login(1, /*client_token=*/43);
+    ASSERT_TRUE(second.has_value()) << second.error().message();
+    ASSERT_EQ(second->term, 2u);
+    ASSERT_TRUE(homeblocks::detail::sync_get(cluster_.dev(1).logout(craft::client_hdr{2, -1, -1})).has_value());
+    cluster_.elect(0);
+    cluster_.dev(0).on_become_leader();
+    held.reset(); // the stand-in goes on, on this thread
+
+    EXPECT_FALSE(cluster_.dev(0).detached_running());
+    for (auto i : {0u, 1u, 2u}) {
+        SCOPED_TRACE("member " + std::to_string(i));
+        EXPECT_EQ(cluster_.dev(i).term(), 2u) << "not stood in for";
+        EXPECT_EQ(cluster_.dev(i).logged_out_term(), 2u);
+    }
+    cluster_.dev(0).expire_overdue();
+    EXPECT_EQ(cluster_.dev(0).term(), 2u) << "less than a lease since the logout and the election";
+
+    tick_past_lease(cluster_, 0);
+    cluster_.expect_converged({0, 1, 2}, /*dlsn=*/-1, /*term=*/3);
+    EXPECT_EQ(cluster_.dev(0).client_token(), CraftReplDev::k_stand_in_token);
+    EXPECT_FALSE(cluster_.dev(0).logged_out());
+}
+
 class CraftPeerWireTest : public ::testing::Test {
 protected:
     MockCluster cluster_{/*over_wire=*/true};

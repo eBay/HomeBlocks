@@ -1511,11 +1511,12 @@ private:
     // this member knows that login fenced members. Any other abort is the leader's alone (propose_entry()).
     async_status propose_login_aborted(AsyncMutex::Lock const& lock, uint64_t client_token, uint64_t session_term,
                                        uint64_t aborted_term, bool own = false);
-    // login()'s steps, once it is the one login running here; `cancel` is its deadline's. A stand-in replaces only a
-    // session that is logged out (STALE_TERM otherwise): a client that logged in meanwhile keeps its session.
+    // login()'s steps, once it is the one login running here; `cancel` is its deadline's. A stand-in replaces only the
+    // logged-out session it was chosen for (STALE_TERM otherwise): a client that logged in meanwhile keeps its session,
+    // and a session that replaced the chosen one is left to the next tick (check_lease()).
     async_result< craft::LoginResult > run_login(uint64_t client_token, Canceller& cancel,
                                                  std::optional< std::chrono::steady_clock::time_point > deadline,
-                                                 bool stand_in = false);
+                                                 std::optional< uint64_t > stand_in = std::nullopt);
     // on_become_leader()'s work: once this member can serve and is caught up, polls every member without fencing and
     // proposes LoginAborted for the highest fence above its session, unless a login of its own is running.
     // `cancel` is stop()'s: it ends the waits.
@@ -1929,10 +1930,10 @@ private:
     void on_watchdog_tick();
 
     // ── detached operation (docs/craft/resync.md 4.10, Case 9) ──
-    // login(), with the canceller that ends its waits at its deadline (the stand-in's, stop() cancels too), and whether
-    // it is the stand-in's (run_login()).
+    // login(), with the canceller that ends its waits at its deadline (the stand-in's, stop() cancels too). `stand_in`:
+    // the logged-out session the leader stands in for (check_lease()); none for a client's login (run_login()).
     async_result< craft::LoginResult > login_with(uint64_t client_token, std::shared_ptr< Canceller > cancel,
-                                                  bool stand_in = false);
+                                                  std::optional< uint64_t > stand_in = std::nullopt);
     // The leader's next step for a session whose client has gone, from HomeBlocks' timer (expire_overdue()), while
     // craft_lease_timeout_ms is set. One runs at a time (detached_running_):
     //   logout:   the client has been quiet for the lease here: unless another member heard from it within the lease,
@@ -1948,7 +1949,8 @@ private:
     // True once its own InternalLogout for the session at term committed; false if it found nothing to do: the session
     // ended or was replaced, its client came back here, or another member heard from the client within the lease.
     async_result< bool > lease_logout(uint64_t term, int64_t lease_ns, Canceller& cancel);
-    async_status stand_in(std::shared_ptr< Canceller > cancel);
+    // The stand-in's login for the logged-out session at term; nothing to do (ok) once that session is replaced.
+    async_status stand_in(uint64_t term, std::shared_ptr< Canceller > cancel);
     async_status heal_detached(uint64_t term);
     // Proposes InternalLogout for the session at term (logout(), lease_logout()).
     async_status propose_logout(AsyncMutex::Lock const& lock, uint64_t client_token, uint64_t term);
