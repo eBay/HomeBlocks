@@ -4890,6 +4890,10 @@ async_status CraftReplDev::recover() {
     }
     requeue_pending(std::move(*pending));
     recovering_.store(false, std::memory_order_release);
+    // Blocks restored from the image whose bounds the restored frontier and floor already satisfy (a crash after those
+    // were saved, before the release saved the image without them): released now, as nothing else may move a bound on
+    // an idle partition.
+    request_reclaim(/*release=*/true);
     co_return r;
 }
 
@@ -5596,7 +5600,12 @@ void CraftReplDev::request_reclaim(bool release) {
     {
         std::lock_guard lk{state_mu_};
         prune_retain_pins_locked();
-        if (reclaim_running_ || reclaim_stopped_ || installing_.load()) return;
+        if (reclaim_running_) {
+            // Released again before the runner goes idle: its own release may be past already.
+            if (release) release_requested_ = true;
+            return;
+        }
+        if (reclaim_stopped_ || installing_.load()) return;
         // With nothing to reclaim, the runner still runs to free what a newly persisted floor releases.
         bool const reclaim = !reclaim_unsupported_ && reclaim_floor_locked() > reclaimed_upto_;
         if (!reclaim && !release) return;
@@ -5673,14 +5682,17 @@ async_status CraftReplDev::run_reclaim() {
             forget_journal_blocks_upto_locked(persisted_reclaim_floor_);
         }
     }
-    (void)co_await release_held_blocks();
     // Still marked running until the frees are done: a stop() or an install drain that finds the runner idle must find
-    // nothing being freed either.
-    {
+    // nothing being freed either. A release asked for meanwhile (a save that succeeded after one that failed) runs
+    // here too, before the runner goes idle.
+    for (;;) {
+        (void)co_await release_held_blocks();
         std::lock_guard lk{state_mu_};
+        if (std::exchange(release_requested_, false) && !reclaim_stopped_) continue;
         reclaim_running_ = false;
         reclaim_target_ = reclaimed_upto_;
         idle = std::exchange(reclaim_idle_, nullptr);
+        break;
     }
     if (idle) idle->complete(true); // outside the lock: resumes stop()
     co_return ended;

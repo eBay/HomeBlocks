@@ -3505,6 +3505,21 @@ TEST_F(CraftRaftEntriesTest, ABlockHeldWithoutARecordComesBackAfterARestart) {
     EXPECT_EQ(dev_->held_block_count(), 0u);
 }
 
+// A crash after the frontier was saved, before the release saved the image without the block: the restored block's
+// bounds are already met, and the restart releases it, on a partition where nothing else may happen.
+TEST_F(CraftRaftEntriesTest, ARestartReleasesARestoredBlockWhoseBoundsAreMet) {
+    auto image = sample_state();
+    image.empty_lsns.clear();
+    image.sync_watermark = -1;
+    image.durable_commit_lsn = 1;
+    image.held_blocks = {CraftHeldBlock{.replacing = 1, .chunk = 0, .blk = 77}};
+    auto* store = restart(image, page_slots({0, 1}, /*zeros=*/true));
+    EXPECT_EQ(journal_->freed, (std::vector< homestore::blk_num_t >{77}));
+    EXPECT_EQ(dev_->held_block_count(), 0u);
+    ASSERT_TRUE(store->saved.has_value());
+    EXPECT_TRUE(store->saved->held_blocks.empty());
+}
+
 // A save of the image without a released block that fails puts the block back, held and listed; the next successful
 // save releases it again, though neither the frontier nor the floor has moved since.
 TEST_F(CraftRaftEntriesTest, AReleaseWhoseSaveFailedIsRetriedByTheNextSave) {

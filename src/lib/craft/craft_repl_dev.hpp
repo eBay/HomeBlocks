@@ -2186,6 +2186,9 @@ private:
     // A release whose save failed put its listed blocks back: the next successful save releases them again, frontier
     // and floor moved or not. Guarded by state_mu_.
     bool release_retry_{false};
+    // A release asked for while the reclaim runner was busy: the runner releases again before it goes idle, so the ask
+    // isn't lost if its own release was already done. Guarded by state_mu_.
+    bool release_requested_{false};
     // The blocks each journalled data record above the persisted journal floor names, by (chunk, first block) ->
     // (block count, its dLSN), and each such record's keys: so a block an index write supersedes is known to be that
     // record's (journal_owner_locked()). Derived from the journal and rebuilt from it at a restart (rebuild_overlay(),
