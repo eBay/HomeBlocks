@@ -934,6 +934,7 @@ void HomeBlocksImpl::start_reaper_thread() {
             [this](void*) {
                 expire_overdue_craft_waits();
                 retry_craft_handoffs();
+                retry_craft_reconciles();
                 compact_craft_logs();
                 publish_craft_metrics();
             },

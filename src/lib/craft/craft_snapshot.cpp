@@ -134,17 +134,22 @@ std::vector< uint8_t > seal(msg_type type, std::vector< uint8_t > payload, uint1
     return out;
 }
 
-std::optional< snapshot_object > decode_meta(reader& r, bool with_donor) {
+std::optional< snapshot_object > decode_meta(reader& r, uint16_t version) {
     snapshot_meta m;
     uint32_t def_len{0};
     if (!(r.get(m.raft_idx) && r.get(m.digest) && get_tuple(r, m.tuple) && r.get(m.lba_size) && r.get(m.total_lbas) &&
           r.get(m.region_lbas) && r.get(m.region_count) && r.get(def_len) && r.get_bytes(m.volume_def, def_len)))
         return std::nullopt;
-    if (with_donor) {
+    if (version >= k_version_meta_donor) {
         std::vector< uint8_t > donor;
         if (!r.get_bytes(donor, m.donor.size())) return std::nullopt;
         std::copy(donor.begin(), donor.end(), m.donor.begin());
-        if (m.donor.is_nil()) return std::nullopt; // version 2 only carries one
+        if (m.donor.is_nil()) return std::nullopt; // versions 2 and 3 only carry one
+    }
+    if (version >= k_version_meta_exposure) {
+        uint32_t exposure_len{0};
+        if (!(r.get(exposure_len) && r.get_bytes(m.exposure, exposure_len))) return std::nullopt;
+        if (m.exposure.empty()) return std::nullopt; // version 3 only carries one
     }
     if (!r.done()) return std::nullopt;
     if (m.raft_idx < 0 || !valid_tuple(m.tuple) || tuple_digest(m.tuple) != m.digest) return std::nullopt;
@@ -234,10 +239,18 @@ std::vector< uint8_t > encode(snapshot_meta const& m) {
     w.put(m.region_count);
     w.put(static_cast< uint32_t >(m.volume_def.size()));
     w.put_bytes(m.volume_def.data(), m.volume_def.size());
-    if (m.donor.is_nil()) return seal(msg_type::meta, w.take());
+    if (m.donor.is_nil()) {
+        // An exposure is stamped with the donor, as the meta is served: never alone.
+        RELEASE_ASSERT(m.exposure.empty(), "a snapshot meta with an exposure of {} bytes and no donor",
+                       m.exposure.size());
+        return seal(msg_type::meta, w.take());
+    }
     std::vector< uint8_t > const donor(m.donor.begin(), m.donor.end()); // uuid's layout differs across Boost versions
     w.put_bytes(donor.data(), donor.size());
-    return seal(msg_type::meta, w.take(), k_version_meta_donor);
+    if (m.exposure.empty()) return seal(msg_type::meta, w.take(), k_version_meta_donor);
+    w.put(static_cast< uint32_t >(m.exposure.size()));
+    w.put_bytes(m.exposure.data(), m.exposure.size());
+    return seal(msg_type::meta, w.take(), k_version_meta_exposure);
 }
 
 std::vector< uint8_t > encode(region_batch const& b) {
@@ -273,15 +286,16 @@ std::optional< snapshot_object > decode(uint8_t const* buf, size_t len) {
     h.header_crc = 0;
     if (crc32_ieee(k_crc32_seed, reinterpret_cast< unsigned char const* >(&h), sizeof(h)) != stored_crc)
         return std::nullopt;
-    bool const meta_donor = h.version == k_version_meta_donor && static_cast< msg_type >(h.type) == msg_type::meta;
-    if (h.magic != k_magic || (h.version != k_version && !meta_donor) || len - sizeof(h) != h.payload_size)
-        return std::nullopt;
+    bool const is_meta = static_cast< msg_type >(h.type) == msg_type::meta;
+    bool const known_version = h.version == k_version ||
+        (is_meta && (h.version == k_version_meta_donor || h.version == k_version_meta_exposure));
+    if (h.magic != k_magic || !known_version || len - sizeof(h) != h.payload_size) return std::nullopt;
     auto const* payload = buf + sizeof(h);
     if (crc32_ieee(k_crc32_seed, payload, h.payload_size) != h.payload_crc) return std::nullopt;
     reader r{payload, h.payload_size};
     switch (static_cast< msg_type >(h.type)) {
     case msg_type::meta:
-        return decode_meta(r, meta_donor);
+        return decode_meta(r, h.version);
     case msg_type::region_batch:
         return decode_batch(r);
     case msg_type::trailer:

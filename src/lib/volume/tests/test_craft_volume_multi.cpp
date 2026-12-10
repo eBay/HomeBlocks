@@ -2223,6 +2223,110 @@ TEST_F(CraftVolumeMultiTest, EveryMemberPublishesItsEndpoint) {
     }));
     ASSERT_TRUE(sync());
     hb()->set_craft_handler(nullptr);
+    // Deleted, so the tests after this one have its chunks: the suite's devices hold only so many volumes.
+    if (me() == 0) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    ASSERT_TRUE(sync());
+}
+
+// A member that missed an expose catches up through a snapshot past the compaction of the exposure's entries. The
+// snapshot carries the donor's exposure: the member adopts it, and once its install completes it publishes its own
+// endpoint, so every member ends with all three. Without it, the member would have no exposure: no auth for the
+// client, and no endpoint for it to reach.
+TEST_F(CraftVolumeMultiTest, AMemberBehindTheCompactionGetsTheExposureFromTheSnapshot) {
+    struct restore_snapshot_serving {
+        bool was{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        ~restore_snapshot_serving() {
+            HB_SETTINGS_FACTORY().modifiable_settings([w = was](auto& s) { s.craft_snapshot_enabled = w; });
+            hb()->set_craft_handler(nullptr);
+        }
+    } const restore;
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_snapshot_enabled = true; });
+    auto handler = std::make_shared< test_common::FakeExposureHandler >();
+    hb()->set_craft_handler(handler);
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(42);
+    exposure_client const client{.name = "10.9.8.6", .addr = "10.9.8.6"};
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(42)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        auto rd = group(id);
+        return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+    }));
+    ASSERT_TRUE(sync());
+    if (me() == 2) { g_helper->stop(); }
+    ASSERT_TRUE(sync());
+
+    // While member 2 is down: the expose, both other members' endpoints, then entries past them and a compaction.
+    if (me() != 2) {
+        if (me() == 0) { ASSERT_TRUE(homeblocks::detail::sync_get(hb()->expose_volume(id, client))); }
+        ASSERT_TRUE(wait_until([&id] {
+            auto const s = hb()->get_exposure(id);
+            return s && s->endpoints.size() == 2;
+        }));
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto const rd = group(id);
+        ASSERT_TRUE(rd->is_leader());
+        auto const proposer = make_homestore_raft_proposer(rd, member_id(0));
+        for (uint64_t i = 1; i <= 10; ++i) {
+            CraftEntryHeader hdr{CraftEntryType::InternalLogin};
+            auto login = login_key(i /* client_token */, i /* term */);
+            auto const st = homeblocks::detail::sync_get(
+                proposer->propose(sisl::blob{reinterpret_cast< uint8_t* >(&hdr), sizeof(hdr)}, as_blob(login)));
+            ASSERT_TRUE(st) << st.error().message();
+        }
+        rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
+        g_barrier->publish(rd->get_last_commit_lsn());
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == 2) {
+        g_helper->start();
+        handler = std::make_shared< test_common::FakeExposureHandler >();
+        hb()->set_craft_handler(handler);
+        EXPECT_TRUE(wait_until([&id] { return group(id)->get_last_commit_lsn() >= g_barrier->published(); }))
+            << "caught up past the compaction";
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        EXPECT_TRUE(wait_until([&vol] { return !(*vol)->craft_dev()->snapshot_installing(); }));
+        auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
+        using namespace sisl; // the metric's name literal
+        EXPECT_GT(COUNTER_VALUE(impl->metrics(), craft_snapshot_installs), 0) << "it came through a snapshot";
+    }
+    // Every member ends with the three endpoints, member 2's among them, for the client exposed while it was down.
+    EXPECT_TRUE(wait_until([&id, &client] {
+        auto const s = hb()->get_exposure(id);
+        return s && s->exposed() && s->client == client && s->endpoints.size() == num_members() &&
+            s->endpoints.contains(member_id(2));
+    }));
+    ASSERT_TRUE(sync());
+    if (me() == 2) {
+        // The frontend heard of the exposure, so the client's credentials authenticate here.
+        auto const changes = handler->changes(id);
+        ASSERT_FALSE(changes.empty());
+        EXPECT_EQ(changes.back().client, client);
+        // And it stays across a restart: the adopted exposure was written to its record.
+        auto const s = hb()->get_exposure(id);
+        g_helper->restart();
+        ASSERT_TRUE(wait_until([&id] { return hb()->get_exposure(id).has_value(); }));
+        EXPECT_EQ(hb()->get_exposure(id), s);
+    }
+    ASSERT_TRUE(sync());
+    // Deleted, so the tests after this one have its chunks.
+    if (me() == 0) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    ASSERT_TRUE(sync());
 }
 
 int main(int argc, char* argv[]) {

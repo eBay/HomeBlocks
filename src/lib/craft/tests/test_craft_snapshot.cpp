@@ -137,6 +137,48 @@ TEST(CraftSnapshotFormat, AMetaWithItsDonorIsVersion2) {
     EXPECT_FALSE(decode(v1_with_donor.data(), v1_with_donor.size())) << "version 1 has no donor";
 }
 
+// A served meta carries the donor's exposure too, as version 3, on the wire only as version 2 is.
+TEST(CraftSnapshotFormat, AMetaWithItsExposureIsVersion3) {
+    auto m = sample_meta();
+    m.donor = boost::uuids::string_generator()("10010203-0405-0607-0809-0a0b0c0d0e15");
+    auto const v2 = encode(m);
+    m.exposure = {1, 2, 3, 4, 5}; // opaque here: HomeBlocksImpl's exposure image
+    auto const served = encode(m);
+    object_header h;
+    std::memcpy(&h, served.data(), sizeof(h));
+    EXPECT_EQ(h.version, k_version_meta_exposure);
+    EXPECT_EQ(served.size(), v2.size() + sizeof(uint32_t) + m.exposure.size());
+    EXPECT_EQ(decode_as< snapshot_meta >(served), m);
+    EXPECT_TRUE(decode_as< snapshot_meta >(v2).exposure.empty()) << "version 2 carries none";
+
+    auto const reseal = [](std::vector< uint8_t > buf, uint16_t version, size_t drop = 0) {
+        buf.resize(buf.size() - drop);
+        object_header h;
+        std::memcpy(&h, buf.data(), sizeof(h));
+        h.version = version;
+        h.payload_size = static_cast< uint32_t >(buf.size() - sizeof(h));
+        h.payload_crc = crc32_ieee(0 /* the format's seed */, buf.data() + sizeof(h), h.payload_size);
+        h.header_crc = 0;
+        h.header_crc = crc32_ieee(0 /* the format's seed */, reinterpret_cast< unsigned char const* >(&h), sizeof(h));
+        std::memcpy(buf.data(), &h, sizeof(h));
+        return buf;
+    };
+    // Version 3 is a meta's only, with all of its exposure's bytes, and a non-empty exposure; a version-2 meta carries
+    // no trailing exposure.
+    auto const trailer = reseal(encode(snapshot_trailer{.w_hi = 5}), k_version_meta_exposure);
+    EXPECT_FALSE(decode(trailer.data(), trailer.size()));
+    auto const no_exposure = reseal(v2, k_version_meta_exposure);
+    EXPECT_FALSE(decode(no_exposure.data(), no_exposure.size())) << "no exposure bytes";
+    auto const cut = reseal(served, k_version_meta_exposure, 1);
+    EXPECT_FALSE(decode(cut.data(), cut.size())) << "an exposure cut short";
+    auto empty = v2;
+    empty.resize(empty.size() + sizeof(uint32_t), uint8_t{0}); // a length of 0
+    empty = reseal(empty, k_version_meta_exposure);
+    EXPECT_FALSE(decode(empty.data(), empty.size())) << "an empty exposure";
+    auto const v2_with_exposure = reseal(served, k_version_meta_donor);
+    EXPECT_FALSE(decode(v2_with_exposure.data(), v2_with_exposure.size())) << "version 2 has no exposure";
+}
+
 TEST(CraftSnapshotFormat, BatchAndTrailerRoundTrip) {
     auto const b = sample_batch();
     EXPECT_EQ(decode_as< region_batch >(encode(b)), b);
