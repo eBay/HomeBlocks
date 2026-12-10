@@ -41,6 +41,7 @@
 
 #include <gtest/gtest.h>
 #include <sisl/options/options.h>
+#include <homestore/blkdata_service.hpp>
 #include <homestore/logstore_service.hpp>
 #include <iomgr/iomgr.hpp>
 
@@ -82,10 +83,10 @@ protected:
             static_cast< homestore::flush_mode_t >(static_cast< uint32_t >(homestore::flush_mode_t::TIMER) |
                                                    static_cast< uint32_t >(homestore::flush_mode_t::INLINE));
         auto logdev_id = homestore::logstore_service().create_new_logdev(flush_mode);
-        auto logstore = homestore::logstore_service().create_new_log_store(logdev_id, /* append_mode = */ false);
-        ASSERT_TRUE(logstore != nullptr);
+        logstore_ = homestore::logstore_service().create_new_log_store(logdev_id, /* append_mode = */ false);
+        ASSERT_TRUE(logstore_ != nullptr);
 
-        auto backend = make_homestore_journal_backend(logstore, s_vol->ordinal(), k_page_size);
+        auto backend = make_homestore_journal_backend(logstore_, s_vol->ordinal(), k_page_size);
         dev_ = CraftReplDev::create(s_vol->id(), std::move(backend), k_page_size, s_vol->indx_table());
     }
 
@@ -121,6 +122,7 @@ protected:
     }
 
     static volume_handle s_vol;
+    shared< homestore::home_log_store > logstore_; // dev_'s journal
     std::shared_ptr< CraftReplDev > dev_;
 };
 volume_handle CraftCommitHsTest::s_vol;
@@ -364,6 +366,47 @@ TEST_F(CraftCommitHsTest, SyncAdvanceIndexesWritesIntoTheRealIndex) {
         auto const& content = i == 0 ? content0 : content1;
         EXPECT_EQ(std::memcmp(dest.cbytes(), content.cbytes(), content.size()), 0) << "i=" << i;
     }
+}
+
+// write() accepts an iovec longer than the slot, and HomeStore writes as many bytes as the iovecs hold: a single-piece
+// allocation gets every iovec (blk_data_service::async_write()). The journal writes only the slot's bytes, from a copy
+// of exactly its size. The iovec here is aligned, so only its length calls for the copy; without one, the bytes past
+// the slot would land in the blocks after its own.
+TEST_F(CraftCommitHsTest, AnIovecLongerThanItsSlotWritesOnlyTheSlot) {
+    constexpr lba_t k_lba = 500;
+    auto& ds = homestore::data_service();
+    auto const align = ds.get_align_size();
+    auto const filled_with = [](sisl::io_blob_safe const& buf, uint8_t v) {
+        return std::all_of(buf.cbytes(), buf.cbytes() + buf.size(), [v](uint8_t b) { return b == v; });
+    };
+    // The slot's page, then one more that isn't the slot's.
+    sisl::io_blob_safe buf{2 * k_page_size, align};
+    std::memset(buf.bytes(), 0xA5, k_page_size);
+    std::memset(buf.bytes() + k_page_size, 0x5A, k_page_size);
+    sisl::sg_list data{.size = k_page_size, .iovs = {iovec{buf.bytes(), 2 * k_page_size}}};
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->write(craft::client_hdr{0, 0, -1}, /* dlsn = */ 0,
+                                                         k_lba * k_page_size, k_page_size, std::move(data)))
+                    .has_value());
+
+    // The blocks right after the slot's, which its record names.
+    auto const reader = make_homestore_journal_backend(logstore_, s_vol->ordinal(), k_page_size);
+    auto const slot = homeblocks::detail::sync_get(reader->read_slot(0));
+    ASSERT_TRUE(slot.has_value());
+    ASSERT_EQ(slot->blkid.num_pieces(), 1u);
+    auto const blocks = slot->blkid.to_single_blkid();
+    ASSERT_EQ(uint64_t{blocks.blk_count()} * ds.get_blk_size(), k_page_size);
+    homestore::multi_blk_id const next{static_cast< homestore::blk_num_t >(blocks.blk_num() + blocks.blk_count()),
+                                       blocks.blk_count(), blocks.chunk_num()};
+    sisl::io_blob_safe after{k_page_size, align};
+    auto const read_after = homeblocks::detail::sync_get(ds.async_read(next, after.bytes(), k_page_size, nullptr));
+    ASSERT_TRUE(read_after.has_value()) << read_after.error().message();
+    EXPECT_FALSE(filled_with(after, 0x5A)) << "the bytes past the slot were written after its blocks";
+
+    // And the slot reads back as its own page.
+    sisl::io_blob_safe dest{k_page_size, align};
+    auto const r = do_read(/* read_lsn = */ 0, k_lba, /* nlbas = */ 1, dest);
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(filled_with(dest, 0xA5));
 }
 
 int main(int argc, char* argv[]) {

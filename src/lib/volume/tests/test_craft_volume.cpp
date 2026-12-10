@@ -715,7 +715,8 @@ TEST_F(CraftVolumeTest, UnappliedJournalWritesSurviveARestart) {
 }
 
 namespace {
-// The peer plane to one other device in this process: its callee entry points, called directly.
+// The peer plane to one other device in this process: its callee entry points, called directly. It serves each data
+// slot's bytes at an odd address, as a reply off the wire does: there they sit wherever they landed in it.
 class PeerDevice : public CraftPeerFetcher {
 public:
     explicit PeerDevice(CraftReplDev* dev) : dev_{dev} {}
@@ -723,15 +724,19 @@ public:
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     }
     async_result< std::vector< JournalSlot > > fetch_data(const std::vector< int64_t >& lsns, uint32_t) override {
-        co_return co_await dev_->fetch_data(lsns);
+        auto r = co_await dev_->fetch_data(lsns);
+        if (r) unalign(*r);
+        co_return r;
     }
     async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
                                                  uint32_t) override {
         auto r = co_await dev_->fetch_range(std::move(ranges), max_bytes);
+        if (r) unalign(r->slots);
         ++range_calls;
         co_return r;
     }
     std::atomic< int > range_calls{0}; // fetch_range() replies given
+    std::atomic< int > unaligned{0};   // data slots served at an odd address
     async_result< std::vector< QuorumSlotResponse > > fetch_from_quorum(std::vector< int64_t >, uint32_t) override {
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     }
@@ -740,13 +745,26 @@ public:
     }
 
 private:
+    // Moves each data slot's bytes one past the start of a buffer of their own (allocated at least 2-aligned).
+    void unalign(std::vector< JournalSlot >& slots) {
+        for (auto& s : slots) {
+            if (s.data.iovs.size() != 1 || s.data.size == 0) continue;
+            auto moved = std::make_shared< std::vector< uint8_t > >(s.data.size + 1);
+            std::memcpy(moved->data() + 1, s.data.iovs[0].iov_base, s.data.size);
+            s.data.iovs[0] = iovec{moved->data() + 1, s.data.size};
+            s.owned_data = std::move(moved);
+            ++unaligned;
+        }
+    }
+
     CraftReplDev* dev_;
 };
 } // namespace
 
 // Payload transfer (resync.md §4.3): over HomeStore on both sides, a responder serves a data slot's bytes through its
-// own journal record's blocks, and the lagging member's catch-up journals them under the slot's checksums. The slots
-// commit, and read back with the holder's bytes.
+// own journal record's blocks, and the lagging member's catch-up journals them under the slot's checksums. The bytes
+// come at an odd address, which a device doing direct I/O refuses to write from: the journal copies them into an
+// aligned buffer first. The slots commit, and read back with the holder's bytes.
 TEST_F(CraftVolumeTest, CatchUpInstallsTheBytesAPeerServes) {
     auto holder_info = craft_vol_info("craft_vol_catch_up_holder");
     auto const holder_id = holder_info.id;
@@ -777,6 +795,7 @@ TEST_F(CraftVolumeTest, CatchUpInstallsTheBytesAPeerServes) {
     ASSERT_TRUE(wait_until([&lagging] { return (*lagging)->craft_dev()->commit_lsn() == 2; }))
         << "commit_lsn=" << (*lagging)->craft_dev()->commit_lsn();
     EXPECT_EQ((*lagging)->craft_dev()->missing_count(), 0u);
+    EXPECT_GE(peer.unaligned.load(), 3) << "each slot's bytes came from the peer";
     for (int64_t dlsn = 0; dlsn < 3; ++dlsn)
         EXPECT_TRUE(reads_back(*lagging, hdr, 2 /* read_lsn */, dlsn)) << "slot " << dlsn;
 }

@@ -272,15 +272,45 @@ public:
                                           uint32_t lba_size) :
             logstore_{std::move(logstore)}, vol_ordinal_{vol_ordinal}, lba_size_{lba_size} {}
 
-    // Allocate blocks via the HomeStore data service and write the payload (zero-copy).
-    // application_hint routes the allocation to this volume's chunk set via VolumeChunkSelector.
-    // Returns the allocated multi_blk_id on success.
+    // Allocate blocks via the HomeStore data service and write the payload: zero-copy when the bytes are one iovec of
+    // exactly data.size bytes at an aligned address. application_hint routes the allocation to this volume's chunk
+    // set via VolumeChunkSelector. Returns the allocated multi_blk_id on success.
     async_result< homestore::multi_blk_id > alloc_write_data(sisl::sg_list const& data,
                                                              lba_count_t /* len */) override {
+        // HomeStore writes as many bytes as the iovecs hold (VirtualDev::async_writev() adds up their lengths), not
+        // data.size; and with direct I/O, a device refuses a buffer that isn't aligned to its block (EINVAL). The
+        // callers check for one iovec at least data.size long (write(), carries_payload()), and a fetched slot's bytes
+        // sit wherever they landed in the peer's reply. So bytes in any other shape are copied into one iovec that
+        // is, as HomeStore does with the bytes a peer pushes or serves it (repl_req_ctx::save_pushed_data(),
+        // save_fetched_data()).
+        auto const align = homestore::data_service().get_align_size();
+        bool const as_is = data.iovs.size() == 1 && data.iovs[0].iov_len == data.size &&
+            reinterpret_cast< uintptr_t >(data.iovs[0].iov_base) % align == 0;
+        std::optional< sisl::io_blob_safe > copy;
+        sisl::sg_list copied;
+        if (!as_is) {
+            if (data.size == 0 || data.size > std::numeric_limits< uint32_t >::max()) {
+                LOGE("alloc_write_data: can't write {} bytes", data.size);
+                co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+            }
+            copy.emplace(static_cast< uint32_t >(data.size), align);
+            uint64_t off = 0;
+            for (auto const& v : data.iovs) {
+                if (off == data.size) break;
+                auto const n = std::min< uint64_t >(v.iov_len, data.size - off);
+                std::memcpy(copy->bytes() + off, v.iov_base, n);
+                off += n;
+            }
+            if (off != data.size) {
+                LOGE("alloc_write_data: the iovecs hold {} of {} bytes", off, data.size);
+                co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+            }
+            copied = sisl::sg_list{.size = data.size, .iovs = {iovec{copy->bytes(), data.size}}};
+        }
         homestore::blk_alloc_hints hints;
         hints.application_hint = vol_ordinal_;
         homestore::multi_blk_id blkid{};
-        auto res = co_await homestore::data_service().async_alloc_write(data, hints, blkid);
+        auto res = co_await homestore::data_service().async_alloc_write(as_is ? data : copied, hints, blkid);
         if (!res) {
             LOGE("async_alloc_write failed: {}", res.error().message());
             co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
