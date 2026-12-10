@@ -858,10 +858,8 @@ TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsCompletesOnceTheGroupLeads
         }
     }
     ASSERT_TRUE(sync());
-    if (me() == 0) {
-        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
-        ASSERT_TRUE(deleted) << deleted.error().message();
-    }
+    // Member 0, back just before, may not know a leader yet (NOT_LEADER): asked again until one takes it, as OM does.
+    if (me() == 0) { resend_delete(id); }
     expect_deleted_here(id);
     ASSERT_TRUE(sync());
 }
