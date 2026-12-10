@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 
+#include <boost/uuid/string_generator.hpp>
 #include <homestore/crc.hpp>
 
 #include "craft/craft_snapshot.hpp"
@@ -89,6 +90,51 @@ TEST(CraftSnapshotFormat, ObjectIds) {
 TEST(CraftSnapshotFormat, MetaRoundTrip) {
     auto const m = sample_meta();
     EXPECT_EQ(decode_as< snapshot_meta >(encode(m)), m);
+}
+
+// A served meta carries its donor as version 2. One without (a record, or a donor on an older version) stays version 1,
+// so what older versions saved decodes, and decodes with a nil donor.
+TEST(CraftSnapshotFormat, AMetaWithItsDonorIsVersion2) {
+    auto m = sample_meta();
+    auto const plain = encode(m);
+    object_header h;
+    std::memcpy(&h, plain.data(), sizeof(h));
+    EXPECT_EQ(h.version, k_version);
+    EXPECT_TRUE(decode_as< snapshot_meta >(plain).donor.is_nil());
+
+    m.donor = boost::uuids::string_generator()("10010203-0405-0607-0809-0a0b0c0d0e15");
+    auto const served = encode(m);
+    std::memcpy(&h, served.data(), sizeof(h));
+    EXPECT_EQ(h.version, k_version_meta_donor);
+    EXPECT_EQ(served.size(), plain.size() + m.donor.size());
+    EXPECT_EQ(decode_as< snapshot_meta >(served), m);
+    EXPECT_NE(decode_as< snapshot_meta >(served), decode_as< snapshot_meta >(plain))
+        << "another donor, another transfer";
+
+    // Version 2 is a meta's only: a batch or trailer sealed so is refused, as is a version-2 meta without the donor's
+    // bytes, or with a nil one.
+    auto const reseal = [](std::vector< uint8_t > buf, uint16_t version, size_t drop = 0) {
+        buf.resize(buf.size() - drop);
+        object_header h;
+        std::memcpy(&h, buf.data(), sizeof(h));
+        h.version = version;
+        h.payload_size = static_cast< uint32_t >(buf.size() - sizeof(h));
+        h.payload_crc = crc32_ieee(0 /* the format's seed */, buf.data() + sizeof(h), h.payload_size);
+        h.header_crc = 0;
+        h.header_crc = crc32_ieee(0 /* the format's seed */, reinterpret_cast< unsigned char const* >(&h), sizeof(h));
+        std::memcpy(buf.data(), &h, sizeof(h));
+        return buf;
+    };
+    auto const trailer = reseal(encode(snapshot_trailer{.w_hi = 5}), k_version_meta_donor);
+    EXPECT_FALSE(decode(trailer.data(), trailer.size()));
+    auto const short_meta = reseal(plain, k_version_meta_donor);
+    EXPECT_FALSE(decode(short_meta.data(), short_meta.size())) << "no donor bytes";
+    auto nil = reseal(served, k_version_meta_donor);
+    std::fill(nil.end() - 16, nil.end(), uint8_t{0});
+    nil = reseal(nil, k_version_meta_donor);
+    EXPECT_FALSE(decode(nil.data(), nil.size())) << "a nil donor";
+    auto const v1_with_donor = reseal(served, k_version);
+    EXPECT_FALSE(decode(v1_with_donor.data(), v1_with_donor.size())) << "version 1 has no donor";
 }
 
 TEST(CraftSnapshotFormat, BatchAndTrailerRoundTrip) {

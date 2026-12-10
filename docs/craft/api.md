@@ -604,7 +604,10 @@ HomeStore compacts each group's RAFT log, and with `craft_log_compaction_enabled
 the retention cap left behind (see Journal reclaim). A member behind the compaction is sent a snapshot while
 `craft_snapshot_enabled` is on (on by default since 6.0.56; an upgrade from 6.0.45 or older turns it off on every member
 until each runs a version that installs snapshots, since an older one stops its process when sent one); off, it stays
-behind until a partition move replaces it. `replace_member` returns `not_supported`, and membership changes reaching a group
+behind until a partition move replaces it. From 6.0.56 a donor names itself in the snapshot's first object, so a receiver
+interrupted by a restart resumes from the regions it made durable (a member behind the log never learns the leader from
+nuraft); a receiver on 6.0.55 or older can't decode that object and asks for it again until it is upgraded.
+`replace_member` returns `not_supported`, and membership changes reaching a group
 are logged, nothing more.
 
 ### Metrics

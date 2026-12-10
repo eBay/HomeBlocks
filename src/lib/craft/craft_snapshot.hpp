@@ -9,7 +9,7 @@
 //   id = 1 << 63 | region (48 bits) << 15 | batch (15 bits)       LAST_OBJ_ID = all ones: end of the snapshot
 //
 //   0 | 0       meta: the transfer identity {L, digest}, the control tuple captured at L, the volume's definition
-//               (what a member needs to create it) and the region geometry
+//               (what a member needs to create it), the region geometry and, as served, the donor
 //   r | b       r >= 1: one batch of region r, the volume over [start, end) exactly (every mapped LBA with its data
 //               and checksum; holes implicit)
 //   R+1 | 0     trailer: W_hi
@@ -96,6 +96,11 @@ struct snapshot_meta {
     uint64_t total_lbas{0};
     uint64_t region_lbas{0}; // LBAs per region; region r (>= 1) is [(r-1) * region_lbas, r * region_lbas)
     uint64_t region_count{0};
+    // The member serving it, stamped as it serves object 0 | 0 (a record holds none: a member may serve a snapshot it
+    // installed, read from its own index). A receiver resumes only from the donor whose regions it installed, and it
+    // can't ask nuraft: a member behind the log learns the leader only from an append it accepts, never from a
+    // snapshot. Nil in a version-1 object.
+    boost::uuids::uuid donor{};
 
     bool operator==(snapshot_meta const&) const = default;
 };
@@ -134,6 +139,9 @@ using snapshot_object = std::variant< snapshot_meta, region_batch, snapshot_trai
 
 inline constexpr uint64_t k_magic = 0x5450'4e53'5446'5243ull; // "CRFTSNPT" little-endian
 inline constexpr uint16_t k_version = 1;
+// A meta with a donor (6.0.56 and later). Every other object, and a meta without one, is version 1, so a record saved
+// before keeps decoding. A receiver on an older version can't decode it, and asks for it again.
+inline constexpr uint16_t k_version_meta_donor = 2;
 
 enum class msg_type : uint8_t { meta = 1, region_batch = 2, trailer = 3 };
 

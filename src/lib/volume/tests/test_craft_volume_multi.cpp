@@ -866,7 +866,8 @@ TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsStartsOverFromTheNewLeader
         auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
         ASSERT_TRUE(deleted) << deleted.error().message();
     }
-    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    // Member 0, back just before, may find its peers reaped the group already: purged here, as OM would.
+    expect_deleted_here(id);
     ASSERT_TRUE(sync());
 }
 
@@ -1127,7 +1128,7 @@ TEST_F(CraftVolumeMultiTest, AMemberSilencedPastTheRetentionCapCatchesUpThroughA
         // Counted once the compaction's trigger returns, after the snapshot is recorded. Member 2 is still down, so
         // the leader reports it behind.
         using namespace sisl; // the metric's name literal
-        EXPECT_TRUE(wait_until([this] { return COUNTER_VALUE(impl()->metrics(), craft_log_compactions) > 0; }))
+        EXPECT_TRUE(wait_until([&impl] { return COUNTER_VALUE(impl()->metrics(), craft_log_compactions) > 0; }))
             << "the compaction counted";
         EXPECT_TRUE(wait_until([dev, sync_idx] { return dev->metrics_sample().log_compacted_through >= sync_idx; }))
             << "metrics: compacted through the Sync";

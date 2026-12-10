@@ -476,6 +476,7 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
             std::max< uint64_t >({uint64_t{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)} * k_mib, needed, lba}), lba,
             craft_snapshot::k_max_batch_bytes);
         auto const digest = meta.digest;
+        meta.donor = hb_->our_uuid(); // this member serves it, whoever took it
         t = new snapshot_transfer{
             lsn, digest, round, std::move(source),
             craft_snapshot::snapshot_reader{std::move(meta), src, batch_bytes, k_craft_crc16_seed}};
@@ -966,9 +967,10 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 return; // asked again
             }
         }
-        // The member serving it: the leader.
-        boost::uuids::uuid donor{};
-        if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); rd) {
+        // The member serving it, as it stamped the meta. A donor on an older version stamps none: then the leader, if
+        // nuraft knows it, which a member behind the log learns only from an append it accepted.
+        boost::uuids::uuid donor = meta.donor;
+        if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); donor.is_nil() && rd) {
             donor = (*rd)->get_leader_id();
         }
         if (!dev) {

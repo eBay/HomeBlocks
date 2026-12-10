@@ -118,10 +118,11 @@ bool valid_tuple(control_tuple const& t) {
     return true;
 }
 
-std::vector< uint8_t > seal(msg_type type, std::vector< uint8_t > payload) {
+std::vector< uint8_t > seal(msg_type type, std::vector< uint8_t > payload, uint16_t version = k_version) {
     RELEASE_ASSERT(payload.size() <= std::numeric_limits< uint32_t >::max(), "snapshot object of {} bytes",
                    payload.size());
     object_header h;
+    h.version = version;
     h.type = static_cast< uint8_t >(type);
     h.payload_size = static_cast< uint32_t >(payload.size());
     h.payload_crc = crc32_ieee(k_crc32_seed, payload.data(), payload.size());
@@ -133,13 +134,19 @@ std::vector< uint8_t > seal(msg_type type, std::vector< uint8_t > payload) {
     return out;
 }
 
-std::optional< snapshot_object > decode_meta(reader& r) {
+std::optional< snapshot_object > decode_meta(reader& r, bool with_donor) {
     snapshot_meta m;
     uint32_t def_len{0};
     if (!(r.get(m.raft_idx) && r.get(m.digest) && get_tuple(r, m.tuple) && r.get(m.lba_size) && r.get(m.total_lbas) &&
-          r.get(m.region_lbas) && r.get(m.region_count) && r.get(def_len) && r.get_bytes(m.volume_def, def_len) &&
-          r.done()))
+          r.get(m.region_lbas) && r.get(m.region_count) && r.get(def_len) && r.get_bytes(m.volume_def, def_len)))
         return std::nullopt;
+    if (with_donor) {
+        std::vector< uint8_t > donor;
+        if (!r.get_bytes(donor, m.donor.size())) return std::nullopt;
+        std::copy(donor.begin(), donor.end(), m.donor.begin());
+        if (m.donor.is_nil()) return std::nullopt; // version 2 only carries one
+    }
+    if (!r.done()) return std::nullopt;
     if (m.raft_idx < 0 || !valid_tuple(m.tuple) || tuple_digest(m.tuple) != m.digest) return std::nullopt;
     // A volume with blocks needs a region size: region_count() is 0 for region_lbas == 0, so the count check alone
     // would accept a meta whose regions the receiver can never ask for.
@@ -227,7 +234,10 @@ std::vector< uint8_t > encode(snapshot_meta const& m) {
     w.put(m.region_count);
     w.put(static_cast< uint32_t >(m.volume_def.size()));
     w.put_bytes(m.volume_def.data(), m.volume_def.size());
-    return seal(msg_type::meta, w.take());
+    if (m.donor.is_nil()) return seal(msg_type::meta, w.take());
+    std::vector< uint8_t > const donor(m.donor.begin(), m.donor.end()); // uuid's layout differs across Boost versions
+    w.put_bytes(donor.data(), donor.size());
+    return seal(msg_type::meta, w.take(), k_version_meta_donor);
 }
 
 std::vector< uint8_t > encode(region_batch const& b) {
@@ -263,13 +273,15 @@ std::optional< snapshot_object > decode(uint8_t const* buf, size_t len) {
     h.header_crc = 0;
     if (crc32_ieee(k_crc32_seed, reinterpret_cast< unsigned char const* >(&h), sizeof(h)) != stored_crc)
         return std::nullopt;
-    if (h.magic != k_magic || h.version != k_version || len - sizeof(h) != h.payload_size) return std::nullopt;
+    bool const meta_donor = h.version == k_version_meta_donor && static_cast< msg_type >(h.type) == msg_type::meta;
+    if (h.magic != k_magic || (h.version != k_version && !meta_donor) || len - sizeof(h) != h.payload_size)
+        return std::nullopt;
     auto const* payload = buf + sizeof(h);
     if (crc32_ieee(k_crc32_seed, payload, h.payload_size) != h.payload_crc) return std::nullopt;
     reader r{payload, h.payload_size};
     switch (static_cast< msg_type >(h.type)) {
     case msg_type::meta:
-        return decode_meta(r);
+        return decode_meta(r, meta_donor);
     case msg_type::region_batch:
         return decode_batch(r);
     case msg_type::trailer:
