@@ -158,6 +158,7 @@ private:
     std::unordered_set< volume_id_t > craft_replica_creating_;
     std::atomic< int > craft_create_apply_failures_{0};                // see fail_craft_create_applies_for_test()
     static inline std::atomic< bool > snapshot_bootstrap_held_{false}; // see hold_snapshot_bootstrap_for_test()
+    static inline std::atomic< uint64_t > snapshot_receive_stall_{0};  // see stall_snapshot_receive_for_test()
     // Failed CRAFT creates here whose rollback's DeleteVolume may delete the group without having applied here yet
     // (forwarded, or timed out), one mark each from before it proposes: a create retry here doesn't hand back the
     // replica it would remove, until the group goes. OM never creates a volume it deleted again, so its own deletes
@@ -309,6 +310,11 @@ public:
     // restart of HomeBlocks and from the moment one starts.
     static void hold_snapshot_bootstrap_for_test(bool hold) { snapshot_bootstrap_held_.store(hold); }
     static bool snapshot_bootstrap_held_for_test() { return snapshot_bootstrap_held_.load(); }
+    // For a test (Case 8): while `region` is non-zero, a snapshot's receiver installs no region numbered `region` or
+    // higher; nuraft asks for the batch again until it's lifted. 0 lifts it. Process-wide, like the hold above, so it
+    // holds across a restart of HomeBlocks.
+    static void stall_snapshot_receive_for_test(uint64_t region) { snapshot_receive_stall_.store(region); }
+    static uint64_t snapshot_receive_stall_for_test() { return snapshot_receive_stall_.load(); }
     void on_create_volume_commit(int64_t lsn, sisl::blob const& key, cintrusive< homestore::repl_req_ctx > const& ctx,
                                  bool replaying);
     // CRAFT: a CreateVolume entry about to commit here. Warns if this node may lack the space for the replica's data

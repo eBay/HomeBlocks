@@ -1064,6 +1064,9 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 recv_->hdr.next_region <= regions ? id_of(recv_->hdr.next_region, 1) : id_of(regions + 1, 0);
         };
         if (b.region != recv_->hdr.next_region) { return restart_region(); }
+        if (auto const stall = HomeBlocksImpl::snapshot_receive_stall_for_test(); stall != 0 && b.region >= stall) {
+            return; // asked again
+        }
         // Before anything of the range is replaced: the batch must be the next one of its region, contiguous with the
         // one before it, inside the region, and the region's last exactly when it reaches the region's end. Else it
         // could replace a neighbouring region's range, skip batches never installed, or certify an unfinished region.

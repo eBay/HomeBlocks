@@ -240,6 +240,80 @@ protected:
             return resent || resent.error() == make_error_condition(volume_error::UNKNOWN_VOLUME);
         })) << resent.error().message();
     }
+
+    // Case 8's tests (snapshot interrupted). Batches of 1 MiB (256 pages) in regions of 2 MiB: slot k's page is a
+    // dense run through regions 1 and 2, then a few pages far apart, the volume's last one included.
+    static constexpr int64_t k_case8_slots = 523;
+    static constexpr int64_t k_case8_w = k_case8_slots - 1;
+    static uint64_t case8_page_of(int64_t k) {
+        constexpr std::array< uint64_t, 3 > sparse{4096, 100000, 262143};
+        return k < 520 ? static_cast< uint64_t >(k) : sparse[k - 520];
+    }
+    // Creates volume `n` and leaves member 2 behind the leader's compaction: it stops, the leader commits session 10
+    // and slots 0..k_case8_w that members 0 and 1 hold, and compacts its log on a snapshot of them. Member 2 is
+    // still stopped on return, and every member has synced.
+    void case8_member_2_behind_the_compaction(uint32_t n) {
+        auto const id = test_volume_id(n);
+        if (me() == 0) {
+            auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(n)));
+            ASSERT_TRUE(vol) << vol.error().message();
+        }
+        ASSERT_TRUE(wait_until([&id] {
+            auto vol = hb()->get_volume(id);
+            return vol && (*vol)->craft_dev() != nullptr;
+        }));
+        ASSERT_TRUE(sync());
+        if (me() == 2) { g_helper->stop(); }
+        ASSERT_TRUE(sync());
+        if (me() == 0) {
+            auto const rd = group(id);
+            ASSERT_TRUE(rd->is_leader());
+            auto const proposer = make_homestore_raft_proposer(rd, member_id(0));
+            CraftEntryHeader hdr{CraftEntryType::InternalLogin};
+            auto login = login_key(10 /* client_token */, 10 /* term */);
+            auto const st = homeblocks::detail::sync_get(
+                proposer->propose(sisl::blob{reinterpret_cast< uint8_t* >(&hdr), sizeof(hdr)}, as_blob(login)));
+            ASSERT_TRUE(st) << st.error().message();
+        }
+        ASSERT_TRUE(sync());
+        craft::client_hdr const hdr10{10 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+        if (me() != 2) {
+            auto vol = hb()->get_volume(id);
+            ASSERT_TRUE(vol);
+            ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 10; }));
+            for (int64_t k = 0; k < k_case8_slots; ++k) {
+                auto const w = write_slot(*vol, hdr10, k, case8_page_of(k));
+                ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+            }
+        }
+        ASSERT_TRUE(sync());
+        if (me() == 0) {
+            auto vol = hb()->get_volume(id);
+            ASSERT_TRUE(vol);
+            auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr10, k_case8_w));
+            ASSERT_TRUE(res) << res.error().message();
+            EXPECT_EQ(res->resolved_upto, k_case8_w);
+            auto const rd = group(id);
+            rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
+            g_barrier->publish(rd->get_last_commit_lsn());
+        }
+        ASSERT_TRUE(sync());
+    }
+    // On member 2, once its install is done: the group's session and every slot, from the snapshot.
+    static void case8_expect_installed(volume_id_t const& id) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        auto const dev = (*vol)->craft_dev();
+        ASSERT_NE(dev, nullptr);
+        EXPECT_TRUE(wait_until([dev] { return !dev->snapshot_installing() && dev->commit_lsn() == k_case8_w; }))
+            << "commit_lsn " << dev->commit_lsn();
+        EXPECT_EQ(dev->term(), 10u);
+        craft::client_hdr const hdr{10 /* term */, k_case8_w /* commit_lsn */, -1 /* all_committed_lsn */};
+        for (int64_t k = 0; k < k_case8_slots; ++k) {
+            EXPECT_TRUE(reads_back(*vol, hdr, k_case8_w, k, case8_page_of(k)))
+                << "slot " << k << " at page " << case8_page_of(k);
+        }
+    }
 };
 
 TEST_F(CraftVolumeMultiTest, CreateReachesEveryMember) {
@@ -606,6 +680,193 @@ TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot)
         EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->retain_pins().empty(); }))
             << "the pin released once the receiver caught up";
     }
+    ASSERT_TRUE(sync());
+}
+
+// Case 8, the receiver crashes (resync.md): an install interrupted by the receiver's restart resumes after the last
+// region it made durable, as the same transfer (same snapshot, same donor), and completes. Its barrier holds across
+// the restart.
+TEST_F(CraftVolumeMultiTest, AnInstallTheReceiversRestartInterruptsResumesAfterItsLastRegion) {
+    struct restore {
+        bool was{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        uint32_t batch_mb{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)};
+        uint32_t region_mb{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)};
+        ~restore() {
+            HomeBlocksImpl::stall_snapshot_receive_for_test(0);
+            HB_SETTINGS_FACTORY().modifiable_settings([this](auto& s) {
+                s.craft_snapshot_enabled = was;
+                s.craft_snapshot_batch_mb = batch_mb;
+                s.craft_snapshot_region_mb = region_mb;
+            });
+        }
+    } const restore;
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.craft_snapshot_enabled = true;
+        s.craft_snapshot_batch_mb = 1;
+        s.craft_snapshot_region_mb = 2;
+    });
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(40);
+    auto const impl = [] { return std::dynamic_pointer_cast< HomeBlocksImpl >(hb()); };
+    case8_member_2_behind_the_compaction(40);
+    if (HasFatalFailure()) return;
+
+    if (me() == 2) {
+        // Regions 1 and 2 install; region 3 waits.
+        HomeBlocksImpl::stall_snapshot_receive_for_test(3);
+        g_helper->start();
+        std::optional< HomeBlocksImpl::craft_snapshot_receive > rec;
+        ASSERT_TRUE(wait_until([&] {
+            rec = impl()->craft_snapshot_receive_record(id);
+            return rec && rec->hdr.next_region == 3;
+        })) << "regions 1 and 2 durable";
+        auto const raft_idx = rec->hdr.raft_idx;
+        auto const before = (*hb()->get_volume(id))->craft_dev()->metrics_sample();
+        EXPECT_TRUE(before.snapshot_installing);
+        EXPECT_EQ(before.snapshot_regions_installed, 2);
+
+        // The receiver crashes. Nothing installs after it comes back, until the check below.
+        HomeBlocksImpl::stall_snapshot_receive_for_test(1);
+        g_helper->restart();
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        auto const dev = (*vol)->craft_dev();
+        ASSERT_NE(dev, nullptr);
+        EXPECT_TRUE(dev->snapshot_installing()) << "the barrier came back with the restart";
+        // The leader sends the snapshot again from its object 0. The same transfer resumes at region 3: the receiver
+        // notes 2 regions installed. Starting over would note 0.
+        ASSERT_TRUE(wait_until([dev] { return dev->metrics_sample().snapshot_regions > 0; })) << "the transfer resumed";
+        EXPECT_EQ(dev->metrics_sample().snapshot_regions_installed, 2) << "resumed after region 2, not from region 1";
+        rec = impl()->craft_snapshot_receive_record(id);
+        ASSERT_TRUE(rec);
+        EXPECT_EQ(rec->hdr.raft_idx, raft_idx) << "the same snapshot";
+        EXPECT_EQ(rec->hdr.next_region, 3u);
+        EXPECT_EQ(rec->hdr.donor, member_id(0));
+
+        HomeBlocksImpl::stall_snapshot_receive_for_test(0);
+        EXPECT_TRUE(wait_until([&id] { return group(id)->get_last_commit_lsn() >= g_barrier->published(); }))
+            << "caught up past the compaction";
+        case8_expect_installed(id);
+        using namespace sisl; // the metric's name literal
+        EXPECT_GT(COUNTER_VALUE(impl()->metrics(), craft_snapshot_installs), 0);
+    }
+    ASSERT_TRUE(sync());
+
+    {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->retain_pins().empty(); }))
+            << "the pin released once the receiver caught up";
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    ASSERT_TRUE(sync());
+}
+
+// Case 8, the leader fails (resync.md): the leader stops mid-install. nuraft on the receiver denies the new leader's
+// appends while it receives a snapshot, so the new leader sends a snapshot of its own (a new snapshot point), and the
+// receiver starts that one over from region 1. It completes from the new leader, with every slot.
+TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsStartsOverFromTheNewLeader) {
+    struct restore {
+        bool was{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        uint32_t batch_mb{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)};
+        uint32_t region_mb{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)};
+        ~restore() {
+            HomeBlocksImpl::stall_snapshot_receive_for_test(0);
+            HB_SETTINGS_FACTORY().modifiable_settings([this](auto& s) {
+                s.craft_snapshot_enabled = was;
+                s.craft_snapshot_batch_mb = batch_mb;
+                s.craft_snapshot_region_mb = region_mb;
+            });
+        }
+    } const restore;
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.craft_snapshot_enabled = true;
+        s.craft_snapshot_batch_mb = 1;
+        s.craft_snapshot_region_mb = 2;
+    });
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(41);
+    auto const impl = [] { return std::dynamic_pointer_cast< HomeBlocksImpl >(hb()); };
+    case8_member_2_behind_the_compaction(41);
+    if (HasFatalFailure()) return;
+
+    // Member 2 installs regions 1 and 2 of the leader's snapshot; region 3 waits.
+    int64_t first_idx = -1;
+    if (me() == 2) {
+        HomeBlocksImpl::stall_snapshot_receive_for_test(3);
+        g_helper->start();
+        std::optional< HomeBlocksImpl::craft_snapshot_receive > rec;
+        ASSERT_TRUE(wait_until([&] {
+            rec = impl()->craft_snapshot_receive_record(id);
+            return rec && rec->hdr.next_region == 3;
+        })) << "regions 1 and 2 durable";
+        EXPECT_EQ(rec->hdr.donor, member_id(0));
+        first_idx = rec->hdr.raft_idx;
+    }
+    ASSERT_TRUE(sync());
+
+    // Member 1, the next leader, needs a snapshot of its own to send: nuraft sends a member that is receiving one
+    // the leader's latest.
+    if (me() == 1) {
+        auto const rd = group(id);
+        rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), true /* wait_for_commit */);
+        std::optional< HomeBlocksImpl::craft_snapshot_record > rec;
+        ASSERT_TRUE(wait_until([&] {
+            rec = impl()->craft_snapshot(id);
+            return rec && rec->lsn >= rd->get_last_commit_lsn() && !rec->meta.empty();
+        })) << "a snapshot to serve";
+    }
+    ASSERT_TRUE(sync());
+
+    // The leader stops. Member 1 takes over: member 2, receiving a snapshot, runs no election.
+    if (me() == 0) { g_helper->stop(); }
+    ASSERT_TRUE(sync());
+    if (me() == 1) {
+        auto const rd = group(id);
+        ASSERT_NE(rd, nullptr);
+        ASSERT_TRUE(wait_until([&rd] {
+            return rd->is_leader() || (homeblocks::detail::sync_get(rd->become_leader()) && rd->is_leader());
+        }));
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == 2) {
+        std::optional< HomeBlocksImpl::craft_snapshot_receive > rec;
+        ASSERT_TRUE(wait_until([&] {
+            rec = impl()->craft_snapshot_receive_record(id);
+            return rec && rec->hdr.raft_idx != first_idx;
+        })) << "the new leader's snapshot";
+        EXPECT_EQ(rec->hdr.donor, member_id(1));
+        EXPECT_LE(rec->hdr.next_region, 3u) << "started over: the stall holds region 3";
+
+        HomeBlocksImpl::stall_snapshot_receive_for_test(0);
+        case8_expect_installed(id);
+        rec = impl()->craft_snapshot_receive_record(id);
+        if (rec) { EXPECT_EQ(rec->hdr.donor, member_id(1)) << "every region from the new leader"; }
+    }
+    ASSERT_TRUE(sync());
+
+    // The old leader comes back as a follower.
+    if (me() == 0) {
+        g_helper->start();
+        ASSERT_TRUE(wait_until([&id] {
+            auto vol = hb()->get_volume(id);
+            return vol && (*vol)->craft_dev() != nullptr;
+        }));
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 1) {
+        using namespace sisl;
+        EXPECT_GT(COUNTER_VALUE(impl()->metrics(), craft_snapshot_objects_sent), 0) << "the new leader served it";
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
     ASSERT_TRUE(sync());
 }
 
