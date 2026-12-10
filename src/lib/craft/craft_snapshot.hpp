@@ -139,8 +139,9 @@ using snapshot_object = std::variant< snapshot_meta, region_batch, snapshot_trai
 
 inline constexpr uint64_t k_magic = 0x5450'4e53'5446'5243ull; // "CRFTSNPT" little-endian
 inline constexpr uint16_t k_version = 1;
-// A meta with a donor (6.0.56 and later). Every other object, and a meta without one, is version 1, so a record saved
-// before keeps decoding. A receiver on an older version can't decode it, and asks for it again.
+// A meta with a donor (6.0.56 and later), on the wire only: no record holds one (a receiver keeps the donor in its
+// receive record's header), so every record stays version 1 and decodes on an older version too. Every other object
+// is version 1. A receiver on an older version can't decode a version-2 meta, and asks for it again.
 inline constexpr uint16_t k_version_meta_donor = 2;
 
 enum class msg_type : uint8_t { meta = 1, region_batch = 2, trailer = 3 };

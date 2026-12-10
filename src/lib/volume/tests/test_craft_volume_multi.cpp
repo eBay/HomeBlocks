@@ -723,6 +723,12 @@ TEST_F(CraftVolumeMultiTest, AnInstallTheReceiversRestartInterruptsResumesAfterI
             return rec && rec->hdr.next_region == 3;
         })) << "regions 1 and 2 durable";
         auto const raft_idx = rec->hdr.raft_idx;
+        EXPECT_EQ(rec->hdr.donor, member_id(0));
+        // The donor is the header's: the record's meta stays version 1, which an older version still decodes.
+        ASSERT_GE(rec->meta.size(), sizeof(craft_snapshot::object_header));
+        craft_snapshot::object_header h;
+        std::memcpy(&h, rec->meta.data(), sizeof(h));
+        EXPECT_EQ(h.version, craft_snapshot::k_version);
         auto const before = (*hb()->get_volume(id))->craft_dev()->metrics_sample();
         EXPECT_TRUE(before.snapshot_installing);
         EXPECT_EQ(before.snapshot_regions_installed, 2);

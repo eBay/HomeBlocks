@@ -926,7 +926,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
     }
 
     if (std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) {
-        auto const& meta = std::get< craft_snapshot::snapshot_meta >(*obj);
+        auto meta = std::get< craft_snapshot::snapshot_meta >(*obj); // its donor moves to the record's header below
         // The meta is the snapshot nuraft is installing: the completion takes its L as the last applied log index, so
         // one naming another L would skip the entries between, or apply them twice.
         if (meta.raft_idx != lsn) {
@@ -973,6 +973,9 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); donor.is_nil() && rd) {
             donor = (*rd)->get_leader_id();
         }
+        // Kept in the receive record's header (hdr.donor), not in its meta: the record stays version 1, which an
+        // older version, rolled back to, still decodes. And a resume compares the rest of the meta as before.
+        meta.donor = {};
         if (!dev) {
             // No replica here: a learner, or a member that lost it. The snapshot compacted the CreateVolume entry away.
             // The members are the receiving group's, not the definition's: a member that joined after the snapshot
