@@ -1112,6 +1112,62 @@ TEST_F(CraftCommitTest, RebuildOverlayHandlesAllZeros) {
     EXPECT_TRUE(read_r->extents[0].hole);
 }
 
+// Runs `t` as production starts recover(): detached on an inline scheduler, so a completion that happens inline resumes
+// its awaiter in place. (sync_get() drives a run loop that queues each continuation, which hides any nesting.) The
+// mock's journal never really suspends, so the task has finished when detach() returns.
+template < typename R >
+std::optional< R > run_detached_inline(sisl::async::task< R > t) {
+    std::optional< R > out;
+    homeblocks::detail::detach([](sisl::async::task< R > t, std::optional< R >* o) -> sisl::async::task< void > {
+        o->emplace(co_await std::move(t));
+    }(std::move(t), &out));
+    return out;
+}
+
+// A restart with a long uncommitted backlog: the mock's read_slot(), like the real one, completes inline, so a walk
+// that nests one resume per slot overflows the stack long before 20000 slots (block_hammer BH-018 crashed at ~3950).
+TEST_F(CraftCommitTest, RebuildOverlayOverALongBacklogKeepsTheStackBounded) {
+    constexpr int64_t n = 20000;
+    dev_->seed_commit_lsn(0);
+    dev_->seed_lsns(n, {});
+    for (int64_t lsn = 1; lsn <= n; ++lsn)
+        journal_->slots[lsn] = JournalSlot{.lsn = lsn,
+                                           .all_zeros = true,
+                                           .lba_off_bytes = static_cast< lba_t >(lsn % 64) * k_page_size,
+                                           .len_bytes = k_page_size};
+
+    auto r = run_detached_inline(dev_->rebuild_overlay());
+    ASSERT_TRUE(r.has_value()) << "the walk didn't finish inline";
+    ASSERT_TRUE(r->has_value());
+    EXPECT_EQ(dev_->overlay_lsn_for(n % 64), n);
+    EXPECT_EQ(journal_->read_lsns.size(), static_cast< size_t >(n));
+}
+
+// The same backlog committed at once, as after that restart: commit_impl()'s walk reads every slot the same way.
+// Started detached and inline too, as the commit callbacks start it.
+TEST_F(CraftCommitTest, CommitOfALongBacklogKeepsTheStackBounded) {
+    constexpr int64_t n = 20000;
+    dev_->seed_lsns(n - 1, {});
+    for (int64_t lsn = 0; lsn < n; ++lsn)
+        journal_->slots[lsn] = JournalSlot{.lsn = lsn,
+                                           .all_zeros = true,
+                                           .lba_off_bytes = static_cast< lba_t >(lsn % 64) * k_page_size,
+                                           .len_bytes = k_page_size};
+
+    auto r = run_detached_inline(dev_->commit_with(
+        n - 1,
+        [this](lba_t s, lba_t e, std::unordered_map< lba_t, BlockInfo >& info) {
+            return index_.write_to_index(s, e, info);
+        },
+        [this](lba_t s, lba_t e, std::vector< homestore::blk_id >& freed) {
+            return index_.delete_lba_range(s, e, freed);
+        }));
+    ASSERT_TRUE(r.has_value()) << "the walk didn't finish inline";
+    ASSERT_TRUE(r->has_value());
+    EXPECT_EQ(**r, n - 1);
+    EXPECT_EQ(dev_->commit_lsn(), n - 1);
+}
+
 // A read_slot() failure for a present (non-missing/non-empty) lsn propagates out of rebuild_overlay()
 // rather than silently leaving a partially-reconstructed overlay.
 TEST_F(CraftCommitTest, RebuildOverlayPropagatesReadSlotError) {
