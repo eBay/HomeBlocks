@@ -2420,9 +2420,9 @@ private:
     std::atomic< int64_t > last_commit_call_lsn_{-1};                       // see commit_calls()
     std::atomic< bool > installing_{false};
     std::atomic< uint64_t > install_regions_installed_{0}, install_regions_{0}; // note_install_progress()
-    std::atomic< int > install_alloc_failures_{0};    // see fail_install_allocs_for_test()
-    int64_t read_gate_{-1};                           // guarded by state_mu_
-    std::vector< homestore::blk_id > snapshot_frees_; // guarded by state_mu_
+    std::atomic< int > install_alloc_failures_{0};                              // see fail_install_allocs_for_test()
+    int64_t read_gate_{-1};                                                     // guarded by state_mu_
+    std::vector< homestore::blk_id > snapshot_frees_;                           // guarded by state_mu_
     class OpAdmission {
     public:
         explicit OpAdmission(CraftReplDev* dev) : dev_{dev} {}
