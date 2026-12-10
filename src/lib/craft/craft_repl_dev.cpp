@@ -2692,10 +2692,11 @@ async_status CraftReplDev::free_blocks(int64_t lsn, std::vector< homestore::blk_
     // Before the frees: a snapshot read that sees the epoch unchanged after its block reads read none of these.
     if (!blocks.empty()) blocks_freed_epoch_.fetch_add(1, std::memory_order_acq_rel);
     // Frees usually complete inline; awaiting them one by one would nest each in the previous completion.
-    co_await sisl::async::for_each_concurrent(blocks, [this, lsn](homestore::blk_id const& blk) -> sisl::async::task< void > {
-        if (auto fr = co_await journal_->free_data(homestore::multi_blk_id{blk}); !fr)
-            LOGE("free_data failed reclaiming blk={} lsn={}: {}", blk.to_string(), lsn, fr.error().message());
-    });
+    co_await sisl::async::for_each_concurrent(
+        blocks, [this, lsn](homestore::blk_id const& blk) -> sisl::async::task< void > {
+            if (auto fr = co_await journal_->free_data(homestore::multi_blk_id{blk}); !fr)
+                LOGE("free_data failed reclaiming blk={} lsn={}: {}", blk.to_string(), lsn, fr.error().message());
+        });
     co_return ok();
 }
 
