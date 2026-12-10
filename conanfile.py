@@ -54,7 +54,9 @@ class HomeBlocksConan(ConanFile):
         self.requires("homestore/[^8.4.1]@oss/dev", transitive_headers=True)
         self.requires("iomgr/[^13.0]@oss/dev", transitive_headers=True)
         self.requires("sisl/[^14.9]@oss/dev", transitive_headers=True)
-        self.requires("craft_client/[>=0.8.2 <0.10]@oss/dev", transitive_headers=True)
+        # force: the tests' ublkpp 0.43 asks for [^0.8.1], which excludes the 0.9.0 craft_client's dev branch now
+        # builds. 0.9.0 only adds to the client API. Drop force once the ublkpp required accepts 0.9.0.
+        self.requires("craft_client/[>=0.8.2 <0.10]@oss/dev", transitive_headers=True, force=True)
 
     def validate(self):
         if self.info.settings.compiler.cppstd:
