@@ -6152,6 +6152,36 @@ void CraftReplDev::note_sync_mark_locked(int64_t watermark, int64_t raft_idx) {
     sync_marks_ = std::move(kept);
 }
 
+CraftReplDev::MetricsSample CraftReplDev::metrics_sample() const {
+    MetricsSample s;
+    {
+        std::lock_guard lk{state_mu_};
+        s.commit_lsn = state_.commit_lsn;
+        s.last_append_lsn = state_.last_append_lsn;
+        s.missing_slots = static_cast< int64_t >(missing_lsns_.size());
+        s.catch_up_target = catch_up_target_;
+        s.catch_up_reclaimed_below = catch_up_reclaimed_below_;
+        s.journal_floor = reclaimed_upto_;
+        s.log_compacted_through = log_compacted_through_;
+    }
+    s.snapshot_installing = installing_.load(std::memory_order_acquire);
+    if (s.snapshot_installing) {
+        s.snapshot_regions = static_cast< int64_t >(install_regions_.load(std::memory_order_relaxed));
+        s.snapshot_regions_installed =
+            static_cast< int64_t >(install_regions_installed_.load(std::memory_order_relaxed));
+    }
+    // Into HomeStore: outside the lock, as claim_log_compaction() reads them.
+    auto* const proposer = raft_proposer_;
+    if (proposer && proposer->is_leader() && proposer->is_ready_for_traffic()) {
+        if (auto const last = proposer->last_log_index(); last >= 0) {
+            for (auto const& p : proposer->peer_log_positions()) {
+                s.member_lag_raft_entries = std::max(s.member_lag_raft_entries, last - p.idx);
+            }
+        }
+    }
+    return s;
+}
+
 std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_clock::time_point now) {
     auto const started = std::chrono::steady_clock::now(); // `now` may be a test's
     if (HB_DYNAMIC_CONFIG(craft_journal_retention_slots) == 0) return std::nullopt;
@@ -7465,6 +7495,7 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
             std::lock_guard lk{apply_mu_};
             apply_paused_ = false;
         }
+        note_install_progress(0, 0);
         installing_.store(false);
         release_install_held_commits(); // decided on the state the barrier kept
         resume_apply_if_queued();
@@ -7904,6 +7935,7 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         std::lock_guard lk{state_mu_};
         install_barrier_durable_ = false;
     }
+    note_install_progress(0, 0);
     installing_.store(false);
     resume_apply_if_queued();
     release_catch_up_hold(true);

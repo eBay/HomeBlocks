@@ -88,6 +88,7 @@ volume::volume(sisl::byte_view const& buf, void* cookie, shared< VolumeChunkSele
     vol_info_ = std::make_shared< volume_info >(sb_->id, sb_->size, sb_->page_size, sb_->name, sb_->ordinal);
     vol_info_->repl_mode = sb_->repl_mode;
     metrics_ = std::make_unique< VolumeMetrics >(vol_info_->name);
+    if (is_craft()) { craft_metrics_ = std::make_unique< CraftVolumeMetrics >(vol_info_->name); }
     m_state_ = sb_->state;
     LOGI("volume superblock loaded from disk, vol_info : {}", vol_info_->to_string());
 }
@@ -899,5 +900,23 @@ void volume::submit_read_to_backend(read_blks_list_t const& blks_to_read, const 
 
 // Note: Metrics scrapping can happen at any point after volume instance is created and registered with metrics farm;
 void VolumeMetrics::on_gather() {}
+
+void volume::publish_craft_metrics() {
+    auto const dev = craft_dev_ref();
+    if (!dev || !craft_metrics_) return;
+    auto const s = dev->metrics_sample();
+    auto& m = *craft_metrics_;
+    GAUGE_UPDATE(m, craft_commit_lsn, s.commit_lsn);
+    GAUGE_UPDATE(m, craft_last_append_lsn, s.last_append_lsn);
+    GAUGE_UPDATE(m, craft_missing_slots, s.missing_slots);
+    GAUGE_UPDATE(m, craft_catch_up_target, s.catch_up_target);
+    GAUGE_UPDATE(m, craft_catch_up_reclaimed_below, s.catch_up_reclaimed_below);
+    GAUGE_UPDATE(m, craft_journal_floor, s.journal_floor);
+    GAUGE_UPDATE(m, craft_log_compacted_through, s.log_compacted_through);
+    GAUGE_UPDATE(m, craft_member_lag_raft_entries, s.member_lag_raft_entries);
+    GAUGE_UPDATE(m, craft_snapshot_installing, s.snapshot_installing ? 1 : 0);
+    GAUGE_UPDATE(m, craft_snapshot_regions_installed, s.snapshot_regions_installed);
+    GAUGE_UPDATE(m, craft_snapshot_regions, s.snapshot_regions);
+}
 
 } // namespace homeblocks

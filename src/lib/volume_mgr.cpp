@@ -635,6 +635,7 @@ bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, 
                  rec.hdr.raft_idx, r.error().message());
             return false;
         }
+        COUNTER_INCREMENT(metrics_, craft_snapshot_installs, 1);
         LOGI("group={}: the snapshot at raft lsn {} completed after the restart", id, rec.hdr.raft_idx);
     } else {
         LOGI("group={}: the snapshot at raft lsn {} completed before the restart: its receive record removed", id,

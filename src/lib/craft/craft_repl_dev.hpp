@@ -845,6 +845,38 @@ public:
         std::error_condition error{};
     };
 
+    // This partition's resync state as its metrics report it (CraftVolumeMetrics, refreshed by HomeBlocks' 1 s sweep;
+    // docs/craft/api.md, Metrics). Each member reports its own.
+    struct MetricsSample {
+        int64_t commit_lsn{-1};
+        int64_t last_append_lsn{-1};
+        int64_t missing_slots{0};
+        int64_t catch_up_target{-1}; // the highest Sync watermark catch-up works to
+        // A responder in catch-up's current run had reclaimed the slots below this: those need a snapshot (resync.md
+        // 4.9), not another fetch. -1: none did.
+        int64_t catch_up_reclaimed_below{-1};
+        int64_t journal_floor{-1}; // reclaimed_upto(): the journal holds nothing at or below it
+        // The RAFT index this member, leading, last compacted the log through (claim_log_compaction()), since this
+        // process started.
+        int64_t log_compacted_through{-1};
+        // On a leader ready for traffic: the RAFT entries between its last log index and the index of the member
+        // furthest behind, as nuraft last heard from each (one that hasn't replied since an earlier leadership counts
+        // from the index it had then). 0 elsewhere.
+        int64_t member_lag_raft_entries{0};
+        bool snapshot_installing{false};
+        // Of the install in progress, as its receiver last noted them (note_install_progress()). 0 when none is, and
+        // until the receiver notes them: a barrier a restart restored, until the transfer resumes.
+        int64_t snapshot_regions_installed{0};
+        int64_t snapshot_regions{0};
+    };
+    MetricsSample metrics_sample() const;
+    // The snapshot receiver's progress through the install in progress: regions installed and durable, of the
+    // snapshot's regions (0 of 0 for a control-only install). Cleared when the install ends.
+    void note_install_progress(uint64_t installed, uint64_t regions) {
+        install_regions_.store(regions, std::memory_order_relaxed);
+        install_regions_installed_.store(installed, std::memory_order_relaxed);
+    }
+
     size_t missing_count() const {
         std::lock_guard lk{state_mu_};
         return missing_lsns_.size();
@@ -2387,6 +2419,7 @@ private:
     std::atomic< uint64_t > commit_calls_begun_{0}, commit_calls_ended_{0}; // see commit_calls()
     std::atomic< int64_t > last_commit_call_lsn_{-1};                       // see commit_calls()
     std::atomic< bool > installing_{false};
+    std::atomic< uint64_t > install_regions_installed_{0}, install_regions_{0}; // note_install_progress()
     std::atomic< int > install_alloc_failures_{0};    // see fail_install_allocs_for_test()
     int64_t read_gate_{-1};                           // guarded by state_mu_
     std::vector< homestore::blk_id > snapshot_frees_; // guarded by state_mu_

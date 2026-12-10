@@ -789,6 +789,15 @@ void HomeBlocksImpl::expire_overdue_craft_waits() {
     }
 }
 
+void HomeBlocksImpl::publish_craft_metrics() {
+    for (auto const& vol : craft_volumes()) {
+        // Counted in flight while its group is read, as in compact_craft_logs().
+        vol_io_guard const guard{vol};
+        if (vol->is_destroying()) { continue; }
+        vol->publish_craft_metrics();
+    }
+}
+
 // HomeStore's trigger_snapshot_creation() takes a snapshot at the last commit and compacts the log through `through`.
 // It blocks on two forced checkpoints, so it runs on a thread of its own, which holds off shutdown. One runs at a time:
 // checkpoints are the process's, so more at once would only wait on each other's, each on a thread of its own. A sweep
@@ -843,7 +852,9 @@ void HomeBlocksImpl::compact_craft_logs() {
                 }
                 t_manual_craft_snapshot = nullptr;
                 bool const done = snap.taken >= through;
-                if (!done) {
+                if (done) {
+                    COUNTER_INCREMENT(metrics_, craft_log_compactions, 1);
+                } else {
                     LOGW("vol={}: compacting the RAFT log through {} took no snapshot to serve (one at the last commit "
                          "already, one being taken, or committing went on): tried again later",
                          boost::uuids::to_string(id), through);
@@ -924,6 +935,7 @@ void HomeBlocksImpl::start_reaper_thread() {
                 expire_overdue_craft_waits();
                 retry_craft_handoffs();
                 compact_craft_logs();
+                publish_craft_metrics();
             },
             true /* wait_to_schedule */);
     }

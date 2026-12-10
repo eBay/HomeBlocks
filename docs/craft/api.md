@@ -606,6 +606,31 @@ the retention cap left behind (see Journal reclaim). A member behind the compact
 until a partition move replaces it. `replace_member` returns `not_supported`, and membership changes reaching a group
 are logged, nothing more.
 
+### Metrics
+
+Each member reports its own view. The node's `homeblocks` group counts:
+
+- `craft_log_compactions`: compactions past a member the retention cap left behind that this node, leading,
+  completed, each with a snapshot to serve.
+- `craft_snapshot_objects_sent`, `craft_snapshot_bytes_sent`, `craft_snapshot_read_errors`: what this node served as a
+  snapshot's donor.
+- `craft_snapshot_installs`: snapshots this node received and installed in full, at the transfer's end or, after a
+  restart, behind the barrier it saved.
+
+Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
+
+| Gauge | Meaning |
+|---|---|
+| `craft_commit_lsn`, `craft_last_append_lsn` | The committed prefix's end and the highest journaled dLSN (-1: none) |
+| `craft_missing_slots` | dLSNs between the two that this member lacks |
+| `craft_catch_up_target` | The highest Sync watermark catch-up works to |
+| `craft_catch_up_reclaimed_below` | A responder in the current catch-up had reclaimed the dLSNs below this: they need a snapshot, not a fetch (-1: none). The interim signal for a member current on RAFT but behind the reclaimed journal (C2) |
+| `craft_journal_floor` | The journal holds nothing at or below this dLSN |
+| `craft_log_compacted_through` | The RAFT index this member, leading, last compacted the log through, since the process started (-1: none) |
+| `craft_member_lag_raft_entries` | On a leader ready for traffic, the RAFT entries the member furthest behind lacks; 0 elsewhere |
+| `craft_snapshot_installing` | 1 while this member installs a snapshot |
+| `craft_snapshot_regions_installed`, `craft_snapshot_regions` | The install's progress, as installed-and-durable regions of the snapshot's (0 of 0 for a control-only install, and for a barrier a restart restored until the transfer resumes) |
+
 ### Limitations
 
 - A member that is down when the partition is created fails the create: HomeStore adds the members one at a time and

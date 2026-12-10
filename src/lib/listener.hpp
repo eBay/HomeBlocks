@@ -236,5 +236,7 @@ private:
                               int64_t w);
     bool load_receive_state();
     void save_receive_state();
+    // The install's progress as recv_ has it, for the device's metrics (CraftReplDev::metrics_sample()).
+    void note_install_progress(CraftReplDev& dev) const;
 };
 } // namespace homeblocks

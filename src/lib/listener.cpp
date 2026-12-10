@@ -855,6 +855,15 @@ void CraftGroupListener::save_receive_state() {
         HomeBlocksImpl::craft_snapshot_receive{.hdr = recv_->hdr, .meta = craft_snapshot::encode(recv_->meta)});
 }
 
+void CraftGroupListener::note_install_progress(CraftReplDev& dev) const {
+    if (!recv_) return;
+    auto const regions = recv_->hdr.control_only ? uint64_t{0} : recv_->meta.region_count;
+    auto const next = recv_->hdr.next_region; // the regions before it are installed and durable
+    auto const installed =
+        next == craft_snapshot::snapshot_receive_sb_t::k_volume_pending ? uint64_t{0} : std::min(next - 1, regions);
+    dev.note_install_progress(installed, regions);
+}
+
 void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
                                             std::shared_ptr< homestore::snapshot_obj > snp_obj) {
     // Leaving snp_obj->offset as it came asks the leader for the same object again.
@@ -1001,6 +1010,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 : recv_->hdr.next_region <= regions   ? id_of(recv_->hdr.next_region, 1)
                                                       : id_of(regions + 1, 0);
             recv_->next_batch = 1;
+            note_install_progress(*dev);
             LOGI("group={}: resuming the snapshot at raft lsn {} from region {}", group, lsn, recv_->hdr.next_region);
             return;
         }
@@ -1032,6 +1042,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         hdr.control_only = meta.tuple.data_watermark < dev->commit_lsn() ? 1 : 0;
         recv_ = receive_state{.hdr = hdr, .meta = meta};
         save_receive_state();
+        note_install_progress(*dev);
         snp_obj->offset = hdr.control_only ? craft_snapshot::LAST_OBJ_ID : regions > 0 ? id_of(1, 1) : id_of(1, 0);
         LOGI("group={}: installing the snapshot at raft lsn {}: W={} S={} P={} {}", group, lsn,
              meta.tuple.data_watermark, meta.tuple.sync_watermark, hdr.p,
@@ -1092,6 +1103,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         dev->release_snapshot_frees();
         recv_->hdr.next_region = b.region + 1;
         save_receive_state();
+        note_install_progress(*dev);
         snp_obj->offset = after_region(b.region, regions);
         return;
     }
@@ -1138,6 +1150,7 @@ bool CraftGroupListener::complete_receive(int64_t lsn) {
     }
     recv_->hdr.completed = 1;
     save_receive_state();
+    COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_installs, 1);
     return true;
 }
 

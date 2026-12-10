@@ -77,7 +77,7 @@ static_assert(offsetof(craft_snapshot_sb_t, meta_len) ==
               "version 2 only appends meta_len to version 1's header");
 inline const std::string craft_snapshot_meta_name{"CraftSnapshot"};
 
-// This node's metrics; each volume has its own (VolumeMetrics).
+// This node's metrics; each volume has its own (VolumeMetrics, and a CRAFT volume CraftVolumeMetrics too).
 class HomeBlocksMetrics : public sisl::MetricsGroup {
 public:
     HomeBlocksMetrics() : sisl::MetricsGroup("homeblocks", "node") {
@@ -87,6 +87,10 @@ public:
         REGISTER_COUNTER(craft_snapshot_objects_sent, "CRAFT snapshot objects this node sent");
         REGISTER_COUNTER(craft_snapshot_bytes_sent, "CRAFT snapshot object bytes this node sent");
         REGISTER_COUNTER(craft_snapshot_read_errors, "CRAFT snapshot objects this node failed to read (retried)");
+        REGISTER_COUNTER(craft_snapshot_installs, "CRAFT snapshots this node received and installed in full");
+        REGISTER_COUNTER(craft_log_compactions,
+                         "RAFT log compactions after the retention cap this node, leading, completed: each took a "
+                         "snapshot to serve");
         REGISTER_GAUGE(craft_groups_without_replica,
                        "CRAFT groups this node is a member of without a replica here, until a partition move "
                        "replaces this member");
@@ -473,6 +477,8 @@ public:
     // behind (CraftReplDev::claim_log_compaction()), so nuraft sends that member a snapshot (resync.md 4.8). One
     // compaction runs at a time in the process.
     void compact_craft_logs();
+    // CRAFT, every second from the same timer: refreshes each CRAFT volume's metrics (volume::publish_craft_metrics()).
+    void publish_craft_metrics();
     // A trigger_snapshot_creation() off nuraft's commit thread: compact_craft_logs()', or a listener's own (a snapshot
     // read, a pin round, a pin release). HomeStore takes that snapshot on the calling thread, compacts the log only if
     // it took one, and reports nothing: the group's listener reads the snapshot's CRAFT state only if nothing commits

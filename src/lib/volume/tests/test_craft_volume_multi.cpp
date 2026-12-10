@@ -863,6 +863,14 @@ TEST_F(CraftVolumeMultiTest, AMemberSilencedPastTheRetentionCapCatchesUpThroughA
         EXPECT_EQ(tuple.data_watermark, k_w) << "W";
         EXPECT_EQ(tuple.sync_watermark, k_w);
         EXPECT_EQ(tuple.session_term, 3u);
+        // Counted once the compaction's trigger returns, after the snapshot is recorded. Member 2 is still down, so
+        // the leader reports it behind.
+        using namespace sisl; // the metric's name literal
+        EXPECT_TRUE(wait_until([this] { return COUNTER_VALUE(impl()->metrics(), craft_log_compactions) > 0; }))
+            << "the compaction counted";
+        EXPECT_TRUE(wait_until([dev, sync_idx] { return dev->metrics_sample().log_compacted_through >= sync_idx; }))
+            << "metrics: compacted through the Sync";
+        EXPECT_GT(dev->metrics_sample().member_lag_raft_entries, 0) << "metrics: member 2's lag";
     }
     ASSERT_TRUE(sync());
 
@@ -909,6 +917,15 @@ TEST_F(CraftVolumeMultiTest, AMemberSilencedPastTheRetentionCapCatchesUpThroughA
         EXPECT_TRUE(wait_until([dev] { return !dev->snapshot_installing() && dev->commit_lsn() == k_last; }))
             << "commit_lsn " << dev->commit_lsn();
         EXPECT_EQ(dev->term(), 3u) << "the session the snapshot carried (its login was compacted away)";
+        {
+            using namespace sisl;
+            EXPECT_GT(COUNTER_VALUE(impl()->metrics(), craft_snapshot_installs), 0) << "the install counted";
+            auto const s = dev->metrics_sample();
+            EXPECT_EQ(s.commit_lsn, k_last);
+            EXPECT_EQ(s.missing_slots, 0);
+            EXPECT_FALSE(s.snapshot_installing);
+            EXPECT_EQ(s.snapshot_regions, 0) << "the progress cleared when the install ended";
+        }
         craft::client_hdr const read_hdr{3 /* term */, k_last /* commit_lsn */, -1 /* all_committed_lsn */};
         for (int64_t k = 0; k <= k_last; ++k) {
             EXPECT_TRUE(reads_back(*vol, read_hdr, k_last, k, page_of(k))) << "slot " << k << " at page " << page_of(k);
