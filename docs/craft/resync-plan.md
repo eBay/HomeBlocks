@@ -10,8 +10,8 @@ This page lists what each resync case still needs, the order to do it in, and th
 | Case | Built | Left |
 |---|---|---|
 | 1. A replica misses a write | Done: the client's Missing map and read routing. | — |
-| 2. Healing a lagging replica | Done, and wired in production: watchdog and periodic rounds, async catch-up (#200), bytes served from the journal over HomeStore's data RPC (#237–#239, #241). | Fetched bytes are written unaligned (step 1). Login and background rounds fetch each unresolved slot from every peer (`fetch_from_quorum`): the probe and the one-holder fetch of §4.2 aren't built. |
-| 3. A write fails | Resolved at the next login (craft_client #6). | Background rounds still issue Empty verdicts mid-session (dep. 1.1). A Sync's Empty verdict can make a read return an older value than a write that survived it (dep. 1.2, untracked). |
+| 2. Healing a lagging replica | Done, and wired in production: watchdog and periodic rounds, async catch-up (#200), bytes served from the journal over HomeStore's data RPC (#237–#239, #241). | Fetched bytes are written unaligned (#246). Login and background rounds fetch each unresolved slot from every peer (`fetch_from_quorum`): the probe and the one-holder fetch of §4.2 aren't built. |
+| 3. A write fails | Resolved at the next login (craft_client #6). | Background rounds still issue Empty verdicts mid-session (dep. 1.1). |
 | 4. Login | Done: the fenced poll, the Sync and `InternalLogin` v2, the persisted fence (#227, #228). | No unfenced pre-sync, so a lagging leader catches up inside the fenced window (dep. 2.1). Reads and `keep_alive` aren't held by the poll's fence (dep. 3.11). Any client token takes the volume (dep. 1.4). |
 | 5. Login aborted | Done: `LoginAborted` and the new leader's cleanup. | A forwarded `LoginAborted` carries no RAFT term (dep. 3.4; liveness only). |
 | 6. Snapshot past retention | Built, off by default: snapshots (#221), compaction following the floor, and the retention cap (#243). | An end-to-end test. The C2 trigger, which needs HomeStore. The HomeStore 8.4 items in step 3. |
@@ -30,14 +30,14 @@ and resync progress; and these documents match the code.
 
 ### 1. Small correctness fixes (HomeBlocks)
 
-- **Align fetched bytes before writing them.** A fetched slot's bytes point into the peer's reply, at any offset. The
-  data service wants buffers aligned to `get_align_size()`, which is why HomeStore copies pushed and fetched data
-  (`repl_req_ctx::save_pushed_data()`, `save_fetched_data()`). With O_DIRECT on a device that takes only 512-byte
-  aligned memory (md RAID), the write fails with `EINVAL` and the slot is never installed: seen with
+- **Align fetched bytes before writing them** (#246). A fetched slot's bytes point into the peer's reply, at any
+  offset. The data service wants buffers aligned to `get_align_size()`, which is why HomeStore copies pushed and
+  fetched data (`repl_req_ctx::save_pushed_data()`, `save_fetched_data()`). With O_DIRECT on a device that takes only
+  512-byte aligned memory (md RAID), the write fails with `EINVAL` and the slot is never installed: seen with
   `AMemberThatMissedADataWriteIsServedItsBytes` on such a machine. CI's disks take 4-byte alignment.
-- **The stale read after a Sync's Empty verdict** (dep. 1.2). Fix it as `finish_tail_truncation()` does for a login:
-  when a verdict voids an LBA's newest write, publish the older write that isn't indexed yet. Ticket it, and cite the
-  ticket where `test_craft_interleave.cpp` says `SDSTOR-TBD`.
+- **The stale read after a Sync's Empty verdict** (dep. 1.2) is already fixed: since #236 the overlay keeps every
+  unindexed version of an LBA, and a verdict retires only the voided slot's. #246 makes `test_craft_interleave.cpp`
+  check those reads instead of skipping them. No ticket is needed.
 - **Mid-session verdicts** (decision 1).
 - **#244** (CI flakes).
 

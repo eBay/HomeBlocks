@@ -66,21 +66,18 @@ code as written and tested against mocks.
   - Give `append()` a `may_verdict=false` path for background rounds, so they only fill.
   - Rewrite `api.md`'s `request_resolution` section.
 
-### 1.2 A Sync's Empty verdict can make a read return an older value (8c's known gap)
+### 1.2 A Sync's Empty verdict could make a read return an older value (fixed by #236)
 
-- **Design:** the handover's 8c notes. This is a known production gap, and raakella1 asked for a ticket before #225
+- **Design:** the handover's 8c notes. It was a known production gap, and a reviewer asked for a ticket before #225
   merged.
-- **Code:**
-  - `install_sync_rs_commit_lsn()` retires the voided slot's overlay entry without re-publishing an older write
-    that isn't indexed yet. `finish_tail_truncation()` does re-publish.
-  - `test_craft_interleave.cpp` skips those LBAs and still says "Ticket: SDSTOR-TBD (to be filed before merge)".
-- **Why:** nothing fences reads between a Sync's commit and its apply. #225 merged without the ticket.
-- **Impact:** correctness. A read can return the index's older value.
-- **Work:**
-  - File the ticket and cite it in the test.
-  - Add it to `api.md`'s Limitations.
-  - Fix it: fence reads between a Sync's commit and its apply, or re-publish the older write as the truncation
-    does.
+- **Code, as #225 left it:**
+  - The overlay held one version per LBA. `install_sync_rs_commit_lsn()` retired the voided slot's entry, so an
+    older write that wasn't indexed yet stopped being readable, and a read returned the index's older value.
+  - `test_craft_interleave.cpp` skipped those LBAs ("Ticket: SDSTOR-TBD (to be filed before merge)").
+- **Fixed:** #236 keeps every unindexed version of an LBA in the overlay, and a verdict retires only the voided
+  slot's, so the read serves the older write. #236 also dropped the truncation's re-publish, which the same change
+  made unneeded. #246 makes the interleave test check those LBAs.
+- **Work:** none, and no ticket.
 
 ### 1.3 Log compaction doesn't follow the journal floor, while snapshot sends are refused
 
@@ -102,7 +99,7 @@ code as written and tested against mocks.
   - `login(client_token)` takes the volume over for any token.
   - `WRONG_TOKEN` is produced nowhere.
   - Jira SDSTOR-22744 says `client_token` is "carried but not checked".
-- **Why:** not decided. The handover's 8.2 (a token check on IO) is a question for szmyd.
+- **Why:** not decided. The handover's 8.2 (a token check on IO) is a question for the design owner.
 - **Impact:** single-writer safety. A deposed client can take the volume back, so today it rests on CSI's own fencing.
 - **Work:** decide the rule (owner re-login, or a takeover with an explicit flag), then implement it or correct the
   wiki.
@@ -224,9 +221,8 @@ H3 is only partly fixed: verdicts now need a quorum, but aren't limited to login
 
 ## Suggested next steps
 
-1. **Decide 1.1 and 1.4** (szmyd, and the S7/S9 owners).
+1. **Decide 1.1 and 1.4** (the design owner, and the S7/S9 owners).
 2. **File tickets:**
-   - 1.2 (the read-staleness gap);
    - 1.5's HomeStore side;
    - phase 1 pre-sync;
    - poll and abort tied to the RAFT term (3.4);
