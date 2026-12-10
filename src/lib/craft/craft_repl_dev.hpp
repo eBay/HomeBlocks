@@ -657,6 +657,8 @@ class CraftReplDev : public std::enable_shared_from_this< CraftReplDev > {
     friend class CraftPreResolutionTest;
     // Lets test_craft_login.cpp call the login steps (private) one at a time.
     friend class CraftLoginTest;
+    // Lets test_craft_commit.cpp call free_blocks (private) directly.
+    friend class CraftCommitTest;
 #endif
 
 private:
