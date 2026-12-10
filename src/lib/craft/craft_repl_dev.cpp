@@ -6154,6 +6154,15 @@ void CraftReplDev::note_sync_mark_locked(int64_t watermark, int64_t raft_idx) {
 
 CraftReplDev::MetricsSample CraftReplDev::metrics_sample() const {
     MetricsSample s;
+    // Into HomeStore: outside the lock, as claim_log_compaction() reads them.
+    auto* const proposer = raft_proposer_;
+    int64_t last = -1;
+    std::vector< CraftRaftProposer::PeerLogPosition > positions;
+    if (proposer && proposer->is_leader() && proposer->is_ready_for_traffic()) {
+        last = proposer->last_log_index();
+        if (last >= 0) positions = proposer->peer_log_positions();
+    }
+    auto const read = std::chrono::steady_clock::now();
     {
         std::lock_guard lk{state_mu_};
         s.commit_lsn = state_.commit_lsn;
@@ -6163,21 +6172,21 @@ CraftReplDev::MetricsSample CraftReplDev::metrics_sample() const {
         s.catch_up_reclaimed_below = catch_up_reclaimed_below_;
         s.journal_floor = reclaimed_upto_;
         s.log_compacted_through = log_compacted_through_;
+        // No leadership notice yet: no index is known to be this leadership's (as claim_log_compaction() takes it).
+        auto const led_for = led_since_ == std::chrono::steady_clock::time_point{}
+            ? std::chrono::microseconds{0}
+            : std::chrono::duration_cast< std::chrono::microseconds >(read - led_since_);
+        auto const ceiling = elected_log_idx_ >= 0 ? std::min(elected_log_idx_, last) : last;
+        for (auto const& p : positions) {
+            auto const idx = peer_index_current_locked(p, led_for) ? std::min(p.idx, last) : std::min(p.idx, ceiling);
+            s.member_lag_raft_entries = std::max(s.member_lag_raft_entries, last - idx);
+        }
     }
     s.snapshot_installing = installing_.load(std::memory_order_acquire);
     if (s.snapshot_installing) {
         s.snapshot_regions = static_cast< int64_t >(install_regions_.load(std::memory_order_relaxed));
         s.snapshot_regions_installed =
             static_cast< int64_t >(install_regions_installed_.load(std::memory_order_relaxed));
-    }
-    // Into HomeStore: outside the lock, as claim_log_compaction() reads them.
-    auto* const proposer = raft_proposer_;
-    if (proposer && proposer->is_leader() && proposer->is_ready_for_traffic()) {
-        if (auto const last = proposer->last_log_index(); last >= 0) {
-            for (auto const& p : proposer->peer_log_positions()) {
-                s.member_lag_raft_entries = std::max(s.member_lag_raft_entries, last - p.idx);
-            }
-        }
     }
     return s;
 }
@@ -6255,9 +6264,7 @@ std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_
         // one to an append of an earlier term would have to come in after the election). One whose index isn't has
         // nothing past this member's log then that matches it, but may be anywhere up to there, with or without the
         // Sync.
-        auto const at_election = elected_peer_idx_.find(p.id);
-        bool const current =
-            p.since_reply <= led_for && (at_election == elected_peer_idx_.end() || p.idx != at_election->second);
+        bool const current = peer_index_current_locked(p, led_for);
         bool const needs = current ? p.idx < first.raft_idx && p.idx >= compacted // without it, not behind the log
                                    : !(elected >= 0 && elected < compacted);
         if (!needs) {

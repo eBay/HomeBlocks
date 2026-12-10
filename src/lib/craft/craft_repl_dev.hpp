@@ -860,8 +860,9 @@ public:
         // process started.
         int64_t log_compacted_through{-1};
         // On a leader ready for traffic: the RAFT entries between its last log index and the index of the member
-        // furthest behind, as nuraft last heard from each (one that hasn't replied since an earlier leadership counts
-        // from the index it had then). 0 elsewhere.
+        // furthest behind. An index not yet of this leadership (peer_index_current_locked()) may be of entries the log
+        // lost since: it counts as at most the log's end at the election (the log's end if the election couldn't read
+        // it), so a member silent since an election that read it stays visible. 0 elsewhere.
         int64_t member_lag_raft_entries{0};
         bool snapshot_installing{false};
         // Of the install in progress, as its receiver last noted them (note_install_progress()). 0 when none is, and
@@ -2516,6 +2517,13 @@ private:
     int64_t elected_log_idx_{-1};
     std::map< craft::peer_id_t, int64_t > elected_peer_idx_;
     std::map< craft::peer_id_t, std::chrono::steady_clock::time_point > needs_compaction_since_; // seen at each claim
+    // Whether `p`'s index is of this leadership (claim_log_compaction() explains why), `led_for` after led_since_:
+    // the member replied since and, if the election recorded its index, the index moved since. Under state_mu_.
+    bool peer_index_current_locked(CraftRaftProposer::PeerLogPosition const& p,
+                                   std::chrono::microseconds led_for) const {
+        auto const at_election = elected_peer_idx_.find(p.id);
+        return p.since_reply <= led_for && (at_election == elected_peer_idx_.end() || p.idx != at_election->second);
+    }
 
     // ── follower catch-up (see request_catch_up()), all guarded by state_mu_ ──
     int64_t catch_up_target_{-1}; // highest Sync watermark handed to the runner

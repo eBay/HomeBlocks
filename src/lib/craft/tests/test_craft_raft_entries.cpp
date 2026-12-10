@@ -817,7 +817,8 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithUnrequestedLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size}, JournalSlot{.lsn = 2, .is_empty = true},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size},
+        JournalSlot{.lsn = 2, .is_empty = true},
         JournalSlot{.lsn = 99, .is_empty = true}, // never requested -- only 1 and 2 were
     };
 
@@ -5408,6 +5409,37 @@ TEST_F(CraftRaftEntriesTest, ANewLeaderTrustsAMembersIndexOnlyOnceItReplied) {
     EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{122}).has_value());
     EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{182}), 55);
     dev_->log_compaction_done(55, /*done=*/true, t0 + std::chrono::seconds{182});
+    dev_->set_raft_proposer(nullptr);
+}
+
+// The member-lag metric trusts a member's index as claim_log_compaction() does. One accepted from an earlier leadership
+// of this member may be of entries the log lost since: it counts as at most the log's end at the election, so a member
+// silent since doesn't hide behind it.
+TEST_F(CraftRaftEntriesTest, MemberLagCountsAStaleIndexAsAtMostTheLogAtTheElection) {
+    with_store();
+    MockCraftRaftProposer proposer;
+    // Member 2 accepted up to 50 when this member last led; the log lost that tail and ended at 40 at this election.
+    proposer.positions = {replied_at(1, 40), silent_at(2, 50)};
+    proposer.last_log = 40;
+    dev_->set_raft_proposer(&proposer);
+    dev_->on_become_leader();
+    proposer.last_log = 46;
+    proposer.positions = {replied_at(1, 46), silent_at(2, 50)};
+    EXPECT_EQ(dev_->metrics_sample().member_lag_raft_entries, 6) << "its 50 is of entries since lost: 40 at most";
+
+    // A late vote: a reply, but the index hasn't moved.
+    proposer.positions = {replied_at(1, 46), replied_at(2, 50)};
+    EXPECT_EQ(dev_->metrics_sample().member_lag_raft_entries, 6);
+
+    // Its first append from this leader moves it: now the index counts as it is.
+    proposer.positions = {replied_at(1, 46), replied_at(2, 43)};
+    EXPECT_EQ(dev_->metrics_sample().member_lag_raft_entries, 3);
+    proposer.positions = {replied_at(1, 46), replied_at(2, 46)};
+    EXPECT_EQ(dev_->metrics_sample().member_lag_raft_entries, 0);
+
+    // Off the leader, none.
+    proposer.leader = false;
+    EXPECT_EQ(dev_->metrics_sample().member_lag_raft_entries, 0);
     dev_->set_raft_proposer(nullptr);
 }
 
