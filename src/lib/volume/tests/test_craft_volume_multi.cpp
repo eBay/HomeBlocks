@@ -738,6 +738,7 @@ TEST_F(CraftVolumeMultiTest, AMemberWithoutAReplicaGetsOneFromASnapshot) {
     ASSERT_TRUE(sync());
 }
 
+#ifdef _PRERELEASE
 // The retention cap (resync.md 4.8, Case 6). The peers of a member silenced past the cap stop keeping the slots it
 // lacks: their reclaim goes past the set-wide committed prefix its stale commit_lsn holds back. The leader then
 // compacts its RAFT log past the member (compact_craft_logs(), every second), so that nuraft sends it a snapshot once
@@ -929,7 +930,16 @@ TEST_F(CraftVolumeMultiTest, AMemberSilencedPastTheRetentionCapCatchesUpThroughA
             << "the pin released once the receiver caught up";
     }
     ASSERT_TRUE(sync());
+
+    // Deleted, so the tests after this one have its chunks: the suite's devices hold only so many volumes.
+    if (me() == 0) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    ASSERT_TRUE(sync());
 }
+#endif
 
 // Every member's device proposes through its own RAFT group: a follower refuses a resolution as not the leader, and the
 // leader takes it on (refusing it only for its invalid upper bound).
