@@ -84,6 +84,15 @@ public:
             ids.push_back(test_member_id(i));
         return ids;
     }
+    // peer_log_positions(): where each other member stands in this member's log, as a leader sees it.
+    std::vector< PeerLogPosition > positions;
+    std::function< void() > reading_positions; // runs as peer_log_positions() reads them, outside the device's locks
+    std::vector< PeerLogPosition > peer_log_positions() const override {
+        if (reading_positions) reading_positions();
+        return positions;
+    }
+    int64_t last_log{-1}; // last_log_index()
+    int64_t last_log_index() const override { return last_log; }
 
     std::optional< std::chrono::steady_clock::time_point > last_deadline; // the deadline the last proposal was given
     bool throw_on_propose{false}; // a proposal that throws, as an allocation failure would

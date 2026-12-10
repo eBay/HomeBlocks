@@ -518,6 +518,27 @@ A partition's journal is reclaimed below the lower of its persisted durable fron
 `all_committed_lsn` (carried on every op), and below every slot a committed Sync has yet to free. It runs when the
 frontier is persisted, on each `keep_alive`, after a Sync's frees, and every second.
 
+A member that stops committing holds `all_committed_lsn`, and with it every member's journal. The retention cap,
+`craft_journal_retention_slots` (0, off, by default), bounds that: a member's reclaim may go past `all_committed_lsn` up
+to that many slots below its tail, though never past the newest `SyncRSCommitLSN` it applied since it started and above
+any snapshot it installed since, the other bounds above, or a snapshot's `RetainFrom` pin. A member the cap passed needs
+a snapshot once back. With `craft_log_compaction_enabled` and `craft_snapshot_enabled` on (both off by default; off, that
+member stays behind until a partition move replaces it), the leader compacts its RAFT log (HomeStore's
+`trigger_snapshot_creation()`) through the first `SyncRSCommitLSN` at or above the reclaimed slots (the reclaim stops at
+the newest) once a member has lacked that Sync for `craft_log_compaction_interval_s` (60 s): exactly the members without
+it are then behind the log, and nuraft sends them a snapshot. Never past a snapshot still pinned (`RetainFrom`), whose
+receiver goes on from the entry after it, at most once per interval, and one compaction at a time on a node, the groups
+in turn. That bounds what a compaction asks for: nuraft compacts on the snapshot it takes, as on each of its own, up to
+HomeStore's truncation boundary, which is past a pinned snapshot only for a receiver that joined, or lost its log, after
+the members' indexes raised it there. That receiver gets a newer snapshot once it has installed the pinned one. A
+snapshot the log is compacted past, or being compacted past, isn't served: nuraft sends the newer one the compaction
+takes. A compaction whose snapshot can't be served (committing went on as it was captured) runs again an interval later,
+and counts as having compacted the log all the same: HomeStore compacts on that snapshot too. A leader trusts a member's
+position only once the member has replied to it and the position has moved since the election: nuraft keeps the index
+from any earlier term the leader led, of entries its log may have lost since, and a reply to a vote leaves it there. A
+member whose position isn't trusted counts as lacking the Sync until the log is compacted past the leader's log at the
+election.
+
 ### Proposals and leadership
 
 Each replica proposes through its volume's RAFT group: on the leader, a resolution (`request_resolution`) commits its
@@ -579,9 +600,11 @@ a restart also removes a replica whose group is gone.
 
 ### Snapshots and member changes
 
-HomeStore compacts each group's RAFT log. CRAFT can't serve a RAFT snapshot yet, so a member that falls behind the
-compaction isn't sent one: it stays behind until a partition move replaces it. `replace_member` returns
-`not_supported`, and membership changes reaching a group are logged, nothing more.
+HomeStore compacts each group's RAFT log, and with `craft_log_compaction_enabled` on the leader compacts it past a member
+the retention cap left behind (see Journal reclaim). A member behind the compaction is sent a snapshot while
+`craft_snapshot_enabled` is on (off by default, until every member of a group installs them); off, it stays behind
+until a partition move replaces it. `replace_member` returns `not_supported`, and membership changes reaching a group
+are logged, nothing more.
 
 ### Limitations
 
@@ -589,8 +612,29 @@ compaction isn't sent one: it stays behind until a partition move replaces it. `
   gives up on one it can't reach, and the receiver then rolls the create back. The partition contract wants the create
   to succeed once two of three members have it, the third joining when it is back (tracked with S8 in
   [subtasks.md](subtasks.md)).
-- No journal retention cap: a member that stops committing holds `all_committed_lsn`, and with it every member's
-  journal (S10).
+- The retention cap is off by default, and each member's own: it can't tell a silent member from a slow one, so a
+  slow member it passes then needs a snapshot it might not have needed. With the compaction on, a member that doesn't
+  reply to a new leader for `craft_log_compaction_interval_s` is sent one too.
+- The compaction only catches a member that lacks a Sync, once it has lacked it for `craft_log_compaction_interval_s`
+  (and, when the last snapshot is at the last RAFT commit already, at the next RAFT entry). A member back before then
+  is sent the Syncs it lacks and leaves the slots its peers reclaimed missing, its `commit_lsn` stopped below them:
+  nothing sends it a snapshot yet. That needs the explicit trigger of [resync.md](resync.md) §4.9 (C2, #198), and the
+  cap isn't to be enabled before it lands.
+- The compaction is off by default (`craft_log_compaction_enabled`), and isn't to be turned on before an integration
+  test runs it (a member silenced past the cap, then sent a snapshot): its tests cover the claims only.
+- The compaction runs through HomeStore's `trigger_snapshot_creation()`, which reports nothing (the listener records
+  whether it took a snapshot that can be served), and leaves three things to HomeStore 8.4:
+  - A group torn down while the compaction runs in HomeStore: the reaper frees the group's RAFT server and log store
+    `repl_dev_cleanup_interval_sec` (a minute) after its destroy commits, so a run stalled that long would reach freed
+    state. A guard needs the trigger to count itself in the drain the reaper's `stop()` waits for, as `replace_member()`
+    does.
+  - Past nuraft's own compaction, HomeStore compacts the rest itself, off nuraft's lock. Its log store serializes
+    truncations, but the compacted index it records can go back (it only bounds later truncations), and it reads the
+    durable index unlocked.
+  - nuraft compacts on the compaction's snapshot, as on each of its own, `num_reserved_log_items` back and up to
+    HomeStore's truncation boundary, not to the index asked for. That is past a pinned snapshot only for a receiver
+    that joined, or lost its log, after the boundary rose: it installs the pinned snapshot, then is sent a newer one.
+    Bounding that compaction, or knowing how far it went, needs HomeStore, whose `ReplDev` exposes neither.
 - A crash leaks blocks, never frees one twice: those superseded since the last checkpoint, and those it catches
   between the persist of a verdict or a login and the frees that follow.
 - The Empty verdicts and the login history are kept for the partition's lifetime.

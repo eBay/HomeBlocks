@@ -321,16 +321,39 @@ std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta(int64_t lsn) {
 
 homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< homestore::snapshot_context > context) {
     auto const lsn = context->get_lsn();
+    auto* const manual = HomeBlocksImpl::t_manual_craft_snapshot; // read before any suspension: set on this thread
     auto const life = life_.enter();
     if (!life) co_return homestore::ok(); // the group is leaving: its record is being removed
     std::lock_guard lk{snapshot_mu_};
     if (auto const last = last_snapshot_locked(); last && lsn <= last->get_lsn()) { co_return homestore::ok(); }
     // Captured now, while the local state is L's: nuraft is still on L's commit (see capture_snapshot_tuple()).
-    auto const meta = capture_snapshot_meta(lsn);
+    std::vector< uint8_t > meta;
+    if (!manual) {
+        meta = capture_snapshot_meta(lsn);
+    } else {
+        // compact_craft_logs()' trigger runs off nuraft's commit thread. If committing went on as the state was read,
+        // nothing is captured, and this snapshot isn't served; HomeStore compacts the log on it all the same, and the
+        // compaction is tried again later.
+        if (auto const dev = craft_device()) meta = capture_snapshot_meta_off_commit(*dev, lsn);
+        if (meta.empty()) {
+            LOGW("group={}: snapshot at raft lsn {}, taken to compact the log: nothing captured (committing went on "
+                 "as it was taken, or no replica state to take)",
+                 boost::uuids::to_string(group_id_), lsn);
+        }
+    }
     // Durable before nuraft compacts the log on it.
     hb_->save_craft_snapshot(group_id_, *context, meta);
     last_snapshot_ = std::move(context);
+    if (manual && !meta.empty()) manual->taken = lsn; // once its record is saved
     co_return homestore::ok();
+}
+
+std::vector< uint8_t > CraftGroupListener::capture_snapshot_meta_off_commit(CraftReplDev const& dev, int64_t lsn) {
+    auto const calls = dev.commit_calls();
+    if (calls.begun != calls.ended || calls.last_lsn > lsn) return {};
+    auto meta = capture_snapshot_meta(lsn);
+    if (dev.commit_calls() != calls) return {};
+    return meta;
 }
 
 std::shared_ptr< homestore::snapshot_context > CraftGroupListener::last_snapshot() {
@@ -385,6 +408,12 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         // A replica still installing a received snapshot (a restarted one can lead behind its barrier) serves none:
         // its regions are partly replaced. Asked again once the install completes.
         if (dev->snapshot_installing()) { return refuse_snapshot(lsn, "this replica is still installing a snapshot"); }
+        // Nor one the RAFT log is compacted past, or a claim is compacting it past (CraftReplDev::
+        // claim_log_compaction()): the receiver would install it and find no entry after it here. The compaction takes
+        // a newer one, which nuraft serves next; nothing is pinned for this one.
+        if (dev->log_compacted_past(lsn)) {
+            return refuse_snapshot(lsn, "the RAFT log is compacted past it; the compaction takes a newer one");
+        }
         auto obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
         if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) {
             return refuse_snapshot(lsn, "its record doesn't decode");
@@ -448,6 +477,15 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         slot = nullptr;
         ask_newer_snapshot(lsn, digest);
         return refuse_snapshot(lsn, "its RetainFrom pin expired mid-transfer; a newer snapshot is coming");
+    }
+    // Nor once a claim compacts the RAFT log past it: a claim keeps the log for a snapshot pinned before it, not for
+    // one pinned after it. The transfer ends and so does its round, which releases the pin; the compaction takes a
+    // newer snapshot.
+    if (auto const dev = craft_device(); dev && dev->log_compacted_past(lsn)) {
+        std::static_pointer_cast< pin_round >(t->pin)->st.store(pin_round::state::failed);
+        delete t;
+        slot = nullptr;
+        return refuse_snapshot(lsn, "the RAFT log is compacted past it mid-transfer; the compaction takes a newer one");
     }
     // Each object read whole inside the install barrier's admission: an install this member began since (it lost
     // leadership, and receives one) refuses it, or waits for it before replacing anything. The transfer ends then: its
@@ -578,12 +616,9 @@ bool CraftGroupListener::recapture_snapshot(int64_t lsn, uint32_t digest) {
     if (current != digest) return true;
     // The tuple is commit-time state: it is lsn's only while nothing past lsn committed, and no commit runs as it is
     // read (one of an entry at or below lsn included).
-    auto const calls = dev->commit_calls();
-    if (calls.first != calls.second || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) return false;
-    auto meta = capture_snapshot_meta(lsn);
-    if (meta.empty() || dev->commit_calls() != calls || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) {
-        return false;
-    }
+    if (static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) return false;
+    auto meta = capture_snapshot_meta_off_commit(*dev, lsn);
+    if (meta.empty() || static_cast< int64_t >(rd->get_last_commit_lsn()) != lsn) return false;
     auto const obj = craft_snapshot::decode(meta.data(), meta.size());
     if (!obj || std::get< craft_snapshot::snapshot_meta >(*obj).digest == digest) {
         return false; // the same tuple: it would fail the same way

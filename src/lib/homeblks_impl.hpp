@@ -225,6 +225,12 @@ private:
     // CRAFT: held by a DeleteVolume's apply and a purge across their check that the group isn't leaving already and
     // their leave: HomeStore's leave() assumes one caller at a time.
     std::mutex craft_leave_mu_;
+    // CRAFT: set while compact_craft_logs() claims a compaction or one runs. Each blocks on two forced checkpoints, and
+    // checkpoints are the process's, so a member that leads many groups doesn't start a thread for each.
+    std::atomic< bool > craft_log_compacting_{false};
+    // CRAFT: where compact_craft_logs() starts its next sweep of craft_volumes(): after the group it last started a
+    // compaction for. A change to the volume map only moves where that is.
+    std::atomic< size_t > craft_compaction_next_{0};
 
     HomeBlocksMetrics metrics_;
 
@@ -462,6 +468,18 @@ public:
     // CRAFT, every second from the same timer: hands off again the groups whose backoff is over, and checks those whose
     // replica here doesn't serve: it may have stopped after the election.
     void retry_craft_handoffs();
+    // CRAFT, every second from the same timer, while craft_log_compaction_enabled and craft_snapshot_enabled (both off
+    // by default): compacts the RAFT log of each group this member leads past a member the journal retention cap left
+    // behind (CraftReplDev::claim_log_compaction()), so nuraft sends that member a snapshot (resync.md 4.8). One
+    // compaction runs at a time in the process.
+    void compact_craft_logs();
+    // A trigger_snapshot_creation() of compact_craft_logs(). HomeStore takes that snapshot on the calling thread, off
+    // nuraft's commit thread, compacts the log only if it took one, and reports nothing: the group's listener reads the
+    // snapshot's CRAFT state only if nothing commits past it meanwhile, and records here that it did.
+    struct manual_craft_snapshot {
+        int64_t taken{-1}; // the RAFT index of the snapshot taken, with the CRAFT state at it; -1 if none
+    };
+    static inline thread_local manual_craft_snapshot* t_manual_craft_snapshot{nullptr};
     std::vector< volume_handle > craft_volumes() const;
 
     void fault_containment(const volume_handle vol, const std::string& reason = "");

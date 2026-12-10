@@ -392,6 +392,17 @@ protected:
 
     void fault() { dev_->fault(); }
 
+    // A SyncRSCommitLSN of the initial session at raft_lsn, committed through the listener.
+    void commit_sync(int64_t raft_lsn, int64_t rs_commit_lsn) {
+        commit(raft_lsn, make_header(CraftEntryType::SyncRSCommitLSN),
+               make_sync_rs_commit_lsn_key(rs_commit_lsn, /*client_token=*/0, /*empty_slots=*/{}));
+    }
+    // Records a committed Sync for the log compaction, as its commit does.
+    void note_sync_mark(int64_t watermark, int64_t raft_idx) {
+        std::lock_guard lk{dev_->state_mu_};
+        dev_->note_sync_mark_locked(watermark, raft_idx);
+    }
+
     // Holds every commit advance until the lock is released: a Sync's apply waits in its own
     // (advance_commit_for_sync()), so the entries committed behind it stay queued. Catch-up runs off the queue, so a
     // held fetch no longer holds it.
@@ -4066,6 +4077,8 @@ TEST_F(CraftRaftEntriesTest, AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApp
         EXPECT_TRUE(dev_->is_missing(l)) << "slot " << l;
     EXPECT_FALSE(dev_->is_missing(7));
     EXPECT_TRUE(dev_->durable_state().empty_lsns.contains(7));
+    EXPECT_EQ(dev_->sync_marks_for_test(), (std::vector< std::pair< int64_t, int64_t > >{{8, 110}}))
+        << "still in the log: kept for the log compaction";
     auto const w = homeblocks::detail::sync_get(
         dev_->write(craft::client_hdr{.term = 0, .commit_lsn = -1, .all_committed_lsn = -1}, /*dlsn=*/7,
                     /*addr=*/0, /*len=*/k_page_size, sisl::sg_list{}));
@@ -5085,6 +5098,505 @@ TEST_F(CraftRaftEntriesTest, AWriteOrAReadAloneAdvancesTheReclaim) {
                    /*read_lsn=*/0, /*addr=*/0, k_page_size, sisl::sg_list{}));
     dev_->expire_overdue();
     EXPECT_EQ(dev_->reclaimed_upto(), 8);
+}
+
+// ── the retention cap and the RAFT log compaction after it (resync.md 4.8) ──
+
+// craft_journal_retention_slots and craft_log_compaction_interval_s for one test.
+class RetentionSettings {
+public:
+    RetentionSettings(uint64_t slots, uint32_t interval_s) :
+            slots_{HB_DYNAMIC_CONFIG(craft_journal_retention_slots)},
+            interval_s_{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)} {
+        set(slots, interval_s);
+    }
+    ~RetentionSettings() { set(slots_, interval_s_); }
+    RetentionSettings(RetentionSettings const&) = delete;
+    RetentionSettings& operator=(RetentionSettings const&) = delete;
+    static void set(uint64_t slots, uint32_t interval_s) {
+        HB_SETTINGS_FACTORY().modifiable_settings([slots, interval_s](auto& s) {
+            s.craft_journal_retention_slots = slots;
+            s.craft_log_compaction_interval_s = interval_s;
+        });
+    }
+
+private:
+    uint64_t slots_;
+    uint32_t interval_s_;
+};
+
+using sync_marks = std::vector< std::pair< int64_t, int64_t > >; // {watermark, RAFT index}
+
+// A member's position as this leader's nuraft reports it, having replied just now, or not since this leader's election
+// (nuraft's index for it then is from an earlier term this member led, if any).
+CraftRaftProposer::PeerLogPosition replied_at(uint32_t member, int64_t idx) {
+    return {.id = test_member_id(member), .idx = idx, .since_reply = std::chrono::microseconds{0}};
+}
+CraftRaftProposer::PeerLogPosition silent_at(uint32_t member, int64_t idx) {
+    return {.id = test_member_id(member), .idx = idx};
+}
+
+// A silent member holds all_committed_lsn at its last commit_lsn. Past craft_journal_retention_slots below the tail
+// the reclaim stops waiting for it; without the cap it waits.
+TEST_F(CraftRaftEntriesTest, TheRetentionCapReclaimsPastAStaleAllCommitted) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 10);
+    ASSERT_TRUE(keep_alive_with(*dev_, 2).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 2) << "no cap: the silent member's commit_lsn holds the floor";
+
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    ASSERT_TRUE(keep_alive_with(*dev_, 2).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 6) << "4 slots kept below the tail at 10";
+    EXPECT_EQ(journal_->slots.begin()->first, 7);
+}
+
+// The cap relaxes only all_committed_lsn: the persisted durable frontier and a RetainFrom pin still bound the floor.
+TEST_F(CraftRaftEntriesTest, TheRetentionCapStopsAtTheDurableFrontierAndAPin) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0).has_value());
+    ASSERT_EQ(dev_->durable_state().durable_commit_lsn, 5);
+    note_sync_mark(/*watermark=*/10, /*raft_idx=*/20); // the newest Sync, above the bounds here
+    RetentionSettings const settings{/*slots=*/1, /*interval_s=*/0};
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 5) << "never past this member's own durable commit";
+
+    dev_->pin_retain(100 /* L */, 7 /* digest */, 7 /* W */);
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 7) << "nor past a snapshot receiver's W";
+    dev_->unpin_retain(100, 7);
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 9);
+}
+
+// Each member keeps the Syncs it commits that raise the watermark, with their RAFT index; the ones below the reclaim
+// go.
+TEST_F(CraftRaftEntriesTest, CommittedSyncsAreKeptForTheLogCompaction) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    commit_sync(21, 3); // doesn't raise the watermark
+    commit_sync(22, 6);
+    EXPECT_EQ(dev_->sync_marks_for_test(), (sync_marks{{3, 20}, {6, 22}}));
+
+    ASSERT_TRUE(keep_alive_with(*dev_, 4).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 4);
+    commit_sync(23, 10);
+    EXPECT_EQ(dev_->sync_marks_for_test(), (sync_marks{{6, 22}, {10, 23}}));
+}
+
+// Past 1024 kept Syncs every other one goes, except the first at or above the reclaim and the newest.
+TEST_F(CraftRaftEntriesTest, TheSyncsKeptAreThinnedPastTheirCap) {
+    for (int64_t i = 0; i < 1025; ++i)
+        note_sync_mark(/*watermark=*/i, /*raft_idx=*/100 + i);
+    auto const marks = dev_->sync_marks_for_test();
+    ASSERT_EQ(marks.size(), 513u);
+    EXPECT_EQ(marks.front(), (std::pair< int64_t, int64_t >{0, 100}));
+    EXPECT_EQ(marks[1], (std::pair< int64_t, int64_t >{2, 102}));
+    EXPECT_EQ(marks.back(), (std::pair< int64_t, int64_t >{1024, 1124}));
+}
+
+// A snapshot install replaces the log the kept Syncs at or below it were in. One above it stays in the log
+// (AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApplied).
+TEST_F(CraftRaftEntriesTest, ASnapshotInstallForgetsTheSyncsItCovers) {
+    with_store();
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
+    dev_->seed_lsns(5, {});
+    dev_->seed_commit_lsn(3);
+    dev_->pause_apply(); // kept at its commit, applied by the install
+    commit_sync(10, 5);
+    ASSERT_EQ(dev_->sync_marks_for_test(), (sync_marks{{5, 10}}));
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
+    ASSERT_TRUE(st) << st.error().message();
+    EXPECT_TRUE(dev_->sync_marks_for_test().empty());
+}
+
+// The leader whose journal the cap reclaimed past all_committed_lsn compacts its RAFT log through the first Sync at or
+// above the reclaimed slots once a member lacks it: exactly the members without it are then behind the log. Not again
+// for it once done; again if the compaction took no snapshot.
+TEST_F(CraftRaftEntriesTest, TheLeaderCompactsItsLogPastAMemberTheCapLeftBehind) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    commit_sync(21, 6);
+    commit_sync(22, 10);
+    ASSERT_EQ(dev_->commit_lsn(), 10);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value()); // a silent member holds all_committed_lsn at 1
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    dev_->set_raft_proposer(&proposer);
+
+    // The first Sync at or above the reclaimed 6 is the one at 21: a member that has it settled the reclaimed slots.
+    proposer.positions = {replied_at(1, 22), replied_at(2, 21)};
+    EXPECT_FALSE(dev_->claim_log_compaction().has_value()) << "every member has it";
+
+    proposer.positions = {replied_at(1, 22), replied_at(2, 17)};
+    EXPECT_EQ(dev_->claim_log_compaction(), 21);
+    EXPECT_FALSE(dev_->claim_log_compaction().has_value()) << "one claim at a time";
+    dev_->log_compaction_done(21, /*done=*/false);
+    EXPECT_EQ(dev_->claim_log_compaction(), 21) << "no snapshot was taken: claimed again";
+    dev_->log_compaction_done(21, /*done=*/true);
+    EXPECT_FALSE(dev_->claim_log_compaction().has_value()) << "member 2 is behind the log";
+    dev_->set_raft_proposer(nullptr);
+}
+
+// The client's commits move the durable frontier too, checkpointed past the newest Sync, and its keep_alives prompt no
+// new one. Past all_committed_lsn the reclaim stops at the newest Sync all the same: that Sync stays the one a member
+// must have, so a member without it is still compacted past once writes stop. A newer Sync lets the reclaim go on.
+TEST_F(CraftRaftEntriesTest, AnIdlePartitionKeepsTheSyncAtTheReclaim) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, /*zeros=*/true);
+    dev_->seed_lsns(14, {});
+    commit_sync(20, 6);
+    commit_sync(22, 10);
+    ASSERT_EQ(dev_->commit_lsn(), 10);
+    MapIndex index;
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->commit_with(13, index.writes(), index.deletes())).has_value());
+    ASSERT_EQ(dev_->durable_state().durable_commit_lsn, 13) << "the client's commits, checkpointed";
+    RetentionSettings const settings{/*slots=*/2, /*interval_s=*/60}; // the cap alone would reclaim to 12
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());               // a silent member holds all_committed_lsn at 1
+    ASSERT_EQ(dev_->reclaimed_upto(), 10) << "the newest Sync's watermark";
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 22), replied_at(2, 17)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+
+    // Nothing more is written.
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value());
+    EXPECT_EQ(dev_->sync_marks_for_test(), (sync_marks{{10, 22}}));
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{60}), 22) << "member 2 lacks it";
+    dev_->log_compaction_done(22, /*done=*/true, t0 + std::chrono::seconds{60});
+    dev_->set_raft_proposer(nullptr);
+
+    commit_sync(24, 13);
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 12) << "the cap, below the newer Sync";
+}
+
+// A member counts once it has needed the compaction for an interval, at every claim since: a live member may still be
+// appending the Sync. One that stops needing it is forgotten. Claims are an interval apart.
+TEST_F(CraftRaftEntriesTest, ALogCompactionWaitsAnInterval) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    note_sync_mark(/*watermark=*/10, /*raft_idx=*/22);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/60};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 22), replied_at(2, 17)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value());
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{59}).has_value());
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{60}), 22);
+    dev_->log_compaction_done(22, /*done=*/false, t0 + std::chrono::seconds{60});
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{119}).has_value()) << "an interval apart";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{120}), 22);
+    dev_->log_compaction_done(22, /*done=*/false, t0 + std::chrono::seconds{120});
+
+    // Caught up, member 2 is forgotten; behind again (a restart that lost its log tail), it waits a whole interval.
+    proposer.positions = {replied_at(1, 22), replied_at(2, 22)};
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{180}).has_value());
+    proposer.positions = {replied_at(1, 22), replied_at(2, 17)};
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{181}).has_value());
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{240}).has_value());
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{241}), 22);
+    dev_->log_compaction_done(22, /*done=*/true, t0 + std::chrono::seconds{241});
+    dev_->set_raft_proposer(nullptr);
+}
+
+// The reclaim moving on during the interval moves the Sync a member must have, but not the member's wait: it lacked the
+// earlier Syncs too.
+TEST_F(CraftRaftEntriesTest, AMovingReclaimDoesntPostponeTheCompaction) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, /*zeros=*/true);
+    dev_->seed_lsns(14, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/6, /*client_token=*/0).has_value());
+    note_sync_mark(/*watermark=*/7, /*raft_idx=*/22);
+    note_sync_mark(/*watermark=*/9, /*raft_idx=*/25);
+    note_sync_mark(/*watermark=*/11, /*raft_idx=*/28);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/60};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6) << "the durable frontier; the cap alone would reclaim through 10";
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 30), replied_at(2, 17)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value()); // without the Sync at 22
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/8, /*client_token=*/0).has_value());
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 8);
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{30}).has_value()); // at 25
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 10);
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{59}).has_value()); // at 28
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{60}), 28);
+    dev_->log_compaction_done(28, /*done=*/true, t0 + std::chrono::seconds{60});
+    dev_->set_raft_proposer(nullptr);
+}
+
+// nuraft keeps the index a member last accepted from this member in any term this member led, and the log may have lost
+// entries since: a new leader trusts a member's index only once it has replied, and the index has moved since the
+// election. One that hasn't may lack the Sync, but has nothing past this member's log at the election that matches it:
+// once the log is compacted past there, it is behind the log already.
+TEST_F(CraftRaftEntriesTest, ANewLeaderTrustsAMembersIndexOnlyOnceItReplied) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, /*zeros=*/true);
+    dev_->seed_lsns(14, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/6, /*client_token=*/0).has_value());
+    note_sync_mark(/*watermark=*/7, /*raft_idx=*/45);
+    note_sync_mark(/*watermark=*/9, /*raft_idx=*/55);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/60};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    // Member 2 accepted up to 50 in an earlier term this member led; this member's log lost that uncommitted tail since
+    // and ended at 40 when it was elected again.
+    proposer.positions = {replied_at(1, 60), silent_at(2, 50)};
+    proposer.last_log = 40;
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    dev_->on_become_leader();
+    proposer.last_log = 70;                                     // read at the election only
+    proposer.positions = {replied_at(1, 70), silent_at(2, 50)}; // member 1 takes this leader's appends
+
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}).has_value());
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{61}), 45) << "its 50 is of entries since lost";
+    dev_->log_compaction_done(45, /*done=*/true, t0 + std::chrono::seconds{61});
+
+    // The reclaim passes that Sync, to the one at 55. Member 2 has nothing past 40 that matches: behind the log.
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/8, /*client_token=*/0).has_value());
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 8);
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{121}).has_value());
+
+    // An election that couldn't read its log: member 2 may be anywhere.
+    proposer.last_log = -1;
+    dev_->on_become_leader();
+    proposer.positions = {replied_at(1, 75), silent_at(2, 50)};
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{122}).has_value());
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{182}), 55);
+    dev_->log_compaction_done(55, /*done=*/true, t0 + std::chrono::seconds{182});
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A reply since the election may be to a vote, which leaves the index the member accepted in an earlier term: that one
+// counts only once it has moved. Member 2 accepted up to 50 when this member last led, of entries this member's log has
+// lost since, and its vote comes in after the election.
+TEST_F(CraftRaftEntriesTest, ALateVoteDoesntMakeAStaleIndexCount) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, /*zeros=*/true);
+    dev_->seed_lsns(14, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/6, /*client_token=*/0).has_value());
+    note_sync_mark(/*watermark=*/7, /*raft_idx=*/45);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/60};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 40), silent_at(2, 50)};
+    proposer.last_log = 40;
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    dev_->on_become_leader();
+    proposer.positions = {replied_at(1, 46), replied_at(2, 50)}; // member 1 takes appends, member 2's vote comes in
+
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}).has_value());
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{61}), 45) << "its 50 is of entries since lost";
+    dev_->log_compaction_done(45, /*done=*/false, t0 + std::chrono::seconds{61});
+
+    // Its first append from this leader moves it: now its index counts, and it has the Sync.
+    proposer.positions = {replied_at(1, 46), replied_at(2, 46)};
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{121}).has_value());
+    dev_->set_raft_proposer(nullptr);
+}
+
+// The election reads the members' indexes, then the log end: appends and their replies go on meanwhile, and a member
+// that accepts one as its index is read is in the log as read. Member 2 accepts up to 45 then, and goes silent: past a
+// compaction through 45 the log still has the entry after it, so member 2 may lack the Sync at 55.
+TEST_F(CraftRaftEntriesTest, AnElectionReadsTheMembersBeforeTheLogEnd) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, /*zeros=*/true);
+    dev_->seed_lsns(14, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/6, /*client_token=*/0).has_value());
+    note_sync_mark(/*watermark=*/7, /*raft_idx=*/45);
+    note_sync_mark(/*watermark=*/9, /*raft_idx=*/55);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/60};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    proposer.last_log = 40;
+    proposer.reading_positions = [&proposer] {
+        proposer.last_log = 45;
+        proposer.positions = {replied_at(1, 45), replied_at(2, 45)};
+    };
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    dev_->on_become_leader();
+    proposer.reading_positions = nullptr;
+    proposer.last_log = 70;
+    proposer.positions = {replied_at(1, 70), silent_at(2, 45)};
+
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}).has_value());
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{61}), 45);
+    dev_->log_compaction_done(45, /*done=*/true, t0 + std::chrono::seconds{61});
+
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/8, /*client_token=*/0).has_value());
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 8);
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{121}), 55) << "member 2 may be at 45";
+    dev_->log_compaction_done(55, /*done=*/true, t0 + std::chrono::seconds{121});
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A snapshot pinned while a claim reads the members' positions bounds the claim. One pinned after the claim is refused
+// (log_compacted_past()) while the compaction runs, and after it, done or not: its receiver would install it and find
+// no entry after it in this member's log. HomeStore compacts on a snapshot this member can't serve too; a claim it
+// wasn't asked to compact for compacted nothing.
+TEST_F(CraftRaftEntriesTest, ASnapshotPinnedDuringAClaimBoundsItOrIsRefused) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    note_sync_mark(/*watermark=*/10, /*raft_idx=*/25);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 25), replied_at(2, 17)};
+    dev_->set_raft_proposer(&proposer);
+
+    proposer.reading_positions = [this] { dev_->pin_retain(20 /* L */, 7 /* digest */, 10 /* W */); };
+    EXPECT_EQ(dev_->claim_log_compaction(), 20) << "pinned as the claim read the members' positions";
+    proposer.reading_positions = nullptr;
+    EXPECT_FALSE(dev_->log_compacted_past(20)) << "its receiver goes on from 21";
+    EXPECT_TRUE(dev_->log_compacted_past(19));
+    dev_->log_compaction_done(20, /*done=*/true);
+    dev_->unpin_retain(20, 7);
+
+    // Member 2, past that compaction, is still without the Sync.
+    proposer.positions = {replied_at(1, 25), replied_at(2, 22)};
+    EXPECT_EQ(dev_->claim_log_compaction(), 25);
+    EXPECT_TRUE(dev_->log_compacted_past(24)) << "claimed";
+    EXPECT_FALSE(dev_->log_compacted_past(25));
+    dev_->drop_log_compaction();
+    EXPECT_FALSE(dev_->log_compacted_past(24)) << "HomeStore wasn't asked: nothing was compacted";
+    EXPECT_EQ(dev_->claim_log_compaction(), 25);
+    dev_->log_compaction_done(25, /*done=*/false);
+    EXPECT_TRUE(dev_->log_compacted_past(24)) << "compacted on a snapshot this member can't serve";
+    EXPECT_FALSE(dev_->log_compacted_past(25));
+    EXPECT_EQ(dev_->claim_log_compaction(), 25) << "claimed again, for a snapshot to serve";
+    dev_->log_compaction_done(25, /*done=*/true);
+    EXPECT_TRUE(dev_->log_compacted_past(24));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A snapshot still pinned (RetainFrom) is installed and then followed from the entry after it: the log is compacted
+// through it at most, and a member past it waits for its release.
+TEST_F(CraftRaftEntriesTest, TheLogCompactionStopsAtASnapshotStillPinned) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    note_sync_mark(/*watermark=*/10, /*raft_idx=*/25);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    dev_->pin_retain(20 /* L */, 7 /* digest */, 10 /* W */);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 25), replied_at(2, 17), replied_at(3, 22)};
+    dev_->set_raft_proposer(&proposer);
+
+    EXPECT_EQ(dev_->claim_log_compaction(), 20) << "for member 2";
+    dev_->log_compaction_done(20, /*done=*/true);
+    EXPECT_FALSE(dev_->claim_log_compaction().has_value()) << "member 3 is past the pinned snapshot";
+
+    dev_->unpin_retain(20, 7);
+    EXPECT_EQ(dev_->claim_log_compaction(), 25);
+    dev_->log_compaction_done(25, /*done=*/true);
+    dev_->set_raft_proposer(nullptr);
+}
+
+// No claim off the leader, before it is ready, without the cap, or while every member the client counts has the
+// reclaimed slots.
+TEST_F(CraftRaftEntriesTest, NoLogCompactionWithoutTheCapOrOffTheLeader) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    note_sync_mark(/*watermark=*/10, /*raft_idx=*/22);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 22), replied_at(2, 17)};
+    dev_->set_raft_proposer(&proposer);
+
+    proposer.leader = false;
+    EXPECT_FALSE(dev_->claim_log_compaction().has_value());
+    proposer.leader = true;
+    proposer.ready = false;
+    EXPECT_FALSE(dev_->claim_log_compaction().has_value());
+    proposer.ready = true;
+    RetentionSettings::set(/*slots=*/0, /*interval_s=*/0);
+    EXPECT_FALSE(dev_->claim_log_compaction().has_value());
+    RetentionSettings::set(/*slots=*/4, /*interval_s=*/0);
+    EXPECT_EQ(dev_->claim_log_compaction(), 22);
+    dev_->log_compaction_done(22, /*done=*/false);
+    dev_->set_raft_proposer(nullptr);
+    ASSERT_TRUE(keep_alive_with(*dev_, 8).has_value()); // the silent member is back
+    ASSERT_EQ(dev_->reclaimed_upto(), 8);
+    dev_->set_raft_proposer(&proposer);
+    EXPECT_FALSE(dev_->claim_log_compaction().has_value());
+    dev_->set_raft_proposer(nullptr);
+}
+
+// Each listener commit call is counted, with the RAFT index of the last one begun: a snapshot taken off the commit path
+// checks that no call ran during its capture, and none had got past the snapshot's index (commit_calls()).
+TEST_F(CraftRaftEntriesTest, ListenerCommitCallsAreCounted) {
+    EXPECT_EQ(dev_->commit_calls(), (CraftReplDev::CommitCalls{.begun = 0, .ended = 0, .last_lsn = -1}));
+    commit(7, make_header(CraftEntryType::ReleaseRetain), serialize_release_retain(40, 9));
+    EXPECT_EQ(dev_->commit_calls(), (CraftReplDev::CommitCalls{.begun = 1, .ended = 1, .last_lsn = 7}));
 }
 
 // ── RetainFrom (resync.md 4.8) ──
