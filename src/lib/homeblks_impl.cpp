@@ -796,8 +796,8 @@ void HomeBlocksImpl::expire_overdue_craft_waits() {
 // started a compaction for: a group is due again an interval after its last, so with more due in an interval than one
 // at a time gets through, a sweep from the first group on would leave the last ones waiting for good.
 void HomeBlocksImpl::compact_craft_logs() {
-    // Off until an integration test runs it. And with snapshots off, a member put behind the log would wait for a
-    // snapshot no leader serves.
+    // Off by default (craft_log_compaction_enabled). And with snapshots off, a member put behind the log would wait
+    // for a snapshot no leader serves.
     if (!HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) || !HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
     auto const vols = craft_volumes();
     auto const first = vols.empty() ? 0 : craft_compaction_next_.load(std::memory_order_relaxed) % vols.size();

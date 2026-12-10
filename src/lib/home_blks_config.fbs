@@ -119,8 +119,8 @@ table HomeBlksSettings{
     // member the cap left behind, so nuraft sends that member a snapshot: at most once per this many seconds, and only
     // for a member still without a SyncRSCommitLSN that committed at least this long ago.
     craft_log_compaction_interval_s: uint32 = 60;
-    // Whether a leader runs that compaction. Off by default, and not to be turned on before an integration test runs it
-    // (a member silenced past the cap, then sent a snapshot): no test yet compacts a RAFT log through it.
+    // Whether a leader runs that compaction. Off by default. test_craft_volume_multi runs it end to end: a member
+    // silenced past the cap, then sent a snapshot (AMemberSilencedPastTheRetentionCapCatchesUpThroughASnapshot).
     craft_log_compaction_enabled: bool = false;
 }
 

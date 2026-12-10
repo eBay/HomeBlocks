@@ -17,8 +17,8 @@
 // others (re-executing this binary with --replica_num) and receives every create; the processes share nothing but a
 // shared-memory barrier, and each one checks its own HomeBlocks. Every member must end up with the volume, keep it
 // across a restart of the whole group, and lose it again when a create fails after the followers applied it; a member
-// left without a replica must not take the group down, and one behind the RAFT log compaction gets no snapshot. Each
-// test creates its own volume.
+// left without a replica must not take the group down, and one behind the RAFT log compaction catches up through a
+// snapshot. Each test creates its own volume.
 
 #include <algorithm>
 #include <array>
@@ -734,6 +734,199 @@ TEST_F(CraftVolumeMultiTest, AMemberWithoutAReplicaGetsOneFromASnapshot) {
         for (int64_t k = 0; k < k_slots; ++k) {
             EXPECT_TRUE(reads_back(*again, read_hdr, k_w, k, page_of(k))) << "slot " << k << ", after the restart";
         }
+    }
+    ASSERT_TRUE(sync());
+}
+
+// The retention cap (resync.md 4.8, Case 6). The peers of a member silenced past the cap stop keeping the slots it
+// lacks: their reclaim goes past the set-wide committed prefix its stale commit_lsn holds back. The leader then
+// compacts its RAFT log past the member (compact_craft_logs(), every second), so that nuraft sends it a snapshot once
+// it is back. The member installs it, fetches the slots above the snapshot's W from its peers' journals (the transfer
+// pinned them at W), and its reads open at the group's commit. The pin is then released on every member.
+TEST_F(CraftVolumeMultiTest, AMemberSilencedPastTheRetentionCapCatchesUpThroughASnapshot) {
+    // On, on every member, and back as they were on every way out. Batches of 1 MiB in regions of 2 MiB, as above.
+    struct restore_settings {
+        bool snapshots{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        uint32_t batch_mb{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)};
+        uint32_t region_mb{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)};
+        bool compaction{HB_DYNAMIC_CONFIG(craft_log_compaction_enabled)};
+        uint32_t interval_s{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+        uint64_t cap{HB_DYNAMIC_CONFIG(craft_journal_retention_slots)};
+        ~restore_settings() {
+            HB_SETTINGS_FACTORY().modifiable_settings([this](auto& s) {
+                s.craft_snapshot_enabled = snapshots;
+                s.craft_snapshot_batch_mb = batch_mb;
+                s.craft_snapshot_region_mb = region_mb;
+                s.craft_log_compaction_enabled = compaction;
+                s.craft_log_compaction_interval_s = interval_s;
+                s.craft_journal_retention_slots = cap;
+            });
+        }
+    } const restore;
+    // The first Sync commits slots 0..k_w. The cap lets the peers reclaim them up to k_w - k_cap, past
+    // all_committed_lsn, which the client leaves at -1 (member 2 has none of them). The snapshot is taken then: its W
+    // is k_w. The second Sync commits slots k_w + 1..k_last, written after it: above W, and within the cap, so they
+    // stay in the peers' journals for member 2 to fetch.
+    constexpr uint64_t k_cap = 64;
+    constexpr int64_t k_w = 199;
+    constexpr int64_t k_last = k_w + 40;
+    constexpr int64_t k_reclaim = k_w - static_cast< int64_t >(k_cap);
+    static_assert(k_reclaim > -1, "the cap reclaims past all_committed_lsn");
+    static_assert(k_last - static_cast< int64_t >(k_cap) < k_w, "the slots above W stay in the journals");
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.craft_snapshot_enabled = true;
+        s.craft_snapshot_batch_mb = 1;
+        s.craft_snapshot_region_mb = 2;
+        s.craft_log_compaction_enabled = true;
+        s.craft_log_compaction_interval_s = 1;
+        s.craft_journal_retention_slots = k_cap;
+    });
+    auto const page_of = [](int64_t k) -> uint64_t { return static_cast< uint64_t >(k) * 1000; }; // regions apart
+    // Not kept: member 2's instance goes with its stop.
+    auto const impl = [] { return std::dynamic_pointer_cast< HomeBlocksImpl >(hb()); };
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(31);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(31)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        return vol && (*vol)->craft_dev() != nullptr;
+    }));
+    ASSERT_TRUE(sync());
+    if (me() == 2) { g_helper->stop(); }
+    ASSERT_TRUE(sync());
+
+    // While member 2 is down: a session, and slots 0..k_w, which the client writes to each member it reaches, and the
+    // group commits.
+    craft::client_hdr const hdr{3 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    if (me() == 0) {
+        auto const rd = group(id);
+        ASSERT_TRUE(rd->is_leader());
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(31 /* client_token */, 3 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            make_homestore_raft_proposer(rd, member_id(0))
+                ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+    }
+    ASSERT_TRUE(sync());
+    if (me() != 2) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 3; }));
+        for (int64_t k = 0; k <= k_w; ++k) {
+            auto const w = write_slot(*vol, hdr, k, page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_w));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_w);
+        EXPECT_TRUE(res->empty_slots.empty());
+    }
+    ASSERT_TRUE(sync());
+
+    // The commit crosses the checkpoint interval, so the peers' durable commit reaches k_w; the cap lets their reclaim
+    // pass all_committed_lsn, to k_cap slots below the tail.
+    if (me() != 2) {
+        auto const dev = (*hb()->get_volume(id))->craft_dev();
+        EXPECT_TRUE(wait_until([dev] { return dev->reclaimed_upto() >= k_reclaim; }))
+            << "reclaimed to " << dev->reclaimed_upto();
+        EXPECT_EQ(dev->reclaimed_upto(), k_reclaim) << "no further than the cap lets it";
+    }
+    ASSERT_TRUE(sync());
+
+    // Member 2 lacks the Sync, and its peers no longer hold every slot the Sync commits. Once member 2 has counted as
+    // behind for an interval, the leader compacts its RAFT log through the Sync, on a snapshot it can serve: W is k_w.
+    if (me() == 0) {
+        auto const dev = (*hb()->get_volume(id))->craft_dev();
+        auto const marks = dev->sync_marks_for_test();
+        auto const mark = std::ranges::find_if(marks, [](auto const& m) { return m.first == k_w; });
+        ASSERT_TRUE(mark != marks.end()) << "the Sync's mark";
+        auto const sync_idx = mark->second;
+        EXPECT_TRUE(wait_until([dev, sync_idx] { return dev->log_compacted_past(sync_idx - 1); }))
+            << "compacted through the Sync, at RAFT index " << sync_idx;
+        std::optional< HomeBlocksImpl::craft_snapshot_record > rec;
+        ASSERT_TRUE(wait_until([&] {
+            rec = impl()->craft_snapshot(id);
+            return rec && rec->lsn >= sync_idx && !rec->meta.empty();
+        })) << "a snapshot to serve";
+        auto const obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
+        ASSERT_TRUE(obj && std::holds_alternative< craft_snapshot::snapshot_meta >(*obj));
+        auto const& tuple = std::get< craft_snapshot::snapshot_meta >(*obj).tuple;
+        EXPECT_EQ(tuple.data_watermark, k_w) << "W";
+        EXPECT_EQ(tuple.sync_watermark, k_w);
+        EXPECT_EQ(tuple.session_term, 3u);
+    }
+    ASSERT_TRUE(sync());
+
+    // Then slots k_w + 1..k_last and their Sync, a RAFT entry after the snapshot. Within the cap, the peers' reclaim
+    // stays below W.
+    craft::client_hdr const hdr_w{3 /* term */, k_w /* commit_lsn */, -1 /* all_committed_lsn */};
+    if (me() != 2) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        for (int64_t k = k_w + 1; k <= k_last; ++k) {
+            auto const w = write_slot(*vol, hdr_w, k, page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    int64_t objects_sent = 0;
+    if (me() == 0) {
+        using namespace sisl; // the metric's name literal
+        auto const hbi = impl();
+        objects_sent = COUNTER_VALUE(hbi->metrics(), craft_snapshot_objects_sent);
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr_w, k_last));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_last);
+        EXPECT_TRUE(res->empty_slots.empty());
+        g_barrier->publish(group(id)->get_last_commit_lsn());
+    }
+    ASSERT_TRUE(sync());
+    if (me() != 2) {
+        EXPECT_LT((*hb()->get_volume(id))->craft_dev()->reclaimed_upto(), k_w) << "the slots above W stay";
+    }
+
+    // Member 2 comes back behind the compacted log, and nuraft sends it the snapshot. It installs slots 0..k_w from it,
+    // and the second Sync, applied after it, has it fetch the rest from its peers' journals: its journal starts at W,
+    // so its commit reaches k_last only through them. Its reads then open.
+    if (me() == 2) {
+        g_helper->start();
+        EXPECT_TRUE(wait_until([&id] { return group(id)->get_last_commit_lsn() >= g_barrier->published(); }))
+            << "caught up past the compaction";
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        auto const dev = (*vol)->craft_dev();
+        ASSERT_NE(dev, nullptr);
+        EXPECT_TRUE(wait_until([dev] { return !dev->snapshot_installing() && dev->commit_lsn() == k_last; }))
+            << "commit_lsn " << dev->commit_lsn();
+        EXPECT_EQ(dev->term(), 3u) << "the session the snapshot carried (its login was compacted away)";
+        craft::client_hdr const read_hdr{3 /* term */, k_last /* commit_lsn */, -1 /* all_committed_lsn */};
+        for (int64_t k = 0; k <= k_last; ++k) {
+            EXPECT_TRUE(reads_back(*vol, read_hdr, k_last, k, page_of(k))) << "slot " << k << " at page " << page_of(k);
+        }
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == 0) {
+        using namespace sisl;
+        auto const hbi = impl();
+        EXPECT_GT(COUNTER_VALUE(hbi->metrics(), craft_snapshot_objects_sent), objects_sent) << "the leader served it";
+    }
+    // The transfer pinned W on every member's journal before it sent anything. Once member 2 reports that it committed
+    // past W_hi, the pin is released on every member.
+    {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->retain_pins().empty(); }))
+            << "the pin released once the receiver caught up";
     }
     ASSERT_TRUE(sync());
 }
