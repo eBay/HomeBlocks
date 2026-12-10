@@ -95,9 +95,10 @@ table HomeBlksSettings{
     // to fit that cap.
     craft_snapshot_batch_mb: uint32 = 16;
     // Whether a leader serves snapshots at all. Off, a member behind the log compaction stays behind until a partition
-    // move replaces it. Off by default until every member of a group runs a version that installs snapshots: one that
-    // doesn't (6.0.45 and older) stops its process when sent one, so a rolling upgrade turns it on once it is done.
-    craft_snapshot_enabled: bool = false;
+    // move replaces it. On by default since 6.0.56. A member that can't install snapshots (6.0.45 and older) stops its
+    // process when sent one, so an upgrade from such a version sets this off on every member until each runs 6.0.46 or
+    // later.
+    craft_snapshot_enabled: bool = true;
     craft_snapshot_region_mb: uint32 = 1024;
     // RetainFrom (resync.md 4.8): a pin a snapshot transfer holds on every member's journal is dropped by the member
     // once older than this many seconds, or once it keeps more than this many journal slots, so journal space is never
@@ -119,9 +120,10 @@ table HomeBlksSettings{
     // member the cap left behind, so nuraft sends that member a snapshot: at most once per this many seconds, and only
     // for a member still without a SyncRSCommitLSN that committed at least this long ago.
     craft_log_compaction_interval_s: uint32 = 60;
-    // Whether a leader runs that compaction. Off by default. test_craft_volume_multi runs it end to end: a member
-    // silenced past the cap, then sent a snapshot (AMemberSilencedPastTheRetentionCapCatchesUpThroughASnapshot).
-    craft_log_compaction_enabled: bool = false;
+    // Whether a leader runs that compaction. On by default since 6.0.56; it does nothing while the cap is 0.
+    // test_craft_volume_multi runs it end to end: a member silenced past the cap, then sent a snapshot
+    // (AMemberSilencedPastTheRetentionCapCatchesUpThroughASnapshot).
+    craft_log_compaction_enabled: bool = true;
 }
 
 root_type HomeBlksSettings;

@@ -805,8 +805,8 @@ void HomeBlocksImpl::publish_craft_metrics() {
 // started a compaction for: a group is due again an interval after its last, so with more due in an interval than one
 // at a time gets through, a sweep from the first group on would leave the last ones waiting for good.
 void HomeBlocksImpl::compact_craft_logs() {
-    // Off by default (craft_log_compaction_enabled). And with snapshots off, a member put behind the log would wait
-    // for a snapshot no leader serves.
+    // Either switch off stops it: with snapshots off, a member put behind the log would wait for a snapshot no leader
+    // serves. With the cap at 0 (its default), every claim is refused anyway.
     if (!HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) || !HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
     auto const vols = craft_volumes();
     auto const first = vols.empty() ? 0 : craft_compaction_next_.load(std::memory_order_relaxed) % vols.size();

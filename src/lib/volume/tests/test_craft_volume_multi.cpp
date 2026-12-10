@@ -507,8 +507,8 @@ TEST_F(CraftVolumeMultiTest, CreateOnMemberWithoutReplicaKeepsTheGroup) {
 // which it serves and keeps across a restart. So it does from a leader that restarted since the compaction: the tuple
 // it serves is the one its record kept.
 TEST_F(CraftVolumeMultiTest, MemberBehindTheCompactionCatchesUpThroughASnapshot) {
-    // Off by default (a rolling upgrade's members may not install snapshots): on here, on every member, and back as it
-    // was on every way out, so later tests don't inherit it.
+    // On here, on every member, whatever the default (an upgrade may turn it off), and back as it was on every way
+    // out, so later tests don't inherit a change.
     // Batches of 1 MiB (256 pages) in regions of 2 MiB, so the data below spans batches and regions.
     struct restore_snapshot_serving {
         bool was{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
