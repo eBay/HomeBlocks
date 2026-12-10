@@ -936,7 +936,9 @@ public:
     // before the fence existed.
     std::optional< std::error_condition > refuse_raft_term(uint64_t requester_term) const;
 
-    // Wires the server-to-server peer channel. A test's fetcher must outlive every round that uses it.
+    // Wires the server-to-server peer channel. A test's fetcher must outlive every round that uses it, and isn't
+    // cleared while one can run: a round checks it once, before its waits, and calls it after them. A volume's device
+    // runs rounds from HomeBlocks' timer until the volume's removal stops it.
     void set_peer_fetcher(CraftPeerFetcher* f) { peer_fetcher_ = f; }
     // As set_peer_fetcher(), owning `f` for the device's lifetime.
     void adopt_peer_fetcher(unique< CraftPeerFetcher > f) {
