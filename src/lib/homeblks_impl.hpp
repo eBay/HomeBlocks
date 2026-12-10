@@ -196,6 +196,10 @@ private:
     shared< craft_handler > craft_handler_;                                 // guarded by craft_exposure_mu_
     // Groups still replaying their logs at boot: their state may be behind or ahead of the log until done.
     std::unordered_set< volume_id_t > craft_exposure_replaying_; // guarded by craft_exposure_mu_
+    // Groups whose last reconcile failed to publish this member's endpoint (a member that just joined or installed a
+    // snapshot may know no leader yet): reconciled again every second (retry_craft_reconciles()) until one publishes
+    // it or finds none due.
+    std::unordered_set< volume_id_t > craft_reconcile_retry_; // guarded by craft_exposure_mu_
     ExposureReconciler craft_reconciler_{[this](volume_id_t id) { return reconcile_craft_exposure(id); }};
 
     // CRAFT reattaches started and not done yet, and what their waiters await: completed when the count drops to 0.
@@ -373,6 +377,13 @@ public:
     void on_craft_exposure_commit(volume_id_t const& group_id, int64_t lsn, CraftEntryType type, sisl::blob const& key,
                                   cintrusive< homestore::repl_req_ctx > const& ctx, bool replaying);
     void remove_craft_exposure(volume_id_t const& group_id);
+    // CRAFT snapshots carry the group's exposure (craft_snapshot::snapshot_meta::exposure). The image of this member's,
+    // as it serves one: an unexposed state if it has none, so a receiver drops an exposure it kept past a conceal.
+    std::vector< uint8_t > craft_exposure_image(volume_id_t const& group_id) const;
+    // Makes the exposure a received snapshot carries this member's, its record written before the handler hears of it.
+    // The snapshot is ahead of this member's log, and the entries after it apply on top. Endpoints are reconciled once
+    // the install completes, not here: a member behind its install barrier doesn't serve yet.
+    void adopt_craft_exposure(volume_id_t const& group_id, exposure_state s);
     void notify_craft_volume_created(volume_handle const& vol);
     bool is_craft_destroyed(volume_id_t const& id);
     // CRAFT: a group got its listener (`recovered`: its log is still to replay), or has replayed its log. Once
@@ -478,6 +489,8 @@ public:
     // CRAFT, every second from the same timer: hands off again the groups whose backoff is over, and checks those whose
     // replica here doesn't serve: it may have stopped after the election.
     void retry_craft_handoffs();
+    // CRAFT, every second from the same timer: reconciles again each group whose endpoint wasn't published.
+    void retry_craft_reconciles();
     // CRAFT, every second from the same timer, while craft_log_compaction_enabled and craft_snapshot_enabled (both on
     // by default): compacts the RAFT log of each group this member leads past a member the journal retention cap left
     // behind (CraftReplDev::claim_log_compaction()), so nuraft sends that member a snapshot (resync.md 4.8). One

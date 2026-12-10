@@ -606,7 +606,11 @@ the retention cap left behind (see Journal reclaim). A member behind the compact
 until each runs a version that installs snapshots, since an older one stops its process when sent one); off, it stays
 behind until a partition move replaces it. From 6.0.56 a donor names itself in the snapshot's first object, so a receiver
 interrupted by a restart resumes from the regions it made durable (a member behind the log never learns the leader from
-nuraft); a receiver on 6.0.55 or older can't decode that object and asks for it again until it is upgraded.
+nuraft); a receiver on 6.0.55 or older can't decode that object and asks for it again until it is upgraded. From 6.0.57
+the donor also sends the partition's exposure in it: a receiver that missed the exposure entries the snapshot covers (a
+member without a replica, or one behind the compaction) adopts the exposure, so the frontend gets the partition's auth,
+and publishes its own endpoint once the install completes. A receiver on 6.0.56 or older can't decode that object
+either, and asks for it again until it is upgraded.
 `replace_member` returns `not_supported`, and membership changes reaching a group
 are logged, nothing more.
 

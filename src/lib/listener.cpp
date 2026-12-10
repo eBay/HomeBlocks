@@ -477,6 +477,7 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
             craft_snapshot::k_max_batch_bytes);
         auto const digest = meta.digest;
         meta.donor = hb_->our_uuid(); // this member serves it, whoever took it
+        meta.exposure = hb_->craft_exposure_image(group_id_);
         t = new snapshot_transfer{
             lsn, digest, round, std::move(source),
             craft_snapshot::snapshot_reader{std::move(meta), src, batch_bytes, k_craft_crc16_seed}};
@@ -967,6 +968,19 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 return; // asked again
             }
         }
+        // The donor's exposure, checked before anything is created or replaced. A donor on an older version sends none:
+        // this member then keeps its own.
+        std::optional< exposure_state > exposure;
+        if (!meta.exposure.empty()) {
+            exposure = decode_exposure_state(meta.exposure.data(), meta.exposure.size());
+            if (!exposure) {
+                LOGE("group={}: refusing the snapshot at raft lsn {}: its exposure ({} bytes) doesn't decode", group,
+                     lsn, meta.exposure.size());
+                return; // asked again
+            }
+        }
+        // Kept out of the receive record, as the donor is below: a resume compares the rest of the meta.
+        meta.exposure = {};
         // The member serving it, as it stamped the meta. A donor on an older version stamps none: then the leader, if
         // nuraft knows it, which a member behind the log learns only from an append it accepted.
         boost::uuids::uuid donor = meta.donor;
@@ -1002,6 +1016,9 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             if (!dev) { return; }
             LOGI("group={}: volume created from the snapshot at raft lsn {}", group, lsn);
         }
+        // Adopted now, with the replica here: the frontend hears of the replica before of its exposure. Its endpoint
+        // is published once the install completes (complete_receive()).
+        if (exposure) { hb_->adopt_craft_exposure(group_id_, std::move(*exposure)); }
         if (HomeBlocksImpl::snapshot_bootstrap_held_for_test()) return; // asked again
         auto const regions = meta.region_count;
         // Resume (requirement 6): the same transfer continues after the cursor. The whole object 0 | 0 must match, not
@@ -1159,6 +1176,8 @@ bool CraftGroupListener::complete_receive(int64_t lsn) {
     recv_->hdr.completed = 1;
     save_receive_state();
     COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_installs, 1);
+    // The replica serves now: its endpoint may be due in the exposure it adopted, or kept.
+    hb_->trigger_craft_reconcile(group_id_);
     return true;
 }
 

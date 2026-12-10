@@ -247,6 +247,27 @@ void HomeBlocksImpl::on_craft_exposure_commit(volume_id_t const& group_id, int64
     complete_proposal(ctx, ok());
 }
 
+std::vector< uint8_t > HomeBlocksImpl::craft_exposure_image(volume_id_t const& group_id) const {
+    std::lock_guard lk{craft_exposure_mu_};
+    auto const it = craft_exposures_.find(group_id);
+    return encode_exposure_state(it == craft_exposures_.end() ? exposure_state{} : it->second.state);
+}
+
+void HomeBlocksImpl::adopt_craft_exposure(volume_id_t const& group_id, exposure_state s) {
+    std::lock_guard lk{craft_exposure_mu_};
+    auto const it = craft_exposures_.find(group_id);
+    // Nothing to write for an unexposed state this member has no record of: it is what get_exposure() reports anyway.
+    if (it == craft_exposures_.end() ? !s.exposed() : it->second.state == s) { return; }
+    auto& rec = it == craft_exposures_.end() ? craft_exposures_[group_id] : it->second;
+    rec.state = std::move(s);
+    write_craft_exposure(group_id, rec);
+    LOGI("group={}: exposure adopted from a snapshot: epoch={} client={} endpoints={}",
+         boost::uuids::to_string(group_id), rec.state.epoch, rec.state.client.name, rec.state.endpoints.size());
+    if (craft_handler_ && !craft_exposure_replaying_.contains(group_id)) {
+        craft_handler_->on_exposure_changed(group_id, rec.state);
+    }
+}
+
 result< std::pair< volume_handle, shared< CraftReplDev > > >
 HomeBlocksImpl::exposure_device(volume_id_t const& id) const {
     if (!is_craft() || is_restricted() || is_shutting_down()) {
@@ -428,7 +449,18 @@ sisl::async::task< void > HomeBlocksImpl::reconcile_craft_exposure(volume_id_t g
     auto const local = handler->local_endpoint(group_id);
     if (!local) { LOGD("group={}: the frontend has no local endpoint for it: endpoint not published", group_str); }
     auto const ep = endpoint_to_publish(s, our_uuid(), local, [&handler] { return handler->mint_credential(); });
-    if (!ep) { co_return; }
+    auto const retry = [this, &group_id](bool again) {
+        std::lock_guard lk{craft_exposure_mu_};
+        if (again) {
+            craft_reconcile_retry_.insert(group_id);
+        } else {
+            craft_reconcile_retry_.erase(group_id);
+        }
+    };
+    if (!ep) {
+        retry(false);
+        co_return;
+    }
     if (!exposure_strings_fit({ep->host, ep->username, ep->password})) {
         LOGE("group={}: this member's endpoint {}:{} doesn't fit an AddEndpoint", group_str, ep->host, ep->port);
         co_return;
@@ -436,14 +468,26 @@ sisl::async::task< void > HomeBlocksImpl::reconcile_craft_exposure(volume_id_t g
     auto const r =
         co_await dev->propose_exposure(CraftEntryType::AddEndpoint, serialize_add_endpoint(s.epoch, our_uuid(), *ep));
     if (!r) {
-        LOGW("group={} epoch={}: this member's endpoint {}:{} wasn't published: {}; an expose or reconcile_exposure "
-             "republishes it",
-             group_str, s.epoch, ep->host, ep->port, r.error().message());
+        LOGW("group={} epoch={}: this member's endpoint {}:{} wasn't published: {}; tried again in a second", group_str,
+             s.epoch, ep->host, ep->port, r.error().message());
+    }
+    retry(!r);
+}
+
+void HomeBlocksImpl::retry_craft_reconciles() {
+    std::unordered_set< volume_id_t > due;
+    {
+        std::lock_guard lk{craft_exposure_mu_};
+        due.swap(craft_reconcile_retry_);
+    }
+    for (auto const& id : due) {
+        trigger_craft_reconcile(id);
     }
 }
 
 void HomeBlocksImpl::remove_craft_exposure(volume_id_t const& group_id) {
     std::lock_guard lk{craft_exposure_mu_};
+    craft_reconcile_retry_.erase(group_id);
     bool const replaying = craft_exposure_replaying_.erase(group_id) > 0;
     if (auto const it = craft_exposures_.find(group_id); it != craft_exposures_.end()) {
         if (it->second.state.exposed() && !replaying && craft_handler_) {
