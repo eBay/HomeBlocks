@@ -1096,7 +1096,8 @@ public:
     // changed since: a reply to a vote alone looks the same. nullopt also when a claimed compaction runs, or the last
     // one ended less than the interval ago. A claim is ended with log_compaction_done(), or drop_log_compaction() if
     // HomeStore isn't asked to compact. HomeBlocks claims every second, and compacts with HomeStore's
-    // trigger_snapshot_creation() only while craft_snapshot_enabled: a member behind the log waits for a snapshot.
+    // trigger_snapshot_creation(), only while craft_log_compaction_enabled and craft_snapshot_enabled: a member behind
+    // the log waits for a snapshot.
     std::optional< int64_t >
     claim_log_compaction(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     // Ends a claim HomeStore was asked to compact for. The log may be compacted through `through` from then on, done

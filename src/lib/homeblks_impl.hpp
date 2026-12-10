@@ -468,9 +468,10 @@ public:
     // CRAFT, every second from the same timer: hands off again the groups whose backoff is over, and checks those whose
     // replica here doesn't serve: it may have stopped after the election.
     void retry_craft_handoffs();
-    // CRAFT, every second from the same timer, while craft_snapshot_enabled: compacts the RAFT log of each group this
-    // member leads past a member the journal retention cap left behind (CraftReplDev::claim_log_compaction()), so
-    // nuraft sends that member a snapshot (resync.md 4.8). One compaction runs at a time in the process.
+    // CRAFT, every second from the same timer, while craft_log_compaction_enabled and craft_snapshot_enabled (both off
+    // by default): compacts the RAFT log of each group this member leads past a member the journal retention cap left
+    // behind (CraftReplDev::claim_log_compaction()), so nuraft sends that member a snapshot (resync.md 4.8). One
+    // compaction runs at a time in the process.
     void compact_craft_logs();
     // A trigger_snapshot_creation() of compact_craft_logs(). HomeStore takes that snapshot on the calling thread, off
     // nuraft's commit thread, compacts the log only if it took one, and reports nothing: the group's listener reads the

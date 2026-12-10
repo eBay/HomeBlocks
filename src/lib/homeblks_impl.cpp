@@ -796,8 +796,9 @@ void HomeBlocksImpl::expire_overdue_craft_waits() {
 // started a compaction for: a group is due again an interval after its last, so with more due in an interval than one
 // at a time gets through, a sweep from the first group on would leave the last ones waiting for good.
 void HomeBlocksImpl::compact_craft_logs() {
-    // Off, a member put behind the log would wait for a snapshot no leader serves.
-    if (!HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
+    // Off until an integration test runs it. And with snapshots off, a member put behind the log would wait for a
+    // snapshot no leader serves.
+    if (!HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) || !HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
     auto const vols = craft_volumes();
     auto const first = vols.empty() ? 0 : craft_compaction_next_.load(std::memory_order_relaxed) % vols.size();
     for (size_t i = 0; i < vols.size(); ++i) {
@@ -816,10 +817,8 @@ void HomeBlocksImpl::compact_craft_logs() {
             craft_log_compacting_.store(false, std::memory_order_release);
             continue;
         }
-        // ponytail: the check below and the thread's calls into the group aren't atomic. HomeStore's reaper frees the
-        // group's RAFT server and log store repl_dev_cleanup_interval_sec (a minute) after its destroy commits, so the
-        // thread would have to stall in HomeStore that long; a guard needs trigger_snapshot_creation() to count itself
-        // in the drain the reaper's stop() waits for (protected today), as replace_member() does.
+        // ponytail: the check below and the thread's calls into the group aren't atomic (docs/craft/api.md,
+        // Limitations).
         auto hold = hold_off_shutdown();
         if (!hold || is_going_away(*rd)) {
             dev->drop_log_compaction();
@@ -828,25 +827,11 @@ void HomeBlocksImpl::compact_craft_logs() {
         }
         try {
             std::thread{[this, hold = std::move(hold), dev, rd, through = *through, id = vol->id()] {
-                // It reports nothing, and compacts the log only if it took a snapshot: none while nuraft takes one
-                // already, nor with one at the last commit already (it raised the truncation boundary first, so a later
-                // snapshot compacts through `through`, but only as far as nuraft keeps its reserved entries). Its
-                // snapshot is taken on this thread, at the last commit, which is at or past `through`, and counts only
-                // if it can be served (CraftGroupListener::create_snapshot()). Else the claim comes again after the
-                // interval. The log counts as compacted through `through` either way, past a throw too
-                // (log_compaction_done()): HomeStore compacts on a snapshot this member can't serve as well.
-                // ponytail: past nuraft's own compaction, HomeStore compacts the rest itself, off nuraft's lock, which
-                // its code says isn't synchronized with nuraft's compactions. Its log store serializes truncations, and
-                // nuraft reads the log off its lock against its own compactions anyway; left to HomeStore: the
-                // compacted index it records can go back (bounding later truncations only), and it reads the durable
-                // index unlocked, as get_last_append_lsn() does.
-                // ponytail: `through` bounds what this asks for, not what nuraft compacts on the snapshot: as on each
-                // of its own, its reserved entries back, up to HomeStore's truncation boundary, which only rises. That
-                // is past a pinned snapshot only if raised past it from the members' indexes before the receiver
-                // needed it (it joined, or lost its log, since) or while it joins (nuraft reports members only): the
-                // receiver installs it, then gets a newer one, and log_compacted_past() knows only the claims. No
-                // further than nuraft's next snapshot of its own; bounding it, or knowing it, needs HomeStore, whose
-                // ReplDev exposes neither the boundary nor the index it compacted through.
+                // It reports nothing: the listener records the snapshot it takes on this thread, at the last commit,
+                // only if it can serve it (CraftGroupListener::create_snapshot()). Without one, the claim comes again
+                // an interval later. The log counts as compacted through `through` either way (log_compaction_done()).
+                // ponytail: how far HomeStore and nuraft compact on that snapshot is theirs (docs/craft/api.md,
+                // Limitations).
                 manual_craft_snapshot snap;
                 t_manual_craft_snapshot = &snap;
                 try {
