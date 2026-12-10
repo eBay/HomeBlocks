@@ -14,7 +14,9 @@
 > **As built (December 2026).** S7 (login, abort, logout) has since landed (#227, #228, #230), and in places it departs
 > from this design. [s7-departures.md](s7-departures.md) lists each departure, why it was made, and the work it needs.
 > Several departures are intentional, and this design should adopt them. Payload transfer (§4.3, E2) is built
-> (#237–#239, #241). Detached operation (Case 9, §4.10) is described as #242 builds it; that PR is in review.
+> (#237–#239, #241). Detached operation (Case 9, §4.10) is built (#242), and Case 6's compaction and retention cap
+> (#243) are built and off by default. [resync-plan.md](resync-plan.md) gives each case's status and the plan to
+> finish resync.
 
 ## Overview: resync by case
 
@@ -707,7 +709,7 @@ tooling, not for HomeBlocks.
 | Failed writes resolved at login only (§4.4) | `request_resolution` | **Keep as stub**; client side in craft_client (PR F) |
 | Reclaim floor, persistence (§4.8, §4.11) | `TODO(S8)` | **New** (S8) |
 | Snapshot (§4.9) | `CraftGroupListener` snapshot callbacks (stubs) forwarded to `CraftReplDev` | **New** (SN1–SN4) |
-| Lease, logout, stand-in (§4.10) | `logout`, `check_lease`, `lease_logout`, `stand_in`, `heal_detached` | **Built**: logout #230; lease, stand-in and heal #242 (in review) |
+| Lease, logout, stand-in (§4.10) | `logout`, `check_lease`, `lease_logout`, `stand_in`, `heal_detached` | **Built**: logout #230; lease, stand-in and heal #242 |
 
 ## 4. Design
 
@@ -1284,9 +1286,9 @@ member journals once the install has finished. A catching-up learner is not a cl
 
 ### 4.10 Detached operation: logout, lease, and the stand-in
 
-> **Status (2026-12-09).** The client's own `logout()` is built (#230). The lease, the stand-in and its healing are
-> built in #242 (in review), on by default (`craft_lease_timeout_ms`, 5 minutes). The members' word needs craft_client
-> 0.8.2 (merged). This section is the design as #242 builds it.
+> **Status (2026-12-10).** The client's own `logout()` is built (#230). The lease, the stand-in and its healing are
+> built (#242), on by default (`craft_lease_timeout_ms`, 5 minutes). The members' word needs craft_client 0.8.2. This
+> section is the design as #242 builds it.
 
 **Why the session ends first.** While a session is open, healing can go only up to `F_seen` (§4.1): a slot above it
 may still be in flight from a live client, and only a login's poll fences the members against that. So the leader
@@ -1523,7 +1525,8 @@ Run the suites under TSAN (`tsan.supp` exists). The catch-up task, the commit wo
 
 > **Status (2026-11-18).** Overlaps with work merged meanwhile: A's apply ordering landed as #211 (InternalLogin v2
 > truncation and `LoginAborted` are not on `dev/v6.x`); B overlaps #206; C overlaps #212. S8a and S8b are closed.
-> The snapshot work is SN1–SN4.
+> The snapshot work is SN1–SN4. For the status as of 2026-12-10 and the remaining work, see
+> [resync-plan.md](resync-plan.md).
 
 Each PR is small and testable with the existing mock scaffold (`src/lib/craft/tests/`). Target: **≥ 80% line
 coverage** for `src/lib/craft/` and for every function a PR adds or changes (the repo's `gcovr.cfg` threshold).
@@ -1540,11 +1543,11 @@ coverage** for `src/lib/craft/` and for every function a PR adds or changes (the
 | **E2. Payload transfer** | HomeBlocks | #237, #238, #239, #241 (merged) | §4.3, "Payload transfer (E2)": bytes served through the journal record with a check after the read; a superseded block freed once the overwrite is durable and its owner's record reclaimed (journal block map), the reclaim waiting for durable overwrites; the floor durable before frees; the requester and transport checking bytes against checksums; restart and upgrade handling; 1 MiB / 256-slot replies; the held blocks no record names kept in the image, closing the crash leak (#241) | H7 (data) |
 | **S8a. Durable state + restart** | HomeBlocks | this work | `CraftStateStore` / `CraftDurableState` written ahead of each control change (§4.11); restart restores it and rebuilds the range from the journal; replay-safe re-apply; checkpoint trigger reports whether it flushed; Sync/catch-up advance goes through `commit()` | H6, H9 |
 | **S8b. Journal reclaim** | HomeBlocks | this work | Floor `min(durable_commit_lsn, all_committed_lsn)`; journal truncate below it; `fetch_range` reports `reclaimed_below` | — |
-| **SN1. Snapshot context** | HomeBlocks | this work | `CraftGroupListener` forwards the snapshot callbacks to `CraftReplDev`, and creates the volume from object `0 | 0` on a member that has none (bootstrap); `create_snapshot` / `last_snapshot` / `apply_snapshot` persist the context in a per-volume superblock | — |
-| **SN2. Snapshot donor** | HomeBlocks | this work | Object id codec, sealed object header, the region iterator in `read_snapshot_obj` (metadata, checksum-verified region batches, trailer with `W_hi`, resend and resume), `free_user_snp_ctx`; on the first object 0 of a context: pin `RetainFrom{W, L}`, wait for every journal source (not snapshot recipients) to apply it, then validate the retained tail, otherwise clear it and regenerate the snapshot; clear the pin when no transfer of `L` is active and every member reached `W` | — |
-| **SN3. Snapshot receiver** | HomeBlocks | this work | `write_snapshot_obj`: control-only install when `W` is below its own `commit_lsn` (uncertified tail dropped, reads gated); install barrier with drain and install epoch, range replace, resume on the same transfer identity only, resumable region cursor persisted after a checkpoint flush, completion (whole journal dropped, `journal_floor = W`, `commit_lsn = W`, `(W, S]` missing), IO gate while installing and a persisted read gate up to `G` after; control-state merge with fence reconciliation | — |
-| **SN4. Triggers** | HomeBlocks | this work | RAFT-log compaction following the cleanup floor (`trigger_snapshot_creation`); the C2 re-add as a learner (with S10) | C2 |
-| **Detached operation** | HomeBlocks + craft_client | #230 (merged), #242 (in review), craft_client #11 (0.8.2, merged) | §4.10, Case 9: the client's `logout()` (#230); the lease, checked with the members through `client_quiet_ms` in the `get_rs_commit_lsn` reply; `InternalLogout` on expiry; the stand-in login (token 0); healing once a lease | — |
+| **SN1. Snapshot context** | HomeBlocks | #221 (merged) | `CraftGroupListener` forwards the snapshot callbacks to `CraftReplDev`, and creates the volume from object `0 | 0` on a member that has none (bootstrap); `create_snapshot` / `last_snapshot` / `apply_snapshot` persist the context in a per-volume superblock | — |
+| **SN2. Snapshot donor** | HomeBlocks | #221 (merged) | Object id codec, sealed object header, the region iterator in `read_snapshot_obj` (metadata, checksum-verified region batches, trailer with `W_hi`, resend and resume), `free_user_snp_ctx`; on the first object 0 of a context: pin `RetainFrom{W, L}`, wait for every journal source (not snapshot recipients) to apply it, then validate the retained tail, otherwise clear it and regenerate the snapshot; clear the pin when no transfer of `L` is active and every member reached `W` | — |
+| **SN3. Snapshot receiver** | HomeBlocks | #221 (merged) | `write_snapshot_obj`: control-only install when `W` is below its own `commit_lsn` (uncertified tail dropped, reads gated); install barrier with drain and install epoch, range replace, resume on the same transfer identity only, resumable region cursor persisted after a checkpoint flush, completion (whole journal dropped, `journal_floor = W`, `commit_lsn = W`, `(W, S]` missing), IO gate while installing and a persisted read gate up to `G` after; control-state merge with fence reconciliation | — |
+| **SN4. Triggers** | HomeBlocks | compaction #243 (merged, off by default); C2 not started | RAFT-log compaction following the cleanup floor (`trigger_snapshot_creation`); the C2 re-add as a learner (with S10) | C2 |
+| **Detached operation** | HomeBlocks + craft_client | #230, #242, craft_client #11 (0.8.2), all merged | §4.10, Case 9: the client's `logout()` (#230); the lease, checked with the members through `client_quiet_ms` in the `get_rs_commit_lsn` reply; `InternalLogout` on expiry; the stand-in login (token 0); healing once a lease | — |
 | Later | HomeBlocks | tbd | Membership promotion gate (S10) | — |
 
 PR A should land after the S7/S9 owner agrees the entry formats (`InternalLogin` v2, `LoginAborted`), because
