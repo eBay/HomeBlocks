@@ -449,10 +449,6 @@ private:
     void void_slot(int64_t l) {
         ++counts_.empties;
         empty_.insert(l);
-        // Published by then (journaled, not still held in write_slot()): its overlay entry hid an older write's, and
-        // the verdict retires it without re-publishing that write (the known gap; see expected()).
-        if (auto j = self_journaled_.find(l); j != self_journaled_.end() && !dropped(l, j->second->term))
-            displacing_voids_.insert(l);
         peers_held_[1].erase(l);
         if (p2_lagging_)
             p2_unseen_empty_.insert(l);
@@ -891,7 +887,6 @@ private:
         for (auto it = live_.upper_bound(rs); it != live_.end();)
             it = live_.erase(it);
         empty_.erase(empty_.upper_bound(rs), empty_.end());
-        displacing_voids_.erase(displacing_voids_.upper_bound(rs), displacing_voids_.end());
         p2_unseen_empty_.erase(p2_unseen_empty_.upper_bound(rs), p2_unseen_empty_.end());
         peers_held_[1].erase(peers_held_[1].upper_bound(rs), peers_held_[1].end());
         if (p2_missed)
@@ -962,27 +957,18 @@ private:
 
     // What a current-session read of [lba, lba+nlbas) at read_lsn must return: for each LBA, the newest copy this
     // member holds according to the world (zeros if none, or if it wrote zeros) -- never derived from the device's own
-    // marks. `checked[i]` is false only for the known gap: the LBA's newest journaled copy was voided by an Empty
-    // verdict while an older surviving copy is still above commit_lsn (unindexed). install_sync_rs_commit_lsn()
-    // retires the voided slot's overlay entries without re-publishing that older write, so the read can serve the
-    // index's older value. Ticket: SDSTOR-TBD (to be filed before merge).
-    std::vector< uint8_t > expected(lba_t lba, uint32_t nlbas, int64_t read_lsn, std::vector< bool >& checked) const {
+    // marks. A copy a login dropped or an Empty verdict voided is never readable, and hides no older one: the overlay
+    // keeps every unindexed version of an LBA, and the verdict retires only the voided slot's.
+    std::vector< uint8_t > expected(lba_t lba, uint32_t nlbas, int64_t read_lsn) const {
         std::vector< uint8_t > out(nlbas * k_page_size, 0);
-        checked.assign(nlbas, true);
         for (uint32_t i = 0; i < nlbas; ++i) {
             lba_t const target = lba + i;
             Write const* best = nullptr;
-            int64_t newest_voided = -1;
             for (auto const& [l, w] : self_journaled_) {
                 if (l > read_lsn || target < w->lba || target >= w->lba + w->nlbas) continue;
-                if (dropped(l, w->term)) continue; // a login's truncation: never readable, not a gap
-                if (empty_.contains(l)) {
-                    if (displacing_voids_.contains(l)) newest_voided = l; // one still held when voided hid nothing
-                } else
-                    best = w; // ascending: the last match is the newest
+                if (dropped(l, w->term) || empty_.contains(l)) continue;
+                best = w; // ascending: the last match is the newest
             }
-            if (newest_voided >= 0 && best && newest_voided > best->dlsn && best->dlsn > dev_->commit_lsn())
-                checked[i] = false;
             if (!best || best->zeros) continue;
             auto const off = (target - best->lba) * k_page_size;
             std::memcpy(out.data() + i * k_page_size, best->data.data() + off, k_page_size);
@@ -997,8 +983,7 @@ private:
         uint32_t const nlbas = static_cast< uint32_t >(pick(1, 2));
         lba_t const lba = static_cast< lba_t >(pick(0, static_cast< int64_t >(k_lbas - nlbas)));
         int64_t const read_lsn = std::max< int64_t >(dev_->last_append_lsn(), 0);
-        std::vector< bool > checked;
-        auto const want = expected(lba, nlbas, read_lsn, checked);
+        auto const want = expected(lba, nlbas, read_lsn);
         uint64_t const term_before = term_;
         // A login nested in the read only for one valid at entry: the public read() refuses a stale one before any
         // I/O, so its mid-read coverage must not count.
@@ -1041,9 +1026,8 @@ private:
             return;
         }
         if (!r) return violation("a current-session read failed: " + describe(r.error()));
-        if (std::find(checked.begin(), checked.end(), true) != checked.end()) ++counts_.reads_checked;
+        ++counts_.reads_checked;
         for (uint32_t i = 0; i < nlbas; ++i) {
-            if (!checked[i]) continue;
             uint8_t const* got = buf->data() + i * k_page_size;
             uint8_t const* exp = want.data() + i * k_page_size;
             if (std::memcmp(got, exp, k_page_size) == 0) continue;
@@ -1116,9 +1100,7 @@ private:
     int64_t last_commit_{-1};
     int64_t sync_wm_{-1}; // the highest committed Sync watermark, as the world saw it committed
     std::map< int64_t, Write const* > self_journaled_; // this member's journaled copy of each slot (world view)
-    std::set< int64_t > p2_unseen_empty_;
-    std::set< int64_t > displacing_voids_; // verdicts that voided a copy this member had already published // committed
-                                           // verdicts a lagging p2 hasn't applied yet
+    std::set< int64_t > p2_unseen_empty_;              // committed verdicts a lagging p2 hasn't applied yet
     std::map< int64_t, int > pre_holders_;
     mutable Counts counts_; // peer_slots() counts stale copies it offers
 };
