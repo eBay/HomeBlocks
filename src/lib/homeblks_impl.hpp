@@ -473,9 +473,10 @@ public:
     // behind (CraftReplDev::claim_log_compaction()), so nuraft sends that member a snapshot (resync.md 4.8). One
     // compaction runs at a time in the process.
     void compact_craft_logs();
-    // A trigger_snapshot_creation() of compact_craft_logs(). HomeStore takes that snapshot on the calling thread, off
-    // nuraft's commit thread, compacts the log only if it took one, and reports nothing: the group's listener reads the
-    // snapshot's CRAFT state only if nothing commits past it meanwhile, and records here that it did.
+    // A trigger_snapshot_creation() off nuraft's commit thread: compact_craft_logs()', or a listener's own (a snapshot
+    // read, a pin round, a pin release). HomeStore takes that snapshot on the calling thread, compacts the log only if
+    // it took one, and reports nothing: the group's listener reads the snapshot's CRAFT state only if nothing commits
+    // past it meanwhile, and records here that it did.
     struct manual_craft_snapshot {
         int64_t taken{-1}; // the RAFT index of the snapshot taken, with the CRAFT state at it; -1 if none
     };

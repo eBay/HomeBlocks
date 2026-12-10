@@ -232,6 +232,21 @@ struct snapshot_transfer {
     unique< craft_snapshot::snapshot_source > source; // declared before the reader, which reads through it
     craft_snapshot::snapshot_reader reader;
 };
+
+// Asks HomeStore for a snapshot at the last commit, from a thread other than nuraft's commit thread: a snapshot read, a
+// pin round, or a pin release. HomeStore takes it on this thread, while nuraft may commit past it, so create_snapshot()
+// reads its CRAFT state only if nothing committed meanwhile, as for compact_craft_logs()' snapshot. Without that state
+// its record holds none, and nuraft's first read of it asks for a newer one (read_snapshot_obj()).
+void take_snapshot_off_commit(homestore::repl_dev& rd) {
+    HomeBlocksImpl::manual_craft_snapshot snap;
+    struct mark {
+        explicit mark(HomeBlocksImpl::manual_craft_snapshot* s) { HomeBlocksImpl::t_manual_craft_snapshot = s; }
+        ~mark() { HomeBlocksImpl::t_manual_craft_snapshot = nullptr; } // a throw leaves no dangling mark either
+        mark(mark const&) = delete;
+        mark& operator=(mark const&) = delete;
+    } const marked{&snap};
+    rd.trigger_snapshot_creation(rd.get_last_commit_lsn(), false /* wait_for_commit */);
+}
 } // namespace
 
 int CraftGroupListener::refuse_snapshot(int64_t lsn, char const* why) {
@@ -331,12 +346,13 @@ homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< hom
     if (!manual) {
         meta = capture_snapshot_meta(lsn);
     } else {
-        // compact_craft_logs()' trigger runs off nuraft's commit thread. If committing went on as the state was read,
-        // nothing is captured, and this snapshot isn't served; HomeStore compacts the log on it all the same, and the
-        // compaction is tried again later.
+        // A trigger off nuraft's commit thread: compact_craft_logs()', or take_snapshot_off_commit(). If committing
+        // went on as the state was read, nothing is captured, and this snapshot isn't served. HomeStore compacts the
+        // log on it all the same; the compaction is tried again later, and nuraft's first read of it asks for a newer
+        // one.
         if (auto const dev = craft_device()) meta = capture_snapshot_meta_off_commit(*dev, lsn);
         if (meta.empty()) {
-            LOGW("group={}: snapshot at raft lsn {}, taken to compact the log: nothing captured (committing went on "
+            LOGW("group={}: snapshot at raft lsn {}, taken off the commit thread: nothing captured (committing went on "
                  "as it was taken, or no replica state to take)",
                  boost::uuids::to_string(group_id_), lsn);
         }
@@ -563,7 +579,7 @@ void CraftGroupListener::ask_newer_snapshot(int64_t lsn, uint32_t digest) {
     if (static_cast< int64_t >(rd->get_last_commit_lsn()) > lsn) {
         for (auto asked = newer_snapshot_asked_.load(); asked < lsn;) {
             if (!newer_snapshot_asked_.compare_exchange_weak(asked, lsn)) continue;
-            rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
+            take_snapshot_off_commit(*rd);
             return;
         }
         return;
@@ -591,7 +607,7 @@ void CraftGroupListener::ask_newer_snapshot(int64_t lsn, uint32_t digest) {
                 releasing->compare_exchange_strong(expected, prev);
                 return;
             }
-            if (!is_going_away(*rd)) rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false);
+            if (!is_going_away(*rd)) take_snapshot_off_commit(*rd);
         }}.detach();
         return;
     }
@@ -705,7 +721,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         LOGW("group={}: the snapshot at raft lsn {} can't be served: {}; asking for a newer one", group, lsn, why);
         propose_release();
         round->st.store(pin_round::state::failed); // kept in the registry: this snapshot stays refused
-        if (!leaving()) rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
+        if (!leaving()) take_snapshot_off_commit(*rd);
     };
 
     // 1. Pin: every member takes it as soon as the entry is in its log (on_pre_commit(), which also records the
