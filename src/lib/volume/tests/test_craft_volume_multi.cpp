@@ -698,6 +698,8 @@ TEST_F(CraftVolumeMultiTest, AnInstallTheReceiversRestartInterruptsResumesAfterI
                 s.craft_snapshot_batch_mb = batch_mb;
                 s.craft_snapshot_region_mb = region_mb;
             });
+            // On any way out: the tests after this one need every member up.
+            if (!g_helper->inst()) { g_helper->start(); }
         }
     } const restore;
     HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
@@ -767,10 +769,12 @@ TEST_F(CraftVolumeMultiTest, AnInstallTheReceiversRestartInterruptsResumesAfterI
     ASSERT_TRUE(sync());
 }
 
-// Case 8, the leader fails (resync.md): the leader stops mid-install. nuraft on the receiver denies the new leader's
-// appends while it receives a snapshot, so the new leader sends a snapshot of its own (a new snapshot point), and the
-// receiver starts that one over from region 1. It completes from the new leader, with every slot.
-TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsStartsOverFromTheNewLeader) {
+// Case 8, the leader fails (resync.md): the leader stops mid-install. The group can't elect member 1 meanwhile: member
+// 2, receiving a snapshot right after its start, denies every pre-vote until the install ends (nuraft: see
+// docs/craft/api.md, Limitations), so it has no leader until member 0 is back. Then whoever leads sends member 2 a
+// snapshot: member 0's again, which resumes, or member 1's, a new snapshot point, which starts over. Either way the
+// install completes from that donor, with every slot.
+TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsCompletesOnceTheGroupLeadsAgain) {
     struct restore {
         bool was{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
         uint32_t batch_mb{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)};
@@ -782,6 +786,8 @@ TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsStartsOverFromTheNewLeader
                 s.craft_snapshot_batch_mb = batch_mb;
                 s.craft_snapshot_region_mb = region_mb;
             });
+            // On any way out: the tests after this one need every member up.
+            if (!g_helper->inst()) { g_helper->start(); }
         }
     } const restore;
     HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
@@ -810,7 +816,7 @@ TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsStartsOverFromTheNewLeader
     }
     ASSERT_TRUE(sync());
 
-    // Member 1, the next leader, needs a snapshot of its own to send: nuraft sends a member that is receiving one
+    // Member 1, should it lead next, needs a snapshot of its own to send: nuraft sends a member that is receiving one
     // the leader's latest.
     if (me() == 1) {
         auto const rd = group(id);
@@ -823,35 +829,9 @@ TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsStartsOverFromTheNewLeader
     }
     ASSERT_TRUE(sync());
 
-    // The leader stops. Member 1 takes over: member 2, receiving a snapshot, runs no election.
+    // The leader stops mid-install, and comes back.
     if (me() == 0) { g_helper->stop(); }
     ASSERT_TRUE(sync());
-    if (me() == 1) {
-        auto const rd = group(id);
-        ASSERT_NE(rd, nullptr);
-        ASSERT_TRUE(wait_until([&rd] {
-            return rd->is_leader() || (homeblocks::detail::sync_get(rd->become_leader()) && rd->is_leader());
-        }));
-    }
-    ASSERT_TRUE(sync());
-
-    if (me() == 2) {
-        std::optional< HomeBlocksImpl::craft_snapshot_receive > rec;
-        ASSERT_TRUE(wait_until([&] {
-            rec = impl()->craft_snapshot_receive_record(id);
-            return rec && rec->hdr.raft_idx != first_idx;
-        })) << "the new leader's snapshot";
-        EXPECT_EQ(rec->hdr.donor, member_id(1));
-        EXPECT_LE(rec->hdr.next_region, 3u) << "started over: the stall holds region 3";
-
-        HomeBlocksImpl::stall_snapshot_receive_for_test(0);
-        case8_expect_installed(id);
-        rec = impl()->craft_snapshot_receive_record(id);
-        if (rec) { EXPECT_EQ(rec->hdr.donor, member_id(1)) << "every region from the new leader"; }
-    }
-    ASSERT_TRUE(sync());
-
-    // The old leader comes back as a follower.
     if (me() == 0) {
         g_helper->start();
         ASSERT_TRUE(wait_until([&id] {
@@ -860,13 +840,22 @@ TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsStartsOverFromTheNewLeader
         }));
     }
     ASSERT_TRUE(sync());
-    if (me() == 1) {
-        using namespace sisl;
-        EXPECT_GT(COUNTER_VALUE(impl()->metrics(), craft_snapshot_objects_sent), 0) << "the new leader served it";
+
+    if (me() == 2) {
+        HomeBlocksImpl::stall_snapshot_receive_for_test(0);
+        case8_expect_installed(id);
+        if (auto const rec = impl()->craft_snapshot_receive_record(id); rec) {
+            // The leader that served it named itself: a resume from member 0, or a new snapshot point from either.
+            EXPECT_TRUE(rec->hdr.donor == member_id(0) || rec->hdr.donor == member_id(1))
+                << "donor " << boost::uuids::to_string(rec->hdr.donor) << ", snapshot at " << rec->hdr.raft_idx
+                << " (first at " << first_idx << ")";
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
         auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
         ASSERT_TRUE(deleted) << deleted.error().message();
     }
-    // Member 0, back just before, may find its peers reaped the group already: purged here, as OM would.
     expect_deleted_here(id);
     ASSERT_TRUE(sync());
 }

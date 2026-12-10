@@ -649,6 +649,11 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
   is sent the Syncs it lacks and leaves the slots its peers reclaimed missing, its `commit_lsn` stopped below them:
   nothing sends it a snapshot yet. That needs the explicit trigger of [resync.md](resync.md) §4.9 (C2, #198), and the
   cap isn't to be enabled before it lands.
+- A group whose leader stops while another member installs a snapshot it began right after its own start has no
+  leader until the old one is back. nuraft skips a receiving member's election timeouts, and only its own timeout
+  clears the "heard from a leader" state its start set, so it denies every pre-vote until the install ends, which needs
+  a leader. In a group of three, the remaining member then has no quorum. It is nuraft's (an ask to HomeStore); the
+  Case 8 test `AnInstallWhoseLeaderStopsCompletesOnceTheGroupLeadsAgain` brings the old leader back.
 - The compaction runs through HomeStore's `trigger_snapshot_creation()`, which reports nothing (the listener records
   whether it took a snapshot that can be served), and leaves three things to HomeStore 8.4:
   - A group torn down while the compaction runs in HomeStore: the reaper frees the group's RAFT server and log store
