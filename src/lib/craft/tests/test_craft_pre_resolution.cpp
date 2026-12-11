@@ -202,6 +202,8 @@ protected:
     auto do_pre_resolve(int64_t upto) { return do_pre_resolve(upto, dev_->term()); }
     // The watermark mutex, which a login holds from its poll through its InternalLogin.
     AsyncMutex& watermark_mu() { return dev_->watermark_mu_; }
+    // Saves the durable image now, as the next checkpoint would.
+    auto persist() { return homeblocks::detail::sync_get(dev_->persist_state()); }
 
     // Replaces dev_ with one whose durable state goes to the returned store, over a fresh journal mock, wired as
     // SetUp() (and CraftAppendTest's) wire theirs.
@@ -2219,6 +2221,77 @@ TEST_P(CraftFenceMatrixTest, WhileFencedThenOnceSettled) {
 
 INSTANTIATE_TEST_SUITE_P(Cells, CraftFenceMatrixTest, ::testing::ValuesIn(fence_cells()),
                          [](auto const& info) { return std::string{info.param.name}; });
+
+// ── Case 7: a joiner ─────────────────────────────────────────────────────────
+//
+// A replica that joined empty (a replacement member) holds nothing below the client's swap to it: every slot went to
+// the member it replaces, and an acked one may be on just one other member. Until it holds every slot below the first
+// write the client sent it directly, its lack of a slot is no evidence.
+
+// One-block client write at dlsn in the device's session.
+auto client_write(CraftReplDev& dev, int64_t dlsn) {
+    static std::array< uint8_t, k_page_size > buf{};
+    sisl::sg_list data;
+    data.size = k_page_size;
+    data.iovs.push_back(iovec{buf.data(), buf.size()});
+    return homeblocks::detail::sync_get(
+        dev.write(craft::client_hdr{dev.term(), -1, -1}, dlsn, 0, k_page_size, std::move(data)));
+}
+
+TEST_F(CraftPreResolutionTest, AJoinerIsMarkedDurablyAndPendingUntilItHoldsTheSlotsBelowTheClientsFirstWrite) {
+    auto* store = with_store();
+    EXPECT_FALSE(dev_->pending_joiner()) << "an original member";
+    ASSERT_TRUE(dev_->mark_joiner());
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->joiner, 1) << "durable before it serves";
+    EXPECT_TRUE(dev_->pending_joiner()) << "the client hasn't written here yet";
+    EXPECT_EQ(dev_->first_target(), -1);
+
+    // The client swapped it in at J = 4: its first writes here are 7, then 5, out of order.
+    ASSERT_TRUE(client_write(*dev_, 7));
+    EXPECT_EQ(dev_->first_target(), 7);
+    ASSERT_TRUE(client_write(*dev_, 5));
+    EXPECT_EQ(dev_->first_target(), 5) << "lowered by a write that came out of order";
+    EXPECT_TRUE(dev_->pending_joiner());
+
+    // Its catch-up brings commit_lsn to 3: still short of everything below 5.
+    dev_->seed_commit_lsn(3);
+    EXPECT_TRUE(dev_->pending_joiner());
+    // Then to 4: it holds every slot below the client's first write here, an ordinary member from then on.
+    dev_->seed_commit_lsn(4);
+    EXPECT_FALSE(dev_->pending_joiner());
+    ASSERT_TRUE(client_write(*dev_, 8));
+    EXPECT_FALSE(dev_->pending_joiner());
+    ASSERT_TRUE(persist());
+    EXPECT_EQ(store->saved->joiner, 0) << "saved with the next image";
+}
+
+TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoPeerFetch) {
+    with_store();
+    dev_->seed_lsns(3, {});
+    ASSERT_TRUE(dev_->mark_joiner());
+    auto refused = homeblocks::detail::sync_get(dev_->fetch_data({2, 3}));
+    ASSERT_FALSE(refused) << "its lack of a slot would count toward an Empty verdict";
+    EXPECT_EQ(refused.error(), make_error_condition(volume_error::OFFLINE)) << "as a non-responder";
+    auto ranged = homeblocks::detail::sync_get(dev_->fetch_range({{2, 3}}, 1 << 20, 16));
+    EXPECT_FALSE(ranged);
+}
+
+// Leading while pending (it hands leadership off, but may lead meanwhile), it counts itself among no lackers: self
+// and one responder lacking 3 would otherwise be a quorum of 3, and void a slot acked by the member it replaced.
+TEST_F(CraftPreResolutionTest, APendingJoinerLeaderIssuesNoFreshEmpty) {
+    with_store();
+    dev_->seed_lsns(5, {3});
+    fetcher_.response = {QuorumSlotResponse{}};
+    ASSERT_TRUE(dev_->mark_joiner());
+
+    auto r = do_pre_resolve(/*upto=*/5);
+
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(r->empty_slots.empty());
+    EXPECT_EQ(r->unresolved, (std::vector< int64_t >{3}));
+    EXPECT_TRUE(dev_->is_missing(3));
+}
 
 } // namespace
 } // namespace homeblocks

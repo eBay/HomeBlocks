@@ -611,6 +611,11 @@ the donor also sends the partition's exposure in it: a receiver that missed the 
 member without a replica, or one behind the compaction) adopts the exposure, so the frontend gets the partition's auth,
 and publishes its own endpoint once the install completes. A receiver on 6.0.56 or older can't decode that object
 either, and asks for it again until it is upgraded.
+A replica that joins its group empty (it gets its replica from a snapshot, or applies a `CreateVolume` that doesn't
+list it, as a replacement member does) is a joiner from 6.0.58: until it holds every slot below the first write the
+client sends it directly, it answers no peer fetch, issues no Empty verdict, and hands RAFT leadership to another
+member. Its lack of a slot is no evidence before then: every slot went to the member it replaces, and an acked one may
+be on just one other member.
 `replace_member` returns `not_supported`, and membership changes reaching a group
 are logged, nothing more.
 

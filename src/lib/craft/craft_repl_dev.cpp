@@ -2251,6 +2251,13 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         state_.last_append_lsn = std::max(state_.last_append_lsn, dlsn);
         in_flight_write_dlsns_.insert(dlsn);
         in_flight_write_terms_[dlsn] = hdr.term;
+        // A joiner: the client sends it every write from its swap on, so the lowest one it sent here bounds what this
+        // replica must fetch before its lack of a slot is evidence (pending_joiner()). Lowered by a write that comes
+        // out of order. Saved with the next image: one lost to a crash leaves the replica pending until the client's
+        // next write, which only delays it.
+        if (durable_.joiner && (durable_.first_target < 0 || dlsn < durable_.first_target)) {
+            durable_.first_target = dlsn;
+        }
     }
     // Released on every exit, success or failure (see the in_flight_write_dlsns_ check above). Not until write()
     // returns, piggybacked commit included, so a drain waits for the whole write; the release resumes it here.
@@ -4175,6 +4182,12 @@ async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector<
         LOGE("fetch_data rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
+    // A pending joiner's lack of a slot is no evidence, and it has nothing a donor wouldn't: it answers as a member
+    // behind an install barrier does, as a non-responder.
+    if (pending_joiner()) {
+        LOGD("fetch_data rejected: a joiner still catching up to the client's first write here");
+        co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    }
     enum class SlotKind { Empty, Present, Absent };
 
     std::vector< SlotKind > kinds;
@@ -5365,7 +5378,9 @@ constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" littl
 // image decodes with it 0: the fence then starts from the entries committed after the restart.
 // v8 adds hold_superseded_from: a v7 or older image decodes with it unknown (CraftDurableState::k_hold_unknown).
 // v9 adds the held blocks no record names, counted in the header and stored at the image's end; older images hold none.
-constexpr uint32_t k_durable_version = 9;
+// v10 adds the joiner flag and its first target at the header's end; an older image is no joiner's.
+constexpr uint32_t k_durable_version = 10;
+constexpr uint32_t k_durable_version_v9 = 9;
 constexpr uint32_t k_durable_version_v8 = 8;
 constexpr uint32_t k_durable_version_v7 = 7;
 constexpr uint32_t k_durable_version_v6 = 6;
@@ -5407,8 +5422,12 @@ struct DurableHeaderV7 : DurableHeaderV6 {
 struct DurableHeaderV8 : DurableHeaderV7 {
     int64_t hold_superseded_from;
 };
-struct DurableHeader : DurableHeaderV8 {
+struct DurableHeaderV9 : DurableHeaderV8 {
     uint32_t n_held;
+};
+struct DurableHeader : DurableHeaderV9 {
+    uint8_t joiner;
+    int64_t first_target;
 };
 struct HeldRecord {
     int64_t replacing;
@@ -5422,7 +5441,9 @@ static_assert(sizeof(DurableHeaderV6) == sizeof(DurableHeaderV5) + 5 * sizeof(in
               "the image header is packed");
 static_assert(sizeof(DurableHeaderV7) == sizeof(DurableHeaderV6) + sizeof(uint64_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV8) == sizeof(DurableHeaderV7) + sizeof(int64_t), "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV8) + sizeof(uint32_t), "the image header is packed");
+static_assert(sizeof(DurableHeaderV9) == sizeof(DurableHeaderV8) + sizeof(uint32_t), "the image header is packed");
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV9) + sizeof(uint8_t) + sizeof(int64_t),
+              "the image header is packed");
 static_assert(sizeof(HeldRecord) == 24, "the image's held records are packed");
 struct PinRecord {
     int64_t raft_idx;
@@ -5486,6 +5507,8 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.raft_term = s.raft_term;
     h.hold_superseded_from = s.hold_superseded_from;
     h.n_held = static_cast< uint32_t >(s.held_blocks.size());
+    h.joiner = s.joiner;
+    h.first_target = s.first_target;
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
                                s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecordV6) +
                                frees * sizeof(int64_t) + s.retain_pins.size() * sizeof(PinRecord) +
@@ -5553,9 +5576,13 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     h.raft_term = 0;                                            // no fence known
     h.hold_superseded_from = CraftDurableState::k_hold_unknown; // written by code that freed at the durable frontier
     h.n_held = 0;                                               // nothing held without a record
+    h.joiner = 0;                                               // its members all predate joining
+    h.first_target = -1;
     size_t hsize;
     if (h.version == k_durable_version) {
         hsize = sizeof(DurableHeader);
+    } else if (h.version == k_durable_version_v9) {
+        hsize = sizeof(DurableHeaderV9); // no joiner
     } else if (h.version == k_durable_version_v8) {
         hsize = sizeof(DurableHeaderV8); // no held blocks saved
     } else if (h.version == k_durable_version_v7) {
@@ -5589,7 +5616,10 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                         .install_gate_floor = h.install_gate_floor,
                         .install_raft_idx = h.install_raft_idx,
                         .raft_term = h.raft_term,
-                        .hold_superseded_from = h.hold_superseded_from};
+                        .hold_superseded_from = h.hold_superseded_from,
+                        .joiner = h.joiner,
+                        .first_target = h.first_target};
+    if (h.joiner > 1 || h.first_target < -1) return std::nullopt;
     int64_t prev = -1;
     for (uint32_t i = 0; i < h.n_empty; ++i) {
         int64_t lsn;
@@ -6452,11 +6482,16 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
         co_return std::unexpected(no_evidence);
     }
 
-    // Every candidate is a slot this leader lacks, so it counts itself among the members lacking it.
-    bool const quorum_lacks = tally.has_quorum();
-    if (!quorum_lacks)
+    // Every candidate is a slot this leader lacks, so it counts itself among the members lacking it. Unless it is a
+    // pending joiner, whose lack is no evidence (pending_joiner()): it hands leadership off, and meanwhile issues none.
+    bool const self_pending = pending_joiner();
+    bool const quorum_lacks = !self_pending && tally.has_quorum();
+    if (self_pending) {
+        LOGW("pre_resolve_slots: this leader is a joiner still catching up -- no fresh Empty verdicts");
+    } else if (!quorum_lacks) {
         LOGW("pre_resolve_slots: {} distinct voter(s) + self < quorum {} -- no fresh Empty verdicts", tally.counted(),
              tally.quorum_size());
+    }
 
     auto const term_changed = [this, term] {
         std::lock_guard lk{state_mu_};
@@ -7420,6 +7455,40 @@ void CraftReplDev::hold_new_replica_for_install() {
     catch_up_held_ = true;
     install_barrier_durable_ = false; // begin_snapshot_install() drains, then saves it
     LOGI("snapshot install: barrier up on a new replica, saved when the install begins");
+}
+
+status CraftReplDev::mark_joiner() {
+    {
+        std::lock_guard lk{state_mu_};
+        if (durable_.joiner) return ok();
+        durable_.joiner = 1;
+        durable_.first_target = -1;
+    }
+    if (auto r = detail::sync_get(persist_state()); !r) {
+        // A restart would take the empty replica for an original member: it serves nothing instead.
+        LOGE("marking the replica a joiner: persisting failed: {} -- faulting it", r.error().message());
+        fault();
+        return r;
+    }
+    LOGI("a joiner: its lack of a slot is no evidence until it holds every slot below the client's first write here");
+    return ok();
+}
+
+bool CraftReplDev::pending_joiner() {
+    std::lock_guard lk{state_mu_};
+    if (!durable_.joiner) return false;
+    if (durable_.first_target < 0 || state_.commit_lsn < durable_.first_target - 1) return true;
+    // It holds every slot below the first one the client sent it: an ordinary member from here on, saved with the next
+    // image.
+    durable_.joiner = 0;
+    LOGI("joiner caught up: commit_lsn={} reached the client's first write here ({})", state_.commit_lsn,
+         durable_.first_target);
+    return false;
+}
+
+int64_t CraftReplDev::first_target() const {
+    std::lock_guard lk{state_mu_};
+    return durable_.first_target;
 }
 
 result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds timeout, int64_t snapshot_idx) {
