@@ -80,7 +80,7 @@ add_test(NAME CraftVolumeMultiTest COMMAND test_craft_volume_multi --index_chunk
 # checks a move for completion every second instead of every minute.
 add_test(NAME CraftVolumeMultiReplaceTest COMMAND test_craft_volume_multi --num_replicas=4 --index_chunk_size_mb=32
          --data_chunk_size_mb=128 --base_port=47470 --config_path=craft_volume_multi_replace_cfg
-         --gtest_filter=*AReplaceMovesAPartitionsMember*
+         --gtest_filter=*AReplaceMovesAPartitionsMember*:*AMoveThatCantAddItsMember*
          --override_config homestore_config.generic.repl_dev_cleanup_interval_sec:1
          --override_config homestore_config.consensus.leadership_expiry_ms:-1
          --override_config homestore_config.consensus.replace_member_sync_check_interval_ms:1000)

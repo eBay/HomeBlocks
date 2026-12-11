@@ -3039,8 +3039,8 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
 }
 
 // A joiner's mark survives a restart (Case 7): the record it was seeded with, before the volume's superblock, restores
-// it, and so does a later image. It ends as it would have: once commit_lsn reaches the client's first write here, less
-// one.
+// it, and so does a later image. It ends as it would have: once commit_lsn reaches the client's swap point J
+// (first_target - 1).
 TEST_F(CraftRaftEntriesTest, AJoinersMarkSurvivesARestart) {
     restart(CraftDurableState{.joiner = 1}, {});
     EXPECT_TRUE(dev_->pending_joiner()) << "the seeded record: the client hasn't written here yet";

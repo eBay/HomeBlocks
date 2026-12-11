@@ -990,14 +990,13 @@ TEST_F(CraftVolumeMultiTest, AMemberWithoutAReplicaGetsOneFromASnapshot) {
         for (int64_t k = 0; k < k_slots; ++k) {
             EXPECT_TRUE(reads_back(*again, read_hdr, k_w, k, page_of(k))) << "slot " << k << ", after the restart";
         }
-        // A joiner (Case 7), across the restart too: it holds nothing the client sent it, so its lack of a slot is no
-        // evidence until it holds every slot below the client's first write here. The install brought it to k_w; the
-        // client's first write here is the next slot.
-        EXPECT_TRUE((*again)->craft_dev()->pending_joiner()) << "the client hasn't written here yet";
-        auto const first = write_slot(*again, hdr, k_slots, page_of(k_slots));
-        ASSERT_TRUE(first) << first.error().message();
-        EXPECT_EQ((*again)->craft_dev()->first_target(), k_slots);
-        EXPECT_FALSE((*again)->craft_dev()->pending_joiner()) << "it holds every slot below the client's first write";
+        // A joiner (Case 7), across the restart too: its lack of a slot is no evidence until it holds every slot up to
+        // the client's swap point. The install brought it to k_w; the client swapped it in at k_w.
+        EXPECT_TRUE((*again)->craft_dev()->pending_joiner()) << "the client hasn't said where it swapped it in";
+        auto const swapped = homeblocks::detail::sync_get(homeblocks::swap_point(*again, hdr, k_w));
+        ASSERT_TRUE(swapped) << swapped.error().message();
+        EXPECT_EQ((*again)->craft_dev()->first_target(), k_w + 1);
+        EXPECT_FALSE((*again)->craft_dev()->pending_joiner()) << "it holds every slot up to the swap point";
     }
     ASSERT_TRUE(sync());
 }
@@ -2470,15 +2469,22 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
     }
     ASSERT_TRUE(sync());
 
-    // The client swaps member 3 in and writes to the new set; a Sync then has member 3 fetch everything below.
+    // The client swaps member 3 in at J = k_w, tells it so, and writes to the new set; a Sync then has member 3 fetch
+    // everything up to J.
     constexpr int64_t k_next = k_slots;
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        auto const swapped = homeblocks::detail::sync_get(homeblocks::swap_point(*vol, hdr, k_w));
+        ASSERT_TRUE(swapped) << swapped.error().message();
+        EXPECT_EQ((*vol)->craft_dev()->first_target(), k_w + 1);
+        EXPECT_TRUE((*vol)->craft_dev()->pending_joiner()) << "it holds none of the slots up to J yet";
+    }
     if (after) {
         auto vol = hb()->get_volume(id);
         ASSERT_TRUE(vol);
         auto const w = write_slot(*vol, hdr, k_next, page_of(k_next));
         ASSERT_TRUE(w) << w.error().message();
     }
-    if (me() == 3) { EXPECT_EQ((*hb()->get_volume(id))->craft_dev()->first_target(), k_next); }
     ASSERT_TRUE(sync());
     if (after && group(id)->is_leader()) {
         auto vol = hb()->get_volume(id);
@@ -2492,7 +2498,7 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
         auto vol = hb()->get_volume(id);
         EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() >= k_next; }))
             << "caught up through its peers";
-        EXPECT_FALSE((*vol)->craft_dev()->pending_joiner()) << "it holds every slot below the client's first write";
+        EXPECT_FALSE((*vol)->craft_dev()->pending_joiner()) << "it holds every slot up to the swap point";
         craft::client_hdr const read_hdr{7 /* term */, k_next /* commit_lsn */, -1 /* all_committed_lsn */};
         for (int64_t k = 0; k <= k_next; ++k) {
             EXPECT_TRUE(reads_back(*vol, read_hdr, k_next, k, page_of(k))) << "slot " << k;
@@ -2509,6 +2515,67 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
     }
     ASSERT_TRUE(sync());
 }
+
+#ifdef _PRERELEASE
+// A move whose new member can't be added (HomeStore's replace_member_add_member_failure flip, once) is rolled back:
+// the answer is INTERNAL, the task is gone, `out` votes again and `in` isn't a member, so the group runs on its three
+// voters rather than two. The resend, as OM sends it, starts the move afresh and completes it.
+TEST_F(CraftVolumeMultiTest, AMoveThatCantAddItsMemberRollsBackAndAResendCompletesIt) {
+    if (num_members() != 4) { GTEST_SKIP() << "needs a fourth member, as CraftVolumeMultiReplaceTest runs it"; }
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(51);
+    auto const out = member_id(0);
+    auto const in = member_id(3);
+    if (me() == 0) {
+        auto info = vol_info(51);
+        info.members.pop_back(); // members 0, 1 and 2
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(std::move(info)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    if (me() <= 2) {
+        ASSERT_TRUE(wait_until([&id] { return hb()->get_volume(id).has_value(); }));
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == 1) {
+        g_helper->set_flip_point("replace_member_add_member_failure", 1);
+        auto const failed = homeblocks::detail::sync_get(hb()->replace_member(id, out, in));
+        ASSERT_FALSE(failed);
+        EXPECT_EQ(failed.error(), craft::make_error_condition(craft::craft_error::INTERNAL));
+        auto const rd = group(id);
+        EXPECT_TRUE(wait_until([&rd, &out, &in] {
+            auto const members = rd->get_replication_quorum();
+            if (members.size() != 3 || std::ranges::find(members, in) != members.end()) return false;
+            for (auto const& p : rd->get_replication_status())
+                if (p.id_ == out && !p.can_vote) return false;
+            return true;
+        })) << "rolled back: out votes again, in isn't a member";
+        auto const tasks = homestore::hs()->repl_service().list_replace_member_tasks();
+        EXPECT_TRUE(tasks && tasks->empty()) << "the task is cleaned";
+
+        // The resend starts it afresh, and completes it.
+        EXPECT_TRUE(wait_until([&] {
+            return homeblocks::detail::sync_get(hb()->replace_member(id, out, in)).has_value();
+        })) << "the move never completed after the rollback";
+        auto const members = group(id)->get_replication_quorum();
+        EXPECT_EQ(std::ranges::find(members, out), members.end());
+        EXPECT_NE(std::ranges::find(members, in), members.end());
+    }
+    if (me() == 0) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == 1) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    if (me() >= 1) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
+    ASSERT_TRUE(sync());
+}
+#endif
 
 int main(int argc, char* argv[]) {
     int parsed_argc = argc;

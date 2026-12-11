@@ -1069,6 +1069,7 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
 // stays. Returns whether its DeleteVolume may delete the group without having applied here yet: accepted by the leader
 // (forwarded), or still able to commit.
 bool HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
+    not_a_departure(id); // a create rolled back: the partition never held data here
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
     if (!group || is_going_away(**group)) { return false; } // gone, or already on its way out
     // Bounded by the create's deadline as well, so never without one: the create waits for its rollback, also without a
@@ -1368,9 +1369,16 @@ status HomeBlocksImpl::create_craft_volume_local(volume_info&& info,
     }
 
     auto const ordinal = info.ordinal;
+    // A replica of a group this node left before (a move back) is new and empty, whatever the group's CreateVolume
+    // says: a joiner.
+    auto const vol_id = info.id;
+    bool const rejoining = left_craft_group(vol_id);
+    if (rejoining && !joiner) { LOGI("vol={}: this node left the group before: the replica is a joiner", id_str); }
     auto vol = volume::make_craft_volume(std::move(info), volume_chunk_selector_, index_chunk_selector_,
                                          dynamic_chunk_allocation(), orphan_idx ? orphan_idx->first : nullptr,
-                                         our_uuid(), before_serving, joiner);
+                                         our_uuid(), before_serving, joiner || rejoining);
+    // Marked now, durably (its state record): the left record has done its job.
+    if (vol && rejoining) { forget_craft_left(vol_id); }
     if (!vol) {
         if (orphan_idx) {
             // The table stays behind, holding its ordinal, for the next create of this volume to take over.
@@ -1585,6 +1593,8 @@ void HomeBlocksImpl::on_delete_volume_commit(volume_id_t const& id, int64_t lsn,
 #endif
     // The delete committed whatever happens here: the other members leave. A member that fails to leave (HomeStore 8.4
     // never fails it) keeps the group, counted, until a purge: its proposer's delete still succeeded.
+    // Deleted everywhere, not moved away: a partition made again under this id is a new one, not a rejoin.
+    not_a_departure(id);
     if (auto const left = homestore::hs()->repl_service().destroy_repl_dev(id); !left) {
         LOGE("vol={} lsn={}: deleted, but this member failed to leave its RAFT group: {}", id_str, lsn,
              left.error().message());
@@ -1606,33 +1616,137 @@ homestore::replica_member_info member_info(peer_id_t const& id) {
 }
 } // namespace
 
-// Case 7 (resync.md): HomeStore's replace_member does the RAFT side. It turns `out` into a learner, adds `in` as a
-// voter, and a timer on the leader completes it once `in` caught up on the log: `out` leaves and its replica is
-// destroyed (RaftReplDev::leave()). `in` gets its replica from a snapshot (or the log), and its data from its peers;
-// until it holds every slot below the client's first write to it, its lack of a slot is no evidence
-// (CraftReplDev::pending_joiner()).
+// Case 7 (resync.md), a short serial sequence on HomeStore's API, as access_mgr's migrateVolume is, each step safe to
+// repeat, since the caller (block_mgr2's MigrateVolume, for OM) resends until OK:
+//   1. this member takes the group's leadership (HomeStore starts a move only on the leader, and doesn't forward);
+//   2. HomeStore's replace_member adds `in` as a voter, `out` turned learner (idempotent for the same task id);
+//   3. once `in` is within k_member_caught_up_lag entries of the leader's log, `out` is removed, best effort, and the
+//      answer is OK. Until then the answer is operation_in_progress, and the resend does this step. nuraft may commit
+//      `in`'s configuration before `in` caught up, and removing `out` then would leave a lagging voter.
+// A removal that failed is retried by HomeStore's own check, which also clears the task once `out` is gone; a replica
+// left on an `out` unreachable when removed is the BM's stale-volume cleanup. Starting or re-adding `in` that fails
+// rolls the move back (rollback_replace()), so a bad `in` doesn't leave `out` a learner and the group on two voters.
+// `in` gets its replica from a snapshot or the log, as a joiner (CraftReplDev::pending_joiner()).
+namespace {
+// HomeStore's own laggy_threshold default: a member this close to the leader's log has caught up.
+constexpr uint64_t k_member_caught_up_lag = 2000;
+} // namespace
+
+void HomeBlocksImpl::write_craft_left_locked() {
+    if (craft_left_.empty()) {
+        if (!craft_left_sb_.is_empty()) { craft_left_sb_.destroy(); }
+        return;
+    }
+    craft_left_sb_.create(static_cast< uint32_t >(sizeof(craft_left_sb_t) + craft_left_.size() * sizeof(volume_id_t)));
+    craft_left_sb_->count = static_cast< uint32_t >(craft_left_.size());
+    auto* ids = craft_left_sb_.raw_buf()->bytes() + sizeof(craft_left_sb_t);
+    for (auto const& id : craft_left_) {
+        std::memcpy(ids, &id, sizeof(id));
+        ids += sizeof(id);
+    }
+    craft_left_sb_.write();
+}
+
+void HomeBlocksImpl::on_craft_left_meta_blk_found(sisl::byte_view const& buf, void* cookie) {
+    std::lock_guard lk{craft_left_mu_};
+    craft_left_sb_.load(buf, static_cast< homestore::meta_blk* >(cookie));
+    RELEASE_ASSERT(craft_left_sb_.size() >= sizeof(craft_left_sb_t) &&
+                       craft_left_sb_->magic == craft_left_sb_t::k_magic &&
+                       craft_left_sb_->version == craft_left_sb_t::k_version &&
+                       (craft_left_sb_.size() - sizeof(craft_left_sb_t)) / sizeof(volume_id_t) >= craft_left_sb_->count,
+                   "CRAFT left-groups record of {} bytes: unknown format", craft_left_sb_.size());
+    auto const* ids = craft_left_sb_.raw_buf()->cbytes() + sizeof(craft_left_sb_t);
+    for (uint32_t i = 0; i < craft_left_sb_->count; ++i) {
+        volume_id_t id;
+        std::memcpy(&id, ids + i * sizeof(id), sizeof(id));
+        craft_left_.insert(id);
+    }
+}
+
+void HomeBlocksImpl::not_a_departure(volume_id_t const& group_id) {
+    std::lock_guard lk{craft_left_mu_};
+    craft_not_departed_.insert(group_id);
+}
+
+void HomeBlocksImpl::note_craft_group_left_here(volume_id_t const& group_id) {
+    std::lock_guard lk{craft_left_mu_};
+    // A delete, or a create rolled back, removes the partition rather than moving it away: nothing to rejoin.
+    if (craft_not_departed_.erase(group_id) > 0) return;
+    if (!craft_left_.insert(group_id).second) return;
+    write_craft_left_locked();
+}
+
+bool HomeBlocksImpl::left_craft_group(volume_id_t const& group_id) {
+    std::lock_guard lk{craft_left_mu_};
+    return craft_left_.contains(group_id);
+}
+
+void HomeBlocksImpl::forget_craft_left(volume_id_t const& group_id) {
+    std::lock_guard lk{craft_left_mu_};
+    if (craft_left_.erase(group_id) == 0) return;
+    write_craft_left_locked();
+}
+
+// Counted in flight on the volume and the node for the whole settle, as the sweep's other CRAFT work is.
+sisl::async::task< void > HomeBlocksImpl::settle_craft_joiner(shared< CraftReplDev > dev, volume_handle vol,
+                                                              [[maybe_unused]] shared< OutstandingRef > ref,
+                                                              uint32_t timeout_ms) {
+    vol_io_guard const guard{vol};
+    co_await dev->settle_joiner_without_session(timeout_ms);
+}
+
+void HomeBlocksImpl::settle_craft_joiners() {
+    for (auto const& vol : craft_volumes()) {
+        if (vol->is_destroying()) continue;
+        auto dev = vol->craft_dev_ref();
+        if (!dev || !dev->pending_joiner()) continue;
+        iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                [this, dev = std::move(dev), vol, ref = std::make_shared< OutstandingRef >(*this)]() {
+                                    detail::detach(
+                                        settle_craft_joiner(dev, vol, ref, HB_DYNAMIC_CONFIG(peer_fetch_timeout_ms)));
+                                });
+    }
+}
+
+sisl::async::task< void > HomeBlocksImpl::rollback_replace(volume_id_t id, std::string task_id,
+                                                           homestore::replica_member_info out,
+                                                           homestore::replica_member_info in) {
+    auto& svc = homestore::hs()->repl_service();
+    auto const vol_str = boost::uuids::to_string(id);
+    // Each best effort, logged: nuraft runs one configuration change at a time, so they need no coordination.
+    if (auto const r = co_await svc.clean_replace_member_task(id, task_id, 0); !r) {
+        LOGW("vol={}: rolling a move back: cleaning task {} failed: {}", vol_str, task_id, r.error().message());
+    }
+    if (auto const r = co_await svc.flip_learner_flag(id, out, false /* a voter again */, 0); !r) {
+        LOGW("vol={}: rolling a move back: making {} a voter again failed: {}", vol_str,
+             boost::uuids::to_string(out.id), r.error().message());
+    }
+    if (auto const r = co_await svc.remove_member(id, in.id, 0); !r) {
+        LOGW("vol={}: rolling a move back: removing {} failed: {}", vol_str, boost::uuids::to_string(in.id),
+             r.error().message());
+    }
+}
+
 async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) {
     OutstandingRef const ref{*this};
     auto const vol_str = boost::uuids::to_string(id);
+    auto const out_str = boost::uuids::to_string(out);
+    auto const in_str = boost::uuids::to_string(in);
     if (!is_craft() || is_restricted() || is_shutting_down()) {
         co_return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
     }
     if (out.is_nil() || in.is_nil() || out == in) {
         co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
-    // The member leaving can't drive its own replacement: HomeStore has it yield leadership instead, and nothing
-    // here would finish the move.
+    // The member leaving can't drive its own replacement: HomeStore has it yield leadership instead.
     if (out == our_uuid()) {
-        LOGW("vol={}: replace_member out={} asked of that member: ask another one", vol_str,
-             boost::uuids::to_string(out));
+        LOGW("vol={}: replace_member out={} asked of that member: ask another one", vol_str, out_str);
         co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
     auto const rd = homestore::hs()->repl_service().get_repl_dev(id);
     if (!rd || is_going_away(**rd)) { co_return std::unexpected(make_error_condition(volume_error::UNKNOWN_VOLUME)); }
-    // Only the leader starts or reports a move, and HomeStore doesn't forward: this member takes leadership, as the
-    // caller may ask any member (the leader may even be `out`). A move already done is reported by the leader too: a
-    // follower seeing `out` gone and `in` present can't tell a completed move from one whose COMPLETE hasn't committed
-    // (HomeStore removes `out` first), and only the latter still has `out`'s endpoint and the task to finish.
+    // 1. Leadership: a move is started and reported only on the leader, and a follower seeing `out` gone and `in`
+    // present can't tell a finished move from one HomeStore is still completing.
     if (!(*rd)->is_leader()) {
         if (auto const led = co_await (*rd)->become_leader(); !led || !(*rd)->is_leader()) {
             LOGW("vol={}: replace_member: this member couldn't take leadership: {}", vol_str,
@@ -1640,60 +1754,87 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
         }
     }
-    auto const members = (*rd)->get_replication_quorum(); // the leader's: learners included
-    auto const has = [&members](peer_id_t const& m) { return std::ranges::find(members, m) != members.end(); };
     // One task per move, the same however often the caller resends it: a name-based uuid of (out, in), as HomeStore
     // keeps at most 64 characters of a task id (an id it cut would never match its resend).
-    std::string task_id = boost::uuids::to_string(
-        craft_volume_id(fmt::format("craft-move:{}>{}", boost::uuids::to_string(out), boost::uuids::to_string(in))));
+    std::string task_id = boost::uuids::to_string(craft_volume_id(fmt::format("craft-move:{}>{}", out_str, in_str)));
     auto const out_info = member_info(out);
     auto const in_info = member_info(in);
     auto& svc = homestore::hs()->repl_service();
+    auto const members = (*rd)->get_replication_quorum(); // the leader's: learners included
+    auto const has = [&members](peer_id_t const& m) { return std::ranges::find(members, m) != members.end(); };
+    // Every failure past a fresh start is one retryable answer: the move may be half done, and the caller resends.
+    auto const retry_later = [] { return std::unexpected(craft::make_error_condition(craft::craft_error::INTERNAL)); };
+
+    bool fresh = false;
     switch (svc.get_replace_member_status(id, task_id, out_info, in_info, {})) {
-    case homestore::ReplaceMemberStatus::COMPLETED: // `out` gone, `in` a member, and no task left
+    case homestore::ReplaceMemberStatus::COMPLETED: // `out` gone, `in` a member, no task left: a resend
         co_return ok();
-    case homestore::ReplaceMemberStatus::IN_PROGRESS:
-        // START committed, but adding `in` failed or leadership moved before it: HomeStore's timer completes a move
-        // only once `in` is a member, and waits for the caller to start it again (idempotent for the same task).
-        if (has(in)) { co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress)); }
-        LOGW("vol={}: replace_member out={} in={}: the move started but {} isn't a member: adding it again", vol_str,
-             boost::uuids::to_string(out), boost::uuids::to_string(in), boost::uuids::to_string(in));
-        break;
     case homestore::ReplaceMemberStatus::TASK_ID_MISMATCH:
-        LOGW("vol={}: replace_member out={} in={}: another move of this partition is running", vol_str,
-             boost::uuids::to_string(out), boost::uuids::to_string(in));
+        LOGW("vol={}: replace_member out={} in={}: another move of this partition is running", vol_str, out_str,
+             in_str);
         co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
     case homestore::ReplaceMemberStatus::NOT_LEADER:
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+    case homestore::ReplaceMemberStatus::IN_PROGRESS: // this move: resumed below
+        break;
     case homestore::ReplaceMemberStatus::TASK_NOT_FOUND:
     case homestore::ReplaceMemberStatus::UNKNOWN:
         // No move of this partition running: a new one needs `out` a member and `in` not one. HomeStore accepts an
         // `in` already in the group, which would shrink it by one.
         if (!has(out) || has(in)) {
-            LOGW("vol={}: replace_member out={} in={}: {}", vol_str, boost::uuids::to_string(out),
-                 boost::uuids::to_string(in), !has(out) ? "out isn't a member" : "in is a member already");
+            LOGW("vol={}: replace_member out={} in={}: {}", vol_str, out_str, in_str,
+                 !has(out) ? "out isn't a member" : "in is a member already");
             co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
         }
+        fresh = true;
         break;
     }
-    LOGI("vol={}: replacing member {} with {} (task {})", vol_str, boost::uuids::to_string(out),
-         boost::uuids::to_string(in), task_id);
-    if (auto const started = co_await svc.replace_member(id, task_id, out_info, in_info); !started) {
-        LOGW("vol={}: replace_member out={} in={} failed to start: {}", vol_str, boost::uuids::to_string(out),
-             boost::uuids::to_string(in), started.error().message());
-        if (started.error() == homestore::ReplServiceError::REPLACE_MEMBER_TASK_MISMATCH) {
-            co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
+
+    // 2. `in` added: a fresh start, or a resend of a move whose START committed while adding `in` failed (HomeStore's
+    // check completes a move only once `in` is a member, and waits for the caller to start it again).
+    if (fresh || !has(in)) {
+        LOGI("vol={}: replacing member {} with {} (task {}){}", vol_str, out_str, in_str, task_id,
+             fresh ? "" : ": adding it again");
+        if (auto const started = co_await svc.replace_member(id, task_id, out_info, in_info); !started) {
+            LOGW("vol={}: replace_member out={} in={}: adding {} failed: {}", vol_str, out_str, in_str, in_str,
+                 started.error().message());
+            if (fresh && started.error() == homestore::ReplServiceError::NOT_LEADER) {
+                co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+            }
+            // Safe to answer only while nothing was done: HomeStore checks the quorum before it changes anything.
+            if (fresh && started.error() == homestore::ReplServiceError::QUORUM_NOT_MET) {
+                co_return std::unexpected(craft::make_error_condition(craft::craft_error::NO_QUORUM));
+            }
+            if (fresh && started.error() == homestore::ReplServiceError::REPLACE_MEMBER_TASK_MISMATCH) {
+                co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
+            }
+            co_await rollback_replace(id, task_id, out_info, in_info);
+            co_return retry_later();
         }
-        if (started.error() == homestore::ReplServiceError::NOT_LEADER) {
-            co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
-        }
-        if (started.error() == homestore::ReplServiceError::QUORUM_NOT_MET) {
-            co_return std::unexpected(craft::make_error_condition(craft::craft_error::NO_QUORUM));
-        }
-        co_return std::unexpected(started.error());
+        // In the configuration now; caught up on the log some time later.
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
     }
-    // Started: `in` is a voter, and the leader completes the move once it caught up on the log.
-    co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+
+    // 3. `in` caught up on the log: `out` removed, best effort, and done.
+    uint64_t leader_idx = 0;
+    std::optional< uint64_t > in_idx;
+    for (auto const& p : (*rd)->get_replication_status()) {
+        leader_idx = std::max(leader_idx, p.replication_idx_);
+        if (p.id_ == in) in_idx = p.replication_idx_;
+    }
+    if (!in_idx || *in_idx + k_member_caught_up_lag < leader_idx) {
+        LOGD("vol={}: replace_member out={} in={}: {} at {}, the leader at {}: still catching up", vol_str, out_str,
+             in_str, in_str, in_idx.value_or(0), leader_idx);
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+    }
+    if (has(out)) {
+        if (auto const removed = co_await svc.remove_member(id, out, 0); !removed) {
+            LOGW("vol={}: replace_member: removing {} failed ({}); HomeStore's check removes it later", vol_str,
+                 out_str, removed.error().message());
+        }
+    }
+    LOGI("vol={}: member {} replaced with {}", vol_str, out_str, in_str);
+    co_return ok();
 }
 
 void HomeBlocksImpl::drop_craft_endpoint(volume_id_t const& group_id, peer_id_t const& member) {

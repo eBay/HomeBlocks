@@ -995,7 +995,7 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
     // the login would truncate it. It answers no login poll, as a non-responder; its own, as a leader, included, so it
     // leads no login either (it hands leadership off).
     if (is_login && pending_joiner()) {
-        LOGD("login poll rejected: a joiner still catching up to the client's first write here");
+        LOGD("login poll rejected: a joiner still catching up to the client's swap point");
         co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     }
     RsCommitLsnReply reply;
@@ -2210,11 +2210,6 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
                 LOGW("write not acked: dlsn={} is written, but not durably out of the install-voided set", dlsn);
                 co_return std::unexpected(make_error_condition(std::errc::operation_in_progress));
             }
-            // A joiner's catch-up may have fetched the slot before the client's own write of it came: that write
-            // still says the client sends here from this slot on (first_target, below).
-            if (durable_.joiner && (durable_.first_target < 0 || dlsn < durable_.first_target)) {
-                durable_.first_target = dlsn;
-            }
             LOGT("write idempotent: dlsn={} already written", dlsn);
             co_return craft::lsn_pair{state_.commit_lsn, state_.last_append_lsn};
         }
@@ -2264,13 +2259,6 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
         state_.last_append_lsn = std::max(state_.last_append_lsn, dlsn);
         in_flight_write_dlsns_.insert(dlsn);
         in_flight_write_terms_[dlsn] = hdr.term;
-        // A joiner: the client sends it every write from its swap on, so the lowest one it sent here bounds what this
-        // replica must fetch before its lack of a slot is evidence (pending_joiner()). Lowered by a write that comes
-        // out of order. Saved with the next image: one lost to a crash leaves the replica pending until the client's
-        // next write, which only delays it.
-        if (durable_.joiner && (durable_.first_target < 0 || dlsn < durable_.first_target)) {
-            durable_.first_target = dlsn;
-        }
     }
     // Released on every exit, success or failure (see the in_flight_write_dlsns_ check above). Not until write()
     // returns, piggybacked commit included, so a drain waits for the whole write; the release resumes it here.
@@ -3513,6 +3501,40 @@ async_result< craft::lsn_pair > CraftReplDev::keep_alive(craft::client_hdr hdr) 
     co_return craft::lsn_pair{state_.commit_lsn, state_.last_append_lsn};
 }
 
+// ─── swap point (Case 7) ─────────────────────────────────────────────────────
+// The client swapped this member in at J (craft_client replace_member(): every dLSN above J is sent here, and some at
+// or below may be too). Saved before the answer, so a restart keeps it: until commit_lsn reaches J, this joiner's
+// lack of a slot is no evidence (pending_joiner()).
+async_status CraftReplDev::swap_point(craft::client_hdr hdr, int64_t j) {
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGE("swap_point rejected: partition permanently faulted");
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    }
+    if (j < -1) co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    bool save = false;
+    {
+        std::lock_guard lock{state_mu_};
+        if (hdr.term != state_.term || logged_out_at_locked(hdr.term)) {
+            LOGW("swap_point rejected: stale term want={} got={}", state_.term, hdr.term);
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+        }
+        note_client_contact();
+        // Only a joiner waits on it; an ordinary member holds the slots the client sent before its swap already. The
+        // client's J is the swap point: a write it sent here may carry a dLSN at or below J, so no write sets it.
+        if (durable_.joiner && durable_.first_target != j + 1) {
+            durable_.first_target = j + 1;
+            save = true;
+            LOGI("joiner: the client swapped it in at J={}: pending until commit_lsn reaches it", j);
+        }
+    }
+    if (save) {
+        if (auto r = co_await persist_state(); !r) co_return r;
+    }
+    co_return ok();
+}
+
 // ─── client-liveness watchdog (S7) ───────────────────────────────────────────
 
 void CraftReplDev::touch_watchdog() {
@@ -4200,7 +4222,7 @@ async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector<
     // A pending joiner's lack of a slot is no evidence, and it has nothing a donor wouldn't: it answers as a member
     // behind an install barrier does, as a non-responder.
     if (pending_joiner()) {
-        LOGD("fetch_data rejected: a joiner still catching up to the client's first write here");
+        LOGD("fetch_data rejected: a joiner still catching up to the client's swap point");
         co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
     }
     enum class SlotKind { Empty, Present, Absent };
@@ -7498,7 +7520,7 @@ status CraftReplDev::mark_joiner() {
         fault();
         return r;
     }
-    LOGI("a joiner: its lack of a slot is no evidence until it holds every slot below the client's first write here");
+    LOGI("a joiner: its lack of a slot is no evidence until it holds every slot up to the client's swap point");
     return ok();
 }
 
@@ -7509,9 +7531,41 @@ bool CraftReplDev::pending_joiner() {
     // It holds every slot below the first one the client sent it: an ordinary member from here on, saved with the next
     // image.
     durable_.joiner = 0;
-    LOGI("joiner caught up: commit_lsn={} reached the client's first write here ({})", state_.commit_lsn,
-         durable_.first_target);
+    LOGI("joiner caught up: commit_lsn={} reached the client's swap point ({})", state_.commit_lsn,
+         durable_.first_target - 1);
     return false;
+}
+
+sisl::async::task< void > CraftReplDev::settle_joiner_without_session(uint32_t timeout_ms) {
+    auto self = shared_from_this();
+    auto const no_session_term = [this]() -> std::optional< uint64_t > {
+        std::lock_guard lk{state_mu_};
+        auto const term = state_.term;
+        // A login on its way (its fence above the session) may start one.
+        if (login_fence_term_ > term) return std::nullopt;
+        if (term != 0 && !logged_out_at_locked(term)) return std::nullopt;
+        return term;
+    };
+    if (!pending_joiner() || !raft_proposer_ || !peer_fetcher_) co_return;
+    auto const term = no_session_term();
+    if (!term) co_return;
+    auto const polled = co_await poll_members(timeout_ms);
+    if (!polled) co_return;
+    // Every voter but this member: one silent may hold a slot no other has.
+    auto const me = raft_proposer_->my_id();
+    int64_t highest = -1;
+    for (auto const& voter : raft_proposer_->voters()) {
+        if (voter == me) continue;
+        auto const it = std::ranges::find_if(*polled, [&voter](auto const& r) { return r.member == voter; });
+        if (it == polled->end()) co_return;
+        highest = std::max(highest, it->reply.lsns.last_append_lsn);
+    }
+    if (no_session_term() != term) co_return; // a session began meanwhile
+    std::lock_guard lk{state_mu_};
+    if (!durable_.joiner || state_.commit_lsn < highest) co_return;
+    durable_.joiner = 0;
+    LOGI("joiner settled with no session: commit_lsn={} holds every member's last append ({})", state_.commit_lsn,
+         highest);
 }
 
 int64_t CraftReplDev::first_target() const {

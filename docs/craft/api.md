@@ -612,10 +612,12 @@ member without a replica, or one behind the compaction) adopts the exposure, so 
 and publishes its own endpoint once the install completes. A receiver on 6.0.58 or older can't decode that object
 either, and asks for it again until it is upgraded.
 A replica that joins its group empty (it gets its replica from a snapshot, or applies a `CreateVolume` that doesn't
-list it, as a replacement member does) is a joiner from 6.0.59: until it holds every slot below the first write the
-client sends it directly, it answers no peer fetch, issues no Empty verdict, and hands RAFT leadership to another
-member. Its lack of a slot is no evidence before then: every slot went to the member it replaces, and an acked one may
-be on just one other member.
+list it, as a replacement member does, or makes a replica of a group this node left before) is a joiner from 6.0.59:
+until it holds every slot up to the client's swap point J (`swap_point()`, sent by craft_client once it swaps the
+member in), it answers no peer fetch or login poll, issues no Empty verdict, and hands RAFT leadership to another
+member. Its lack of a slot is no evidence before then: a slot at or below J may have gone to the member it replaces
+only, and an acked one may be on just one other member. A partition with no live session lets a joiner settle sooner,
+once it holds what every member does.
 `replace_member` moves a partition's member (Case 7) through HomeStore's own `replace_member`: ask any member but the
 one leaving, and ask again until it answers OK, which it does once the member leaving has left the group and the new one
 votes (`home_blocks.hpp` lists the answers). The member asked takes the group's leadership if it hasn't it, since

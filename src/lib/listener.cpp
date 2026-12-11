@@ -182,6 +182,8 @@ void CraftGroupListener::on_destroy(homestore::group_id_t const& group_id) {
     // has dropped the group (HomeBlocksImpl::on_craft_group_left()). Recorded before the exposure's removal tells the
     // frontend the replica is gone, so the replica is never announced to it again.
     hb_->note_craft_group_destroyed(group_id);
+    // This node is out of the group: a replica of it made here again is a joiner (Case 7, a move back).
+    hb_->note_craft_group_left_here(group_id);
     hb_->remove_craft_exposure(group_id);
 }
 

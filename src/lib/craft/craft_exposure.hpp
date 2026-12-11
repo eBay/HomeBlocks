@@ -53,6 +53,22 @@ inline const std::string craft_exposure_meta_name{"CraftExposure"};
 std::vector< uint8_t > encode_exposure_state(exposure_state const& s);
 std::optional< exposure_state > decode_exposure_state(uint8_t const* buf, size_t len);
 
+// The meta blk record of the CRAFT groups this node left (its replica destroyed: removed by a move, or deleted):
+// this header, then `count` group ids. A replica of one of them made again (a move back) is a joiner, though the
+// group's CreateVolume may list this node: the replica is new and empty (Case 7, CraftReplDev::pending_joiner()). One
+// record per node, rewritten as it changes.
+#pragma pack(push, 1)
+struct craft_left_sb_t {
+    static constexpr uint64_t k_magic = 0x5446454c'54465243ull; // "CRFTLEFT" little-endian
+    static constexpr uint32_t k_version = 1;
+
+    uint64_t magic{k_magic};
+    uint32_t version{k_version};
+    uint32_t count{0};
+};
+#pragma pack(pop)
+inline const std::string craft_left_meta_name{"CraftLeftGroups"};
+
 struct RemExposureEntry {
     std::string client_name; // empty: any client
 };

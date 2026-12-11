@@ -2238,29 +2238,35 @@ auto client_write(CraftReplDev& dev, int64_t dlsn) {
         dev.write(craft::client_hdr{dev.term(), -1, -1}, dlsn, 0, k_page_size, std::move(data)));
 }
 
-TEST_F(CraftPreResolutionTest, AJoinerIsMarkedDurablyAndPendingUntilItHoldsTheSlotsBelowTheClientsFirstWrite) {
+TEST_F(CraftPreResolutionTest, AJoinerIsMarkedDurablyAndPendingUntilItHoldsTheSlotsUpToTheSwapPoint) {
     auto* store = with_store();
     EXPECT_FALSE(dev_->pending_joiner()) << "an original member";
     ASSERT_TRUE(dev_->mark_joiner());
     ASSERT_TRUE(store->saved);
     EXPECT_EQ(store->saved->joiner, 1) << "durable before it serves";
-    EXPECT_TRUE(dev_->pending_joiner()) << "the client hasn't written here yet";
+    EXPECT_TRUE(dev_->pending_joiner()) << "the client hasn't said where it swapped it in";
     EXPECT_EQ(dev_->first_target(), -1);
 
-    // The client swapped it in at J = 4: its first writes here are 7, then 5, out of order.
+    // The client sends it writes above J, and some at or below: none of them is the swap point.
+    ASSERT_TRUE(client_write(*dev_, 3));
     ASSERT_TRUE(client_write(*dev_, 7));
-    EXPECT_EQ(dev_->first_target(), 7);
-    ASSERT_TRUE(client_write(*dev_, 5));
-    EXPECT_EQ(dev_->first_target(), 5) << "lowered by a write that came out of order";
+    EXPECT_EQ(dev_->first_target(), -1) << "a write sets no swap point";
     EXPECT_TRUE(dev_->pending_joiner());
 
-    // Its catch-up brings commit_lsn to 3: still short of everything below 5.
-    dev_->seed_commit_lsn(3);
-    EXPECT_TRUE(dev_->pending_joiner());
-    // Then to 4: it holds every slot below the client's first write here, an ordinary member from then on.
+    // The client swapped it in at J = 5, and says so: saved before the answer.
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, 5)));
+    EXPECT_EQ(dev_->first_target(), 6);
+    EXPECT_EQ(store->saved->first_target, 6);
+    // A swap point outside the session is refused.
+    auto const stale = homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term() + 1, -1, -1}, 5));
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+
+    // Its catch-up brings commit_lsn to 4: still short of J.
     dev_->seed_commit_lsn(4);
-    EXPECT_FALSE(dev_->pending_joiner());
-    ASSERT_TRUE(client_write(*dev_, 8));
+    EXPECT_TRUE(dev_->pending_joiner());
+    // Then to J: it holds every slot up to the swap point, an ordinary member from then on.
+    dev_->seed_commit_lsn(5);
     EXPECT_FALSE(dev_->pending_joiner());
     ASSERT_TRUE(persist());
     EXPECT_EQ(store->saved->joiner, 0) << "saved with the next image";
@@ -2289,22 +2295,10 @@ TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoLoginPoll) {
     EXPECT_EQ(login.error(), make_error_condition(volume_error::OFFLINE)) << "as a non-responder";
     EXPECT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/false)));
 
-    // Caught up past the client's first write here, it answers login polls again.
-    ASSERT_TRUE(client_write(*dev_, 5));
+    // Caught up to the client's swap point, it answers login polls again.
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, 4)));
     dev_->seed_commit_lsn(4);
     EXPECT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/true)));
-}
-
-// The client's write of a slot the joiner's catch-up already fetched still marks where the client's writes here begin:
-// it is idempotent, and records first_target all the same, so the joiner isn't left pending for want of a new write.
-TEST_F(CraftPreResolutionTest, AJoinersFirstTargetComesFromAnIdempotentWriteToo) {
-    with_store();
-    ASSERT_TRUE(dev_->mark_joiner());
-    dev_->seed_commit_lsn(5); // catch-up fetched slots 0..5
-    EXPECT_TRUE(dev_->pending_joiner()) << "the client hasn't written here yet";
-    ASSERT_TRUE(client_write(*dev_, 3)) << "already held: idempotent";
-    EXPECT_EQ(dev_->first_target(), 3);
-    EXPECT_FALSE(dev_->pending_joiner()) << "it holds every slot below it";
 }
 
 // Leading while pending (it hands leadership off, but may lead meanwhile), it counts itself among no lackers: self
