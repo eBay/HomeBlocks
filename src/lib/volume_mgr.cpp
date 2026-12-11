@@ -1639,6 +1639,9 @@ homestore::replica_member_info member_info(peer_id_t const& id) {
 namespace {
 // HomeStore's own laggy_threshold default: a member this close to the leader's log has caught up.
 constexpr uint64_t k_member_caught_up_lag = 2000;
+// How long a rollback waits for HomeStore's START entry to commit before cleaning the task it records
+// (rollback_replace()).
+constexpr auto k_rollback_commit_wait = std::chrono::seconds(5);
 } // namespace
 
 void HomeBlocksImpl::write_craft_left_locked() {
@@ -1761,6 +1764,20 @@ sisl::async::task< bool > HomeBlocksImpl::rollback_replace(volume_id_t id, std::
     if (auto const members = (*rd)->get_replication_quorum(); std::ranges::find(members, in.id) != members.end()) {
         LOGW("vol={}: not rolling the move back: {} joined anyway", vol_str, boost::uuids::to_string(in.id));
         co_return false;
+    }
+    // HomeStore's replace_member proposes its START entry without waiting for it, and records the task only as it
+    // commits: a clean before then finds no task, succeeds without proposing anything, and START commits after it,
+    // leaving a task nobody clears. So first wait for the log appended so far, START included, to commit. Not
+    // committed in time: nothing changed, and a resend finds the task or `out` a learner without one.
+    auto const appended = (*rd)->get_last_append_lsn();
+    auto const deadline = std::chrono::steady_clock::now() + k_rollback_commit_wait;
+    while ((*rd)->get_last_commit_lsn() < appended) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            LOGW("vol={}: not rolling the move back yet: the log up to {} not committed (at {})", vol_str, appended,
+                 (*rd)->get_last_commit_lsn());
+            co_return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     // The task first, so HomeStore's check can't complete the move once `in` joins late; failed, nothing changed.
     if (auto const r = co_await svc.clean_replace_member_task(id, task_id, 0); !r) {
