@@ -2691,6 +2691,7 @@ async_status CraftReplDev::free_blocks(int64_t lsn, std::vector< homestore::blk_
     // Before the frees: a snapshot read that sees the epoch unchanged after its block reads read none of these.
     if (!blocks.empty()) blocks_freed_epoch_.fetch_add(1, std::memory_order_acq_rel);
     for (auto const& blk : blocks) {
+        co_await detail::unwind_if_deep(); // see rebuild_overlay()
         if (auto fr = co_await journal_->free_data(homestore::multi_blk_id{blk}); !fr)
             LOGE("free_data failed reclaiming blk={} lsn={}: {}", blk.to_string(), lsn, fr.error().message());
     }
