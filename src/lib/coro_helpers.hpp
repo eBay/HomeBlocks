@@ -25,6 +25,9 @@
 // homestore keeps an equivalent (internal, unexported) src/lib/common/coro_helpers.hpp; we keep our own minimal
 // copy rather than depend on its internals.
 
+#include <coroutine>
+#include <cstddef>
+#include <deque>
 #include <exception>
 #include <tuple>
 #include <utility>
@@ -39,6 +42,51 @@ namespace homeblocks::detail {
 
 // Block the calling thread until the task completes and return its value (void for task<void>). The task is
 // fulfilled by other (reactor) threads; sync_wait drains a run_loop here. Do NOT call on an iomgr reactor.
+// co_await at the top of a loop whose body awaits work that may complete inline (a journal read, a free): each such
+// await resumes the loop nested inside the previous completion, so the stack grows with every iteration and a long
+// enough loop overflows it. A trampoline, as stdexec's trampoline_scheduler (whose header doesn't build here): the
+// first call on a thread becomes the owner and resumes the loop from inside its own await_suspend, so its frame stays
+// at the bottom; later calls continue inline while the nesting is shallow, and past k_max_depth they suspend instead,
+// which unwinds the stack back to the owner, and the owner resumes them from there. Per thread: a coroutine that
+// moves to another thread finds a new owner there.
+class unwind_if_deep_t {
+public:
+    static constexpr std::size_t k_max_depth = 16;
+
+    bool await_ready() const noexcept {
+        auto& t = state();
+        if (!t.draining || t.depth >= k_max_depth) return false;
+        ++t.depth;
+        return true;
+    }
+    void await_suspend(std::coroutine_handle<> h) const {
+        auto& t = state();
+        t.queue.push_back(h);
+        if (t.draining) return; // too deep: unwind to the owner, which resumes it
+        t.draining = true;
+        while (!t.queue.empty()) {
+            auto next = t.queue.front();
+            t.queue.pop_front();
+            t.depth = 0;
+            next.resume();
+        }
+        t.draining = false;
+    }
+    void await_resume() const noexcept {}
+
+private:
+    struct thread_state {
+        bool draining{false};
+        std::size_t depth{0};
+        std::deque< std::coroutine_handle<> > queue;
+    };
+    static thread_state& state() noexcept {
+        static thread_local thread_state t;
+        return t;
+    }
+};
+inline unwind_if_deep_t unwind_if_deep() noexcept { return {}; }
+
 template < typename Task >
 inline auto sync_get(Task&& task) {
     auto result = stdexec::sync_wait(std::forward< Task >(task)).value();

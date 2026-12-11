@@ -2874,6 +2874,7 @@ async_result< int64_t > CraftReplDev::commit_impl([[maybe_unused]] AsyncMutex::L
         bool const replaying = lsn <= replay_upto;
 
         if (!is_empty) {
+            co_await detail::unwind_if_deep(); // a long backlog committed at once: see rebuild_overlay()
             auto slot_r = co_await journal_->read_slot(lsn);
             if (!slot_r) co_return std::unexpected(slot_r.error());
             if (faulted()) co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
@@ -4308,6 +4309,7 @@ async_status CraftReplDev::hold_superseded_blocks(read_index_fn_t const* read_fn
             std::lock_guard lk{state_mu_};
             if (empty_lsns_.contains(lsn) || voided_by_install_locked(lsn)) continue;
         }
+        co_await detail::unwind_if_deep(); // see rebuild_overlay()
         auto slot = co_await journal_->read_slot(lsn);
         if (!slot) {
             auto const e = slot.error();
@@ -4500,6 +4502,9 @@ async_result< int64_t > CraftReplDev::rebuild_overlay() {
         }
         if (is_missing || is_empty) continue;
 
+        // read_slot() completes inline: without this the walk nests one resume per slot, and a restart with a few
+        // thousand uncommitted slots overflowed the reactor's stack (block_hammer BH-018).
+        co_await detail::unwind_if_deep();
         auto slot_r = co_await journal_->read_slot(lsn);
         if (!slot_r) {
             // Never journalled here (the restored range reaches up to the Sync watermark): missing, catch-up fills it.
