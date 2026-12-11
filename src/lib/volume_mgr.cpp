@@ -100,9 +100,11 @@ void HomeBlocksImpl::on_vol_meta_blk_found(sisl::byte_view const& buf, void* coo
         // not an original one its old CreateVolume lists. A delete can't be told from a move away here (what marks
         // it, craft_not_departed_, isn't kept): recorded too, which costs a recreate under the same id only a joiner's
         // wait, settled at once on a fresh group. Written once the volumes are read (write_staged_craft_left()):
-        // HomeStore holds its meta lock through this callback, and the write takes it again.
+        // HomeStore holds its meta lock through this callback, and the write takes it again. The removal starts after
+        // that write: started first, it could mark the volume destroying, and a crash before the write would leave the
+        // next boot a destroying volume (the branch above) with no departure to note.
         note_craft_group_left_here(id, false /* staged */);
-        start_volume_removal(id);
+        stage_craft_removal(id);
     } else if (vol_ptr->is_craft()) {
         // Only now that its index table is installed: the CraftReplDev made once the journal replays keeps it. A CRAFT
         // volume torn down above leaves its journal unopened, and HomeStore purges it.
@@ -1688,10 +1690,20 @@ void HomeBlocksImpl::note_craft_group_left_here(volume_id_t const& group_id, boo
     write_craft_left_locked();
 }
 
-void HomeBlocksImpl::write_staged_craft_left() {
+void HomeBlocksImpl::stage_craft_removal(volume_id_t const& id) {
     std::lock_guard lk{craft_left_mu_};
-    if (!std::exchange(craft_left_staged_, false)) return;
-    write_craft_left_locked();
+    craft_removals_staged_.push_back(id);
+}
+
+void HomeBlocksImpl::write_staged_craft_left() {
+    std::vector< volume_id_t > removals;
+    {
+        std::lock_guard lk{craft_left_mu_};
+        if (std::exchange(craft_left_staged_, false)) write_craft_left_locked();
+        removals = std::exchange(craft_removals_staged_, {});
+    }
+    for (auto const& id : removals)
+        start_volume_removal(id);
 }
 
 std::optional< uint64_t > HomeBlocksImpl::left_craft_group(volume_id_t const& group_id) {

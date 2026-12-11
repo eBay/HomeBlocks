@@ -212,6 +212,8 @@ private:
     // Departures noted while the volumes are recovered, not written yet (write_staged_craft_left()). Guarded by
     // craft_left_mu_.
     bool craft_left_staged_{false};
+    // Their volumes' removals, started once those departures are written. Guarded by craft_left_mu_.
+    std::vector< volume_id_t > craft_removals_staged_;
     ExposureReconciler craft_reconciler_{[this](volume_id_t id) { return reconcile_craft_exposure(id); }};
 
     // CRAFT reattaches started and not done yet, and what their waiters await: completed when the count drops to 0.
@@ -403,7 +405,9 @@ public:
     // `write` false stages it in memory, for write_staged_craft_left(): inside a meta-block recovery callback, which
     // holds HomeStore's meta lock.
     void note_craft_group_left_here(volume_id_t const& group_id, bool write = true);
+    // Writes the departures staged, then starts the removals staged with them (stage_craft_removal()).
     void write_staged_craft_left();
+    void stage_craft_removal(volume_id_t const& id);
     // The group's coming teardown removes the partition (a delete, a create rolled back): no departure to record.
     void not_a_departure(volume_id_t const& group_id);
     // Whether this node left the group before; forget_craft_left() once a replica made again is marked a joiner.
