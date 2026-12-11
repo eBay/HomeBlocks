@@ -150,7 +150,7 @@ inline constexpr uint16_t k_version = 1;
 // receive record's header), so every record stays version 1 and decodes on an older version too. Every other object
 // is version 1. A receiver on an older version can't decode a version-2 meta, and asks for it again.
 inline constexpr uint16_t k_version_meta_donor = 2;
-// A meta with a donor and an exposure (6.0.57 and later), on the wire only, as version 2. A receiver on an older
+// A meta with a donor and an exposure (6.0.58 and later), on the wire only, as version 2. A receiver on an older
 // version asks for it again.
 inline constexpr uint16_t k_version_meta_exposure = 3;
 
