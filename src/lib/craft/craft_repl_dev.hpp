@@ -1301,10 +1301,11 @@ public:
     // Seeds partition watermarks and the missing set directly, bypassing write().
     // Only compiled when _PRERELEASE is defined; never present in production binaries.
     void seed_lsns(int64_t last_append, std::initializer_list< int64_t > missing = {});
-    // Verdicts lsn Empty, as a committed Sync's verdict does, and nothing else.
+    // Verdicts lsn Empty, as a committed Sync's verdict does: the slot is resolved, no longer missing.
     void mark_empty_for_test(int64_t lsn) {
         std::lock_guard lk{state_mu_};
         empty_lsns_.insert(lsn);
+        missing_lsns_.erase(lsn);
     }
     // Seeds commit_lsn, raising last_append_lsn to it and dropping missing slots at or below it, so the state stays
     // reachable (seed_lsns only touches last_append and missing).

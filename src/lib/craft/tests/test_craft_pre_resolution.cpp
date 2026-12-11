@@ -230,6 +230,8 @@ protected:
         std::lock_guard lk{dev_->state_mu_};
         dev_->state_.term = term;
         dev_->state_.client_token = token;
+        // The login that opened the session fenced at its term, as a committed login does.
+        dev_->login_fence_term_ = std::max(dev_->login_fence_term_, term);
     }
     void set_logged_out(uint64_t term) {
         std::lock_guard lk{dev_->state_mu_};

@@ -2477,7 +2477,10 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
         auto const swapped = homeblocks::detail::sync_get(homeblocks::swap_point(*vol, hdr, k_w));
         ASSERT_TRUE(swapped) << swapped.error().message();
         EXPECT_EQ((*vol)->craft_dev()->first_target(), k_w + 1);
-        EXPECT_TRUE((*vol)->craft_dev()->pending_joiner()) << "it holds none of the slots up to J yet";
+        // Pending until it holds every slot up to J; a Sync may already have caught it up that far. commit_lsn only
+        // rises, so it is read second.
+        auto const pending = (*vol)->craft_dev()->pending_joiner();
+        EXPECT_TRUE(pending || (*vol)->craft_dev()->commit_lsn() >= k_w) << "settled before holding the slots up to J";
     }
     if (after) {
         auto vol = hb()->get_volume(id);
