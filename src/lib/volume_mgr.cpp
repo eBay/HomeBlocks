@@ -1376,13 +1376,14 @@ status HomeBlocksImpl::create_craft_volume_local(volume_info&& info,
     // A replica of a group this node left before (a move back) is new and empty, whatever the group's CreateVolume
     // says: a joiner.
     auto const vol_id = info.id;
-    bool const rejoining = left_craft_group(vol_id);
+    auto const left_gen = left_craft_group(vol_id);
+    bool const rejoining = left_gen.has_value();
     if (rejoining && !joiner) { LOGI("vol={}: this node left the group before: the replica is a joiner", id_str); }
     auto vol = volume::make_craft_volume(std::move(info), volume_chunk_selector_, index_chunk_selector_,
                                          dynamic_chunk_allocation(), orphan_idx ? orphan_idx->first : nullptr,
                                          our_uuid(), before_serving, joiner || rejoining);
     // Marked now, durably (its state record): the left record has done its job.
-    if (vol && rejoining) { forget_craft_left(vol_id); }
+    if (vol && rejoining) { forget_craft_left(vol_id, *left_gen); }
     if (!vol) {
         if (orphan_idx) {
             // The table stays behind, holding its ordinal, for the next create of this volume to take over.
@@ -1676,17 +1677,22 @@ void HomeBlocksImpl::note_craft_group_left_here(volume_id_t const& group_id) {
     std::lock_guard lk{craft_left_mu_};
     // A delete, or a create rolled back, removes the partition rather than moving it away: nothing to rejoin.
     if (craft_not_departed_.erase(group_id) > 0) return;
+    ++craft_left_gen_[group_id]; // a new departure, even of a group recorded already
     if (!craft_left_.insert(group_id).second) return;
     write_craft_left_locked();
 }
 
-bool HomeBlocksImpl::left_craft_group(volume_id_t const& group_id) {
+std::optional< uint64_t > HomeBlocksImpl::left_craft_group(volume_id_t const& group_id) {
     std::lock_guard lk{craft_left_mu_};
-    return craft_left_.contains(group_id);
+    if (!craft_left_.contains(group_id)) return std::nullopt;
+    auto const it = craft_left_gen_.find(group_id);
+    return it == craft_left_gen_.end() ? 0 : it->second;
 }
 
-void HomeBlocksImpl::forget_craft_left(volume_id_t const& group_id) {
+void HomeBlocksImpl::forget_craft_left(volume_id_t const& group_id, uint64_t gen) {
     std::lock_guard lk{craft_left_mu_};
+    auto const it = craft_left_gen_.find(group_id);
+    if (it != craft_left_gen_.end() && it->second != gen) return; // torn down again meanwhile: that departure stays
     if (craft_left_.erase(group_id) == 0) return;
     write_craft_left_locked();
 }

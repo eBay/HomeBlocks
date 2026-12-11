@@ -204,6 +204,9 @@ private:
     std::mutex craft_left_mu_;
     superblk< craft_left_sb_t > craft_left_sb_{craft_left_meta_name}; // guarded by craft_left_mu_
     std::set< volume_id_t > craft_left_;                              // guarded by craft_left_mu_
+    // How many departures were noted per group since boot: a create that rejoins forgets the record only if no teardown
+    // noted another while it made the replica (forget_craft_left()). Guarded by craft_left_mu_.
+    std::unordered_map< volume_id_t, uint64_t > craft_left_gen_;
     // Groups this node is destroying itself (a delete, a create rolled back): their teardown records no departure.
     std::unordered_set< volume_id_t > craft_not_departed_; // guarded by craft_left_mu_
     ExposureReconciler craft_reconciler_{[this](volume_id_t id) { return reconcile_craft_exposure(id); }};
@@ -398,8 +401,10 @@ public:
     // The group's coming teardown removes the partition (a delete, a create rolled back): no departure to record.
     void not_a_departure(volume_id_t const& group_id);
     // Whether this node left the group before; forget_craft_left() once a replica made again is marked a joiner.
-    bool left_craft_group(volume_id_t const& group_id);
-    void forget_craft_left(volume_id_t const& group_id);
+    // Whether this node left the group before, with the departure generation forget_craft_left() takes.
+    std::optional< uint64_t > left_craft_group(volume_id_t const& group_id);
+    // Forgets the departure, unless another was noted since `gen` (a teardown racing the rejoining create).
+    void forget_craft_left(volume_id_t const& group_id, uint64_t gen);
     void write_craft_left_locked();
     void on_craft_left_meta_blk_found(sisl::byte_view const& buf, void* cookie);
     // CRAFT, every second from the sweep: a pending joiner of a partition with no session settles if it can
