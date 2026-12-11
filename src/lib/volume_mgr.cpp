@@ -2097,10 +2097,12 @@ void HomeBlocksImpl::hand_off_craft_leadership(volume_id_t const& id, bool elect
     // A joiner elected ends a login the previous leader left unfinished first, as any leader does: that takes no
     // resolution, only a poll for fences and LoginAborted. Joiners a login poll fenced (pending again) refuse every
     // login poll and can't settle while fenced, so with the leader that fenced them gone, a quorum of them would keep
-    // the fence up for good. One attempt, then the hand-off: retry_craft_handoffs() comes back every second.
+    // the fence up for good. One attempt, then the hand-off: retry_craft_handoffs() comes back every second. Nor while
+    // a login of its own runs: a joiner settled with no client is pending again once that login's poll fences it, and
+    // handing off then would fail a login that has its quorum.
     if (pending_joiner && vol->serves_craft() && !is_restricted()) {
         if (elected) { dev->on_become_leader(); }
-        if (dev->unfinished_login_unattempted()) { return; }
+        if (dev->unfinished_login_unattempted() || dev->login_running()) { return; }
     }
     auto const rd = homestore::hs()->repl_service().get_repl_dev(id);
     // Its stage before its RAFT server: once a destroyed group's reaper has run, the server is freed, and is_leader()

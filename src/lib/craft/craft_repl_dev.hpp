@@ -1046,6 +1046,9 @@ public:
         return unfinished_login_attempted_.load(std::memory_order_acquire) <
             unfinished_login_requested_.load(std::memory_order_acquire);
     }
+    // A login is running here (one at a time). A joiner settled with no client that leads one is pending again once its
+    // own poll fences it, and keeps leadership until that login ends.
+    bool login_running() const { return login_running_.load(std::memory_order_acquire); }
     // HomeBlocks' timer, every second: a login past craft_login_timeout_ms has its waits ended, the proposals
     // (CraftRaftProposer::expire_overdue()) and the journal writes
     // (CraftJournalBackend::expire_overdue()) past their deadline fail, and a checkpoint trigger that didn't checkpoint
