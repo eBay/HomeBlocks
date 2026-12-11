@@ -174,7 +174,27 @@ public:
     async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t, bool, uint32_t) override {
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     }
+
+    // A joiner's settling poll (settle_joiner_without_session()): these replies, after on_poll.
+    std::vector< QuorumLsnResponse > poll_replies;
+    std::function< void() > on_poll;
+    int follower_polls{0};
+    async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns_as_follower(uint64_t, uint32_t) override {
+        ++follower_polls;
+        if (on_poll) on_poll();
+        co_return poll_replies;
+    }
 };
+
+// Member i's settling-poll reply: at session `term`, its last append at `last_append`.
+QuorumLsnResponse poll_reply(uint32_t i, uint64_t term, int64_t last_append, uint64_t fence = 0) {
+    QuorumLsnResponse r;
+    r.member = test_member_id(i);
+    r.reply.term = term;
+    r.reply.fence_term = fence;
+    r.reply.lsns = craft::lsn_pair{.commit_lsn = last_append, .last_append_lsn = last_append};
+    return r;
+}
 
 } // namespace
 
@@ -205,6 +225,26 @@ protected:
     AsyncMutex& watermark_mu() { return dev_->watermark_mu_; }
     // Saves the durable image now, as the next checkpoint would.
     auto persist() { return homeblocks::detail::sync_get(dev_->persist_state()); }
+    // The session as a login applied it: `token` 0 is the leader's stand-in's.
+    void set_session(uint64_t term, uint64_t token) {
+        std::lock_guard lk{dev_->state_mu_};
+        dev_->state_.term = term;
+        dev_->state_.client_token = token;
+    }
+    void set_logged_out(uint64_t term) {
+        std::lock_guard lk{dev_->state_mu_};
+        dev_->logged_out_term_ = term;
+    }
+    // A login committed here, waiting to apply.
+    void raise_login_fence(uint64_t term) {
+        std::lock_guard lk{dev_->state_mu_};
+        dev_->login_fence_term_ = term;
+    }
+    // One settling attempt; whether the joiner is still pending after it.
+    bool settle_leaves_pending() {
+        homeblocks::detail::sync_get(dev_->settle_joiner_without_session(/*timeout_ms=*/100));
+        return dev_->pending_joiner();
+    }
 
     // Replaces dev_ with one whose durable state goes to the returned store, over a fresh journal mock, wired as
     // SetUp() (and CraftAppendTest's) wire theirs.
@@ -2280,6 +2320,66 @@ TEST_F(CraftPreResolutionTest, AJoinerIsMarkedDurablyAndPendingUntilItHoldsTheSl
     ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, 5)));
     EXPECT_EQ(store->saved->joiner, 0);
     EXPECT_EQ(store->saved->first_target, 6);
+}
+
+// A joiner with no client to tell it the swap point settles on the members' word (settle_joiner_without_session()):
+// with no session ever, once it holds every other voter's last append.
+TEST_F(CraftPreResolutionTest, AJoinerWithNoSessionEverSettlesOnceItHoldsEveryVotersLastAppend) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(4);
+    ASSERT_TRUE(dev_->mark_joiner());
+    fetcher_.poll_replies = {poll_reply(1, 0, 4), poll_reply(2, 0, 2)};
+    dev_->seed_commit_lsn(3);
+    EXPECT_TRUE(settle_leaves_pending()) << "member 1 holds slot 4, this one doesn't yet";
+    EXPECT_EQ(fetcher_.follower_polls, 1) << "polled as a follower";
+    dev_->seed_commit_lsn(4);
+    EXPECT_FALSE(settle_leaves_pending());
+}
+
+// Under the leader's stand-in: its login fenced the last client on every member at its term.
+TEST_F(CraftPreResolutionTest, AJoinerSettlesUnderTheStandIn) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(4);
+    ASSERT_TRUE(dev_->mark_joiner());
+    set_session(5, /*stand-in token=*/0);
+    fetcher_.poll_replies = {poll_reply(1, 5, 4), poll_reply(2, 5, 4)};
+    dev_->seed_commit_lsn(4);
+    EXPECT_FALSE(settle_leaves_pending());
+}
+
+// Anything short of that evidence keeps the joiner pending: a client may still write, or a member may hold a slot.
+TEST_F(CraftPreResolutionTest, AJoinerStaysPendingWithoutEveryVotersWordOrWithAClientAbout) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(4);
+    ASSERT_TRUE(dev_->mark_joiner());
+    dev_->seed_commit_lsn(4);
+
+    fetcher_.poll_replies = {poll_reply(1, 0, 4)};
+    EXPECT_TRUE(settle_leaves_pending()) << "member 2 silent: it may hold a slot no other has";
+
+    fetcher_.poll_replies = {poll_reply(1, 0, 4), poll_reply(2, 1, 4)};
+    EXPECT_TRUE(settle_leaves_pending()) << "member 2 knows of a session this one hasn't seen";
+
+    fetcher_.poll_replies = {poll_reply(1, 0, 4), poll_reply(2, 0, 4, /*fence=*/1)};
+    EXPECT_TRUE(settle_leaves_pending()) << "a login is fencing member 2";
+
+    fetcher_.poll_replies = {poll_reply(1, 0, 4), poll_reply(2, 0, 4)};
+    fetcher_.on_poll = [this] { raise_login_fence(1); };
+    EXPECT_TRUE(settle_leaves_pending()) << "a login committed here during the poll";
+    fetcher_.on_poll = nullptr;
+
+    raise_login_fence(0);
+    set_session(5, /*client token=*/7);
+    fetcher_.poll_replies = {poll_reply(1, 5, 4), poll_reply(2, 5, 4)};
+    EXPECT_TRUE(settle_leaves_pending()) << "a client's session: it tells the swap point";
+    EXPECT_EQ(fetcher_.follower_polls, 4) << "no poll with a client in session";
+
+    set_logged_out(5);
+    EXPECT_TRUE(settle_leaves_pending()) << "logged out, not yet stood in for: a member may still take its writes";
+
+    set_session(6, /*stand-in token=*/0);
+    fetcher_.poll_replies = {poll_reply(1, 6, 4), poll_reply(2, 6, 4)};
+    EXPECT_FALSE(settle_leaves_pending()) << "the stand-in's session: settled";
 }
 
 TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoPeerFetch) {
