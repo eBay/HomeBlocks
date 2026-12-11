@@ -2553,8 +2553,12 @@ TEST_F(CraftVolumeMultiTest, AMoveThatCantAddItsMemberRollsBackAndAResendComplet
                 if (p.id_ == out && !p.can_vote) return false;
             return true;
         })) << "rolled back: out votes again, in isn't a member";
-        auto const tasks = homestore::hs()->repl_service().list_replace_member_tasks();
-        EXPECT_TRUE(tasks && tasks->empty()) << "the task is cleaned";
+        // The rollback proposes the clean without waiting for it to commit, and HomeStore clears the task only as it
+        // commits: the check above can pass first.
+        EXPECT_TRUE(wait_until([] {
+            auto const tasks = homestore::hs()->repl_service().list_replace_member_tasks();
+            return tasks && tasks->empty();
+        })) << "the task is cleaned";
 
         // The resend starts it afresh, and completes it.
         EXPECT_TRUE(wait_until([&] {
