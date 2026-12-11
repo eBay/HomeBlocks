@@ -2413,13 +2413,11 @@ TEST_F(CraftPreResolutionTest, AJoinerStaysPendingWithoutEveryVotersWordOrWithAC
 
 TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoPeerFetch) {
     with_store();
-    dev_->seed_lsns(3, {});
+    dev_->seed_lsns(3, {2, 3});
     ASSERT_TRUE(dev_->mark_joiner());
     auto refused = homeblocks::detail::sync_get(dev_->fetch_data({2, 3}));
     ASSERT_FALSE(refused) << "its lack of a slot would count toward an Empty verdict";
     EXPECT_EQ(refused.error(), make_error_condition(volume_error::OFFLINE)) << "as a non-responder";
-    auto ranged = homeblocks::detail::sync_get(dev_->fetch_range({{2, 3}}, 1 << 20, 16));
-    EXPECT_FALSE(ranged);
 
     // At or below its commit_lsn it holds every slot or its verdict, as any member does: answered, though pending.
     dev_->seed_commit_lsn(2);
@@ -2429,7 +2427,15 @@ TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoPeerFetch) {
     ASSERT_TRUE(held) << held.error().message();
     ASSERT_EQ(held->size(), 1u);
     EXPECT_TRUE(held->front().is_empty);
-    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({2, 3}))) << "3 is above its commit_lsn";
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({2, 3}))) << "it lacks 3, above its commit_lsn";
+
+    // Above it, what it holds is evidence as anyone's, and may be the only copy left once a member fails: a leader that
+    // can't fetch it can't publish the Sync this joiner needs to catch up. Only a slot it lacks there is refused.
+    dev_->mark_empty_for_test(3);
+    auto const above = homeblocks::detail::sync_get(dev_->fetch_data({3}));
+    ASSERT_TRUE(above) << above.error().message();
+    ASSERT_EQ(above->size(), 1u);
+    EXPECT_TRUE(above->front().is_empty);
 }
 
 // A pending joiner answers no login poll, its own as a leader included: with the member holding an acked slot down,
