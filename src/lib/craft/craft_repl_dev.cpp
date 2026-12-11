@@ -990,18 +990,30 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
         LOGE("get_rs_commit_lsn rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
-    // A pending joiner's last_append_lsn says nothing of the slots below the client's swap to it: counted toward a
-    // login's quorum, with the member that holds an acked slot down, it could set the watermark below that slot, and
-    // the login would truncate it. It answers no login poll, as a non-responder; its own, as a leader, included, so it
-    // leads no login either (it hands leadership off).
-    if (is_login && pending_joiner()) {
-        LOGD("login poll rejected: a joiner still catching up to the client's swap point");
-        co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
-    }
     RsCommitLsnReply reply;
     bool raised = false;
     {
         std::lock_guard lk{state_mu_};
+        // A pending joiner's last_append_lsn says nothing of the slots below the client's swap to it: counted toward a
+        // login's quorum, with the member that holds an acked slot down, it could set the watermark below that slot,
+        // and the login would truncate it. It answers no login poll, as a non-responder; its own, as a leader,
+        // included, so it leads no login either (it hands leadership off). Checked under the lock the reply is read
+        // and the fence raised under: a login applied in between would make it pending after the check.
+        if (is_login && pending_joiner_locked()) {
+            LOGD("login poll rejected: a joiner still catching up to the client's swap point");
+            co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+        }
+        // A joiner settled with no client (still a joiner, not pending) holds every slot of the sessions it knows. It
+        // may have missed a login since (neither polled nor applied it yet), and that client's writes may have gone
+        // around it: then this login's term is past the next one after those it knows, since a leader picks one above
+        // every session, fence and abort it knows of (next_login_term_locked()), the missed login's included. It
+        // answers only the login next after them.
+        if (is_login && durable_.joiner && term != std::max(state_.term, aborted_upto_) + 1) {
+            LOGD("login poll rejected: a joiner settled at session term {} (aborted up to {}), polled for {}: it may "
+                 "have missed a login",
+                 state_.term, aborted_upto_, term);
+            co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+        }
         // The RAFT-term fence again, under the lock note_raft_term() records a term under: a term recorded after the
         // responder's first check is seen here, before the poll fences anything.
         if (requester_raft_term != 0 && requester_raft_term < durable_.raft_term) {
@@ -7547,6 +7559,10 @@ status CraftReplDev::mark_joiner() {
 
 bool CraftReplDev::pending_joiner() {
     std::lock_guard lk{state_mu_};
+    return pending_joiner_locked();
+}
+
+bool CraftReplDev::pending_joiner_locked() {
     if (!durable_.joiner) return false;
     if (durable_.first_target >= 0 && state_.commit_lsn >= durable_.first_target - 1) {
         // It holds every slot below the first one the client sent it: an ordinary member from here on, saved with the

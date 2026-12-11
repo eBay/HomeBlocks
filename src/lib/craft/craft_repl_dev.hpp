@@ -964,12 +964,14 @@ public:
     // A joiner that doesn't yet hold every slot up to the client's swap point J (swap_point(); CraftDurableState::
     // first_target = J + 1). A slot at or below J may have gone to the member it replaces only, and an acked one may
     // be on just one other member: counting this replica among the members lacking it would let a resolution void an
-    // acked write. So while pending it answers no peer fetch or login poll (OFFLINE, as behind an install barrier),
+    // acked write. So while pending it answers no peer fetch above its commit_lsn and no login poll (OFFLINE, as behind
+    // an install barrier),
     // issues no Empty verdict as a leader (pre_resolve_slots()), and hands leadership off (HomeBlocksImpl). Once its
     // commit_lsn reaches J it holds them all, and is an ordinary member from then on. With no client it may settle
     // sooner (settle_joiner_without_session()), but only while that clientless session lasts: still a joiner, it is
     // pending again under a client's session until that client's swap point.
     bool pending_joiner();
+    bool pending_joiner_locked();
     // The client's swap point for this member (craft_client's swap point op), saved before the answer. STALE_TERM
     // outside the session.
     async_status swap_point(craft::client_hdr hdr, int64_t j);

@@ -2347,6 +2347,27 @@ TEST_F(CraftPreResolutionTest, AJoinerSettlesUnderTheStandIn) {
     EXPECT_FALSE(settle_leaves_pending());
 }
 
+// Settled, it answers the poll of the login next after the sessions it knows, and no later one: a login past that may
+// follow one it missed, whose client's writes went around it.
+TEST_F(CraftPreResolutionTest, ASettledJoinerAnswersOnlyTheNextLoginsPoll) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(4);
+    ASSERT_TRUE(dev_->mark_joiner());
+    set_session(5, /*stand-in token=*/0);
+    fetcher_.poll_replies = {poll_reply(1, 5, 4), poll_reply(2, 5, 4)};
+    dev_->seed_commit_lsn(4);
+    ASSERT_FALSE(settle_leaves_pending());
+
+    auto const past = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/7, /*is_login=*/true));
+    ASSERT_FALSE(past) << "a login at 6 may have come in between";
+    EXPECT_EQ(past.error(), make_error_condition(volume_error::OFFLINE)) << "as a non-responder";
+    EXPECT_FALSE(dev_->pending_joiner()) << "refused before fencing anything";
+
+    auto const next = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/6, /*is_login=*/true));
+    ASSERT_TRUE(next) << next.error().message();
+    EXPECT_TRUE(dev_->pending_joiner()) << "fenced by that login: pending again until its client's swap point";
+}
+
 // Anything short of that evidence keeps the joiner pending: a client may still write, or a member may hold a slot.
 TEST_F(CraftPreResolutionTest, AJoinerStaysPendingWithoutEveryVotersWordOrWithAClientAbout) {
     dev_->set_peer_fetcher(&fetcher_);
