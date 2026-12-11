@@ -7536,13 +7536,18 @@ status CraftReplDev::mark_joiner() {
 bool CraftReplDev::pending_joiner() {
     std::lock_guard lk{state_mu_};
     if (!durable_.joiner) return false;
-    if (durable_.first_target < 0 || state_.commit_lsn < durable_.first_target - 1) return true;
-    // It holds every slot below the first one the client sent it: an ordinary member from here on, saved with the next
-    // image.
-    durable_.joiner = 0;
-    LOGI("joiner caught up: commit_lsn={} reached the client's swap point ({})", state_.commit_lsn,
-         durable_.first_target - 1);
-    return false;
+    if (durable_.first_target >= 0 && state_.commit_lsn >= durable_.first_target - 1) {
+        // It holds every slot below the first one the client sent it: an ordinary member from here on, saved with the
+        // next image.
+        durable_.joiner = 0;
+        LOGI("joiner caught up: commit_lsn={} reached the client's swap point ({})", state_.commit_lsn,
+             durable_.first_target - 1);
+        return false;
+    }
+    // Settled with no client (settle_joiner_without_session()): for that clientless session only. A client's session
+    // may still route its writes around this member (one that never swapped it in), so it waits for that client's
+    // swap point again.
+    return !(clientless_settled_term_ && clientless_term_locked() == clientless_settled_term_);
 }
 
 // The session term when no client can write here: none ever (term 0: a login's term is never 0, so no write carries
@@ -7592,9 +7597,10 @@ sisl::async::task< void > CraftReplDev::settle_joiner_without_session(uint32_t t
     std::lock_guard lk{state_mu_};
     if (catch_up_held_ || clientless_term_locked() != term) co_return;
     if (!durable_.joiner || state_.commit_lsn < highest) co_return;
-    durable_.joiner = 0;
-    LOGI("joiner settled with no session: commit_lsn={} holds every member's last append ({})", state_.commit_lsn,
-         highest);
+    clientless_settled_term_ = term;
+    LOGI("joiner settled with no client (session term {}): commit_lsn={} holds every member's last append ({}); "
+         "pending again under a client's session until its swap point",
+         *term, state_.commit_lsn, highest);
 }
 
 int64_t CraftReplDev::first_target() const {

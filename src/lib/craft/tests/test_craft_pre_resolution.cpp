@@ -2380,6 +2380,12 @@ TEST_F(CraftPreResolutionTest, AJoinerStaysPendingWithoutEveryVotersWordOrWithAC
     set_session(6, /*stand-in token=*/0);
     fetcher_.poll_replies = {poll_reply(1, 6, 4), poll_reply(2, 6, 4)};
     EXPECT_FALSE(settle_leaves_pending()) << "the stand-in's session: settled";
+
+    // Still a joiner: a client's session may route around it, so it waits for that client's swap point.
+    set_session(7, /*client token=*/9);
+    EXPECT_TRUE(dev_->pending_joiner()) << "a client logged in: pending again";
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{.term = 7, .client_token = 9}, 4)));
+    EXPECT_FALSE(dev_->pending_joiner()) << "the client swapped it in at 4, and it holds slot 4";
 }
 
 TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoPeerFetch) {

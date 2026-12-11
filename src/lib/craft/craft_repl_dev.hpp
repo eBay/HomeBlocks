@@ -966,8 +966,9 @@ public:
     // be on just one other member: counting this replica among the members lacking it would let a resolution void an
     // acked write. So while pending it answers no peer fetch or login poll (OFFLINE, as behind an install barrier),
     // issues no Empty verdict as a leader (pre_resolve_slots()), and hands leadership off (HomeBlocksImpl). Once its
-    // commit_lsn reaches J it holds them all, and is an ordinary member from then on; with no session it may settle
-    // sooner (settle_joiner_without_session()).
+    // commit_lsn reaches J it holds them all, and is an ordinary member from then on. With no client it may settle
+    // sooner (settle_joiner_without_session()), but only while that clientless session lasts: still a joiner, it is
+    // pending again under a client's session until that client's swap point.
     bool pending_joiner();
     // The client's swap point for this member (craft_client's swap point op), saved before the answer. STALE_TERM
     // outside the session.
@@ -2302,6 +2303,9 @@ private:
     // rounds at a lower term are rejected (STALE_TERM), so the old session can't act while the login waits in the apply
     // queue. keep_alive changes over at the apply. Guarded by state_mu_.
     uint64_t login_fence_term_{0};
+    // The clientless session term a joiner settled at (settle_joiner_without_session()); not saved: after a restart it
+    // settles again. Guarded by state_mu_.
+    std::optional< uint64_t > clientless_settled_term_;
     // Each committed login's watermark by term, recorded at its commit with its truncation; rejected and not-newer
     // logins aren't. dropped_by_login_locked() reads it. The image keeps it too (durable_.logins), with the Empty
     // verdicts: recovery tells a dead journal record by both. Never pruned. Guarded by state_mu_.
