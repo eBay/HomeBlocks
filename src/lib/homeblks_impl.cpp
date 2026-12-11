@@ -627,8 +627,8 @@ void HomeBlocksImpl::on_init_complete() {
         std::optional< meta_subtype_vec_t >({homestore::hs()->repl_service().get_meta_blk_name()}));
 
     homestore::hs()->meta_service().read_sub_sb(volume::VOL_META_NAME);
-    // Departures noted while the volumes were read (a CRAFT volume whose group is gone): written now, out of HomeStore's
-    // meta lock.
+    // Departures noted while the volumes were read (a CRAFT volume whose group is gone): written now, out of
+    // HomeStore's meta lock.
     write_staged_craft_left();
 
     // A volume removes its record before its superblock, so none should be left. One that is goes: a later create of

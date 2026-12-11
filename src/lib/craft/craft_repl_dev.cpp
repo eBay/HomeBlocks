@@ -4229,10 +4229,10 @@ async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector<
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
     // A pending joiner's lack of a slot above its commit_lsn is no evidence, and it has nothing there a donor wouldn't:
-    // asked for any, it answers as a member behind an install barrier does, as a non-responder. At or below it, it holds
-    // each slot or its Empty verdict, as every member does (none is missing there): its answer is as good as theirs.
-    // A joiner settled with no client counts on that: a login it answers fences its session, and makes it pending
-    // again, but the login's own fetches are for slots its settlement already holds.
+    // asked for any, it answers as a member behind an install barrier does, as a non-responder. At or below it, it
+    // holds each slot or its Empty verdict, as every member does (none is missing there): its answer is as good as
+    // theirs. A joiner settled with no client counts on that: a login it answers fences its session, and makes it
+    // pending again, but the login's own fetches are for slots its settlement already holds.
     if (pending_joiner()) {
         int64_t commit_lsn;
         {
