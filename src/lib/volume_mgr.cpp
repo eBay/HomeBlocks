@@ -24,6 +24,7 @@
 #include <thread>
 #include <boost/uuid/nil_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
+#include <craft/status.hpp>
 #include <iomgr/iomgr.hpp>
 #include <iomgr/iomgr_flip.hpp>
 #include <homestore/crc.hpp>
@@ -1645,7 +1646,7 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         if (auto const led = co_await (*rd)->become_leader(); !led || !(*rd)->is_leader()) {
             LOGW("vol={}: replace_member: this member couldn't take leadership: {}", vol_str,
                  led ? std::string{"another member was elected"} : led.error().message());
-            co_return std::unexpected(homestore::make_error_condition(homestore::ReplServiceError::NOT_LEADER));
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
         }
     }
     // One task per move, the same however often the caller resends it: a name-based uuid of (out, in), as HomeStore
@@ -1665,7 +1666,7 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
              boost::uuids::to_string(out), boost::uuids::to_string(in));
         co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
     case homestore::ReplaceMemberStatus::NOT_LEADER:
-        co_return std::unexpected(homestore::make_error_condition(homestore::ReplServiceError::NOT_LEADER));
+        co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     case homestore::ReplaceMemberStatus::TASK_NOT_FOUND:
     case homestore::ReplaceMemberStatus::UNKNOWN:
         break;
@@ -1677,6 +1678,12 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
              boost::uuids::to_string(in), started.error().message());
         if (started.error() == homestore::ReplServiceError::REPLACE_MEMBER_TASK_MISMATCH) {
             co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
+        }
+        if (started.error() == homestore::ReplServiceError::NOT_LEADER) {
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+        }
+        if (started.error() == homestore::ReplServiceError::QUORUM_NOT_MET) {
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::NO_QUORUM));
         }
         co_return std::unexpected(started.error());
     }
