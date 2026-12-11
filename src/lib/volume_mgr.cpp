@@ -96,6 +96,11 @@ void HomeBlocksImpl::on_vol_meta_blk_found(sisl::byte_view const& buf, void* coo
         // Its RAFT group was destroyed while this node was down, or with the destroy still pending at the crash (when
         // HomeStore drops the group without calling on_destroy): the replica goes with it.
         LOGINFO("volume {} has no RAFT group anymore, removing it", vol_ptr->id_str());
+        // on_destroy never ran, so its departure isn't recorded yet: a later move back must find this member a joiner,
+        // not an original one its old CreateVolume lists. A delete can't be told from a move away here (what marks
+        // it, craft_not_departed_, isn't kept): recorded too, which costs a recreate under the same id only a joiner's
+        // wait, settled at once on a fresh group.
+        note_craft_group_left_here(id);
         start_volume_removal(id);
     } else if (vol_ptr->is_craft()) {
         // Only now that its index table is installed: the CraftReplDev made once the journal replays keeps it. A CRAFT

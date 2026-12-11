@@ -253,6 +253,11 @@ public:
         co_return co_await poll(term, /*is_login=*/false);
     }
 
+    async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns_as_follower(uint64_t term,
+                                                                                        uint32_t) override {
+        co_return co_await poll(term, /*is_login=*/false, /*leader_op=*/false);
+    }
+
 private:
     craft::peer_ctx ctx(bool leader_op, uint64_t session_term = 0) const {
         // The RAFT term this member leads at, or led at for a leader-only request (CraftReplDev::
@@ -263,8 +268,8 @@ private:
                                .session_term = session_term};
     }
 
-    std::vector< uint8_t > poll_request(uint64_t term, bool is_login) const {
-        return craft::peer::encode_get_rs_commit_lsn_req(ctx(/*leader_op=*/true, term), is_login);
+    std::vector< uint8_t > poll_request(uint64_t term, bool is_login, bool leader_op = true) const {
+        return craft::peer::encode_get_rs_commit_lsn_req(ctx(leader_op, term), is_login);
     }
 
     // The other members, the RAFT leader first: it holds every non-Empty slot at or below any watermark it proposed.
@@ -301,8 +306,8 @@ private:
         return members;
     }
 
-    async_result< std::vector< QuorumLsnResponse > > poll(uint64_t term, bool is_login) {
-        auto const request = poll_request(term, is_login);
+    async_result< std::vector< QuorumLsnResponse > > poll(uint64_t term, bool is_login, bool leader_op = true) {
+        auto const request = poll_request(term, is_login, leader_op);
         std::vector< sisl::async::task< std::optional< QuorumLsnResponse > > > calls;
         for (auto const& member : rpc_->others())
             calls.push_back(poll_one(member, request));

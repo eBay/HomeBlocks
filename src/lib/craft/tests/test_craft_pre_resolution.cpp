@@ -36,6 +36,7 @@
 #include <homestore/crc.hpp>
 #include <array>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <sisl/logging/logging.h>
@@ -2261,6 +2262,12 @@ TEST_F(CraftPreResolutionTest, AJoinerIsMarkedDurablyAndPendingUntilItHoldsTheSl
     auto const stale = homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term() + 1, -1, -1}, 5));
     ASSERT_FALSE(stale);
     EXPECT_EQ(stale.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    // J + 1 is saved: a J it would overflow is refused.
+    auto const too_far = homeblocks::detail::sync_get(
+        dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, std::numeric_limits< int64_t >::max()));
+    ASSERT_FALSE(too_far);
+    EXPECT_EQ(too_far.error(), std::make_error_condition(std::errc::invalid_argument));
+    EXPECT_EQ(dev_->first_target(), 6);
 
     // Its catch-up brings commit_lsn to 4: still short of J.
     dev_->seed_commit_lsn(4);
@@ -2268,8 +2275,11 @@ TEST_F(CraftPreResolutionTest, AJoinerIsMarkedDurablyAndPendingUntilItHoldsTheSl
     // Then to J: it holds every slot up to the swap point, an ordinary member from then on.
     dev_->seed_commit_lsn(5);
     EXPECT_FALSE(dev_->pending_joiner());
-    ASSERT_TRUE(persist());
-    EXPECT_EQ(store->saved->joiner, 0) << "saved with the next image";
+    EXPECT_EQ(store->saved->joiner, 1) << "not saved yet";
+    // The client's repeat waits on a save, which holds the cleared flag.
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, 5)));
+    EXPECT_EQ(store->saved->joiner, 0);
+    EXPECT_EQ(store->saved->first_target, 6);
 }
 
 TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoPeerFetch) {

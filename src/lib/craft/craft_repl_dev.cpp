@@ -3512,7 +3512,10 @@ async_status CraftReplDev::swap_point(craft::client_hdr hdr, int64_t j) {
         LOGE("swap_point rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
-    if (j < -1) co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    // J + 1 is what's saved: INT64_MAX would overflow it.
+    if (j < -1 || j == std::numeric_limits< int64_t >::max()) {
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
     bool save = false;
     {
         std::lock_guard lock{state_mu_};
@@ -3523,11 +3526,13 @@ async_status CraftReplDev::swap_point(craft::client_hdr hdr, int64_t j) {
         note_client_contact();
         // Only a joiner waits on it; an ordinary member holds the slots the client sent before its swap already. The
         // client's J is the swap point: a write it sent here may carry a dLSN at or below J, so no write sets it.
+        // Every such call waits on a save, a repeat too: one before it may have failed, or not finished, and a member
+        // that settled since has its cleared joiner flag to save.
         if (durable_.joiner && durable_.first_target != j + 1) {
             durable_.first_target = j + 1;
-            save = true;
             LOGI("joiner: the client swapped it in at J={}: pending until commit_lsn reaches it", j);
         }
+        save = durable_.joiner || durable_.first_target == j + 1;
     }
     if (save) {
         if (auto r = co_await persist_state(); !r) co_return r;
@@ -7536,32 +7541,48 @@ bool CraftReplDev::pending_joiner() {
     return false;
 }
 
+// The session term when no client is in session here (none, one logged out, or the leader's stand-in, which has no
+// client to swap this member in), and no login is on its way (its fence above the session) to start one.
+std::optional< uint64_t > CraftReplDev::clientless_term_locked() const {
+    auto const term = state_.term;
+    if (login_fence_term_ > term) return std::nullopt;
+    if (term == 0 || logged_out_at_locked(term) || state_.client_token == k_stand_in_token) return term;
+    return std::nullopt;
+}
+
 sisl::async::task< void > CraftReplDev::settle_joiner_without_session(uint32_t timeout_ms) {
     auto self = shared_from_this();
-    auto const no_session_term = [this]() -> std::optional< uint64_t > {
+    // Not while a snapshot installs or a log replays here: commit_lsn and the session aren't this member's yet.
+    if (snapshot_installing() || !pending_joiner() || !raft_proposer_ || !peer_fetcher_) co_return;
+    std::optional< uint64_t > term;
+    {
         std::lock_guard lk{state_mu_};
-        auto const term = state_.term;
-        // A login on its way (its fence above the session) may start one.
-        if (login_fence_term_ > term) return std::nullopt;
-        if (term != 0 && !logged_out_at_locked(term)) return std::nullopt;
-        return term;
-    };
-    if (!pending_joiner() || !raft_proposer_ || !peer_fetcher_) co_return;
-    auto const term = no_session_term();
+        if (catch_up_held_) co_return;
+        term = clientless_term_locked();
+    }
     if (!term) co_return;
-    auto const polled = co_await poll_members(timeout_ms);
+    // As a follower: a joiner that led for a while, then handed off, is no deposed leader asking.
+    auto const polled = co_await peer_fetcher_->poll_every_member_lsns_as_follower(*term, timeout_ms);
     if (!polled) co_return;
-    // Every voter but this member: one silent may hold a slot no other has.
+    // Every voter but this member: one silent may hold a slot no other has. Each at this member's session term, with no
+    // login fencing it past it: a member ahead knows of a session (with writes or not) this one hasn't seen.
     auto const me = raft_proposer_->my_id();
     int64_t highest = -1;
     for (auto const& voter : raft_proposer_->voters()) {
         if (voter == me) continue;
         auto const it = std::ranges::find_if(*polled, [&voter](auto const& r) { return r.member == voter; });
         if (it == polled->end()) co_return;
+        if (it->reply.term != *term || it->reply.fence_term > *term) {
+            LOGD("joiner: member {} is at session term {} (fence {}), this one at {}: not settled",
+                 boost::uuids::to_string(voter), it->reply.term, it->reply.fence_term, *term);
+            co_return;
+        }
         highest = std::max(highest, it->reply.lsns.last_append_lsn);
     }
-    if (no_session_term() != term) co_return; // a session began meanwhile
+    if (snapshot_installing()) co_return;
+    // Checked again under the lock that clears the flag: a login meanwhile keeps it.
     std::lock_guard lk{state_mu_};
+    if (catch_up_held_ || clientless_term_locked() != term) co_return;
     if (!durable_.joiner || state_.commit_lsn < highest) co_return;
     durable_.joiner = 0;
     LOGI("joiner settled with no session: commit_lsn={} holds every member's last append ({})", state_.commit_lsn,

@@ -288,6 +288,12 @@ public:
                                                                                     uint32_t timeout_ms) {
         return poll_quorum_lsns(term, /*is_login=*/false, timeout_ms);
     }
+    // The same, sent as a follower: with no leadership term, so no responder refuses it as from a deposed leader. For
+    // a member asking for itself (a joiner settling with no session), not for a leader's round.
+    virtual async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns_as_follower(uint64_t term,
+                                                                                                uint32_t timeout_ms) {
+        return poll_every_member_lsns(term, timeout_ms);
+    }
     // Ranged, size-bounded variant used by catch-up (see FetchRangeResult). The default expands the ranges and
     // delegates to fetch_data, covering everything in one response (next = -1) -- correct, just unbounded -- so
     // existing transports keep working; a real transport (S9) overrides it to bound the response on the wire.
@@ -2041,6 +2047,8 @@ private:
     // True if a committed InternalLogout ended the session at term. Caller holds state_mu_.
     bool logged_out_at_locked(uint64_t term) const { return term != 0 && term <= logged_out_term_; }
     bool logged_out_locked() const { return logged_out_at_locked(state_.term); }
+    // The session term when no client is in session (settle_joiner_without_session()). Requires state_mu_.
+    std::optional< uint64_t > clientless_term_locked() const;
     // Releases lsn's write claim. The release that empties in_flight_write_dlsns_ resumes the drain_writes() callers on
     // this thread, one at a time; a release made while it does leaves them to it.
     void release_slot_write(int64_t lsn);
