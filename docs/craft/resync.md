@@ -388,68 +388,86 @@ sequenceDiagram
 - **Cost:** proportional to the volume's mapped data, whatever the gap. Region-level deltas are a later
   optimization.
 - **One case needs an explicit trigger:** a replica that applied every RAFT entry but whose data still fell behind
-  (C2). Compaction alone never makes nuraft send it a snapshot, so the leader re-adds it as a learner (§4.9).
+  (C2). Compaction alone never makes nuraft send it a snapshot, so the leader must make nuraft send it one (§4.9; not built, needs HomeStore).
 
 ### Case 7: New member joins
 
-A new or replacement replica starts empty. RAFT adds it as a non-voting learner (HomeStore's `replace_member`), and
-nuraft sends it a snapshot as in Case 6. It is promoted once it holds the data. UBD follows the move without
-logging in again: it swaps the member in place while I/O keeps running.
+A partition's replica moves from member OUT to member IN (built in #251, block_mgr2 #16 and craft_client #15). IN
+starts empty. HomeStore's `replace_member` makes it a voter at once, so CRAFT keeps it out of every data decision
+until it holds what the client already wrote: a **joiner**. UBD follows the move without logging in again: it swaps
+the member in place while I/O keeps running.
 
 #### Flow
 
-1. The leader adds the replica as a learner and records the volume's current position as its promotion gate.
-2. nuraft sends the snapshot (Case 6); the replica then fetches the writes above `W` from any member.
-3. Once its commit point passes the gate, the leader promotes it to voter and removes the replica it replaces. OM's
-   volume record now lists the new replica in that partition.
-4. UBD's health check polls OM's volume info, sees the partition's replica list change, re-exposes once for the new
-   endpoint, and swaps the member in place (`craft::replace_member`, through ublkpp's `craft_disk`). There is no
-   re-login and no I/O pause: the session, its term and every other member stay as they are.
-5. At the swap, UBD takes `J`, the highest dLSN it has issued. Every write above `J` goes to the new replica; writes
-   at or below `J` that were already in flight to the old one finish there. UBD reads from the new replica only once
-   its own `commit_lsn` reaches `J`, so until then reads go to the other members.
+1. **OM asks a survivor.** OM sends `MigrateVolume{out, in}` to a member that is neither OUT nor IN, and resends it
+   until the answer is OK. block_mgr2 runs one move per partition at a time and calls HomeBlocks' `replace_member`.
+2. **The leader starts the move.** `replace_member` takes the group's leadership, then calls HomeStore's
+   `replace_member` under a task id derived from (OUT, IN), so a resend is the same task. HomeStore makes OUT a
+   learner and adds IN as a voter with OUT's priority. If adding IN fails, the move is rolled back: the task is
+   cleaned once HomeStore's START entry has committed, and OUT is a voter again.
+3. **IN gets its replica** in one of two ways:
+   - **a snapshot** (Case 6), whose meta also carries the partition's exposure, so IN gets its auth and publishes its
+     endpoint;
+   - **the RAFT log**: IN applies a CreateVolume that doesn't list it, and creates its replica as a joiner. It then
+     fetches the slots each Sync marks missing. Only slots still in the other members' journals can be fetched this
+     way, so this path also needs the RAFT log compacted to the reclaim point (§4.9).
+4. **IN is a pending joiner** until it holds every slot below the first one the client sends it: its `commit_lsn`
+   reaches `first_target - 1`. `first_target` is the lowest dLSN the client wrote to it directly, or the swap point
+   `J` the client tells it with the `SWAP_POINT` op (every login tells each member its `L`). A partition with no
+   session settles its joiner without a client, once every voter answers a poll. While pending, IN:
+   - answers OFFLINE to a fetch of a slot it lacks above its `commit_lsn`, so it never counts as lacking a slot;
+   - issues no Empty verdict;
+   - hands leadership to another member if elected.
+5. **HomeStore completes the move.** Its timer completes the move once IN's RAFT index is close to the leader's. OUT
+   is removed and destroys its replica, and every member drops OUT's endpoint from the exposure. `replace_member`
+   answers OK once OUT has left and IN is within 2000 entries of the leader's log.
+6. **UBD swaps.** OM replaces OUT with IN in the volume's replica list. UBD's health check sees the change, and swaps
+   the member in place (`craft::replace_member`, through ublkpp's `craft_disk`) at `J`, the highest dLSN it has
+   issued, and tells IN that `J`. Every write above `J` goes to IN; writes at or below `J` that were in flight to OUT
+   finish there. UBD reads from IN only once IN's `commit_lsn` reaches `J`.
 
-![Figure 7](resync-diagrams/fig7.png)
-
-<details><summary>Diagram source (Mermaid)</summary>
+The diagram below replaces the earlier figure 7, which showed a learner promoted at a gate.
 
 ```mermaid
 sequenceDiagram
-    participant L as Leader
-    participant N as New replica
-    participant P as Any member
-    participant O as OM
+    participant OM
+    participant A as Survivor (leader)
+    participant O as OUT
+    participant I as IN
     participant C as UBD
-    L->>N: RAFT: add as learner (gate = current position)
-    L->>N: nuraft snapshot (as in Case 6)
-    N->>P: fetch the writes above W
-    P-->>N: write data
-    N-->>L: commit point passes the gate
-    L->>N: RAFT: promote to voter, remove the old replica
-    Note over O: volume record lists the new replica
-    C->>O: health check: volume info, replica list changed
-    C->>O: re-expose once, new endpoint
-    C->>C: swap the member in place, J = highest dLSN issued
-    C->>N: writes above J
-    N-->>C: commit_lsn reaches J
-    Note over C,N: from here UBD also reads from it
+    OM->>A: MigrateVolume(out=O, in=I)
+    A->>A: become leader; HomeStore replace_member
+    Note over A,I: O a learner, I a voter with O's priority
+    A-->>OM: in progress
+    A->>I: snapshot (with the exposure), or the RAFT log
+    Note over I: a pending joiner: no evidence, no Empty, no leadership
+    I->>A: fetch the slots it lacks
+    A->>A: HomeStore's timer: I caught up on the log
+    A->>O: removed from the group
+    OM->>A: MigrateVolume again
+    A-->>OM: OK
+    C->>OM: health check: replica list changed
+    C->>C: swap I in at J
+    C->>I: SWAP_POINT J, then writes above J
+    Note over I: commit_lsn reaches J - 1: an ordinary member
+    Note over C,I: from here UBD also reads from I
 ```
-
-</details>
 
 *Figure 7: New member joins, sequence diagram*
 
 #### Guarantees
 
-- **A replica votes only once it holds the data** up to the gate.
-- **UBD never reads from the new replica before it holds the data** up to the swap point `J`. Writes above `J` reach
-  it directly; everything at or below `J` it pulls from the other BMs (snapshot plus FetchData). UBD itself copies no
-  data.
-- **No write is lost across the swap.** A write either took its dLSN before `J` was read (it may go to the old
-  replica, and the new one gets it by resync) or after (it goes to the new replica). The client publishes the new
-  member before it reads `J`, so no write falls between the two.
-- **No re-login.** The session and term are unchanged; late replies from the old replica are tagged with the slot's
-  old generation and ignored.
+- **IN is no evidence until it has caught up.** It votes on RAFT at once, but while pending it never counts as
+  lacking a slot, so an acknowledged write never gathers a majority of lackers. It also issues no verdicts and leads
+  no login.
+- **UBD never reads from IN before it holds the data** up to the swap point `J`. Writes above `J` reach it directly;
+  everything at or below `J` it pulls from the other BMs (snapshot plus fetches). UBD copies no data.
+- **No write is lost across the swap.** A write either took its dLSN before `J` was read (it may go to OUT, and IN
+  gets it by resync) or after (it goes to IN). The client publishes the new member before it reads `J`.
+- **No re-login.** The session and term are unchanged; late replies from OUT are tagged with the slot's old
+  generation and ignored.
+- **Accepted for v1: a single-copy window.** Between OUT's removal and IN catching up, a write that OUT and one other
+  member acknowledged is on that member alone. Closing it needs a HomeStore completion veto.
 
 ### Case 8: Snapshot interrupted
 
@@ -556,7 +574,7 @@ sequenceDiagram
 | Topic | Decision | Rejected |
 |---|---|---|
 | Login fence (C1) | Lifts only on a committed InternalLogin or LoginAborted, with a pre-sync before fencing (Cases 4–5) | A timeout release, which loses acknowledged writes when a login is slow; relying on the attach layer alone |
-| Snapshot path | nuraft's snapshot mechanism on the volume's RAFT group, with HomeBlocks' content through the listener callbacks, modeled on HomeObject (Cases 6–8, §4.9). RAFT-log compaction follows the journal cleanup floor; a member current on RAFT but behind on data is re-added as a learner (C2) | A CRAFT peer-plane snapshot stream (the earlier option b′): a second transport with new wire ops (§6) |
+| Snapshot path | nuraft's snapshot mechanism on the volume's RAFT group, with HomeBlocks' content through the listener callbacks, modeled on HomeObject (Cases 6–8, §4.9). RAFT-log compaction follows the journal cleanup floor; a member current on RAFT but behind on data is sent a snapshot on request (C2, open question 14) | A CRAFT peer-plane snapshot stream (the earlier option b′): a second transport with new wire ops (§6) |
 | Snapshot receive | Merge onto the existing B-tree; every batch replaces its whole LBA range | Open question 9 |
 | Failed writes | Error to the application, which (XFS) goes offline; the volume detaches and the slot is filled or marked Empty at the next login (Case 3) | UBD resending the write; a mid-session leader resolution round |
 | Who drives resync | The CRAFT BM side (leader BM); data moves BM to BM | UBD driving or carrying resync |
@@ -1125,7 +1143,17 @@ streamed the snapshot over the CRAFT peer plane instead; §6 says why that was d
 
 - **Compaction (the common case).** RAFT-log compaction follows the journal cleanup floor (§4.8), so a member that
   is past retention is also behind the compacted RAFT log, and nuraft sends it a snapshot. This covers returning
-  voters and joiners (S10's learners).
+  voters and joiners (Case 7).
+  - **It must follow the floor unconditionally:** the leader compacts through the newest Sync at or below the
+    group-wide reclaim point, whether or not the retention cap left a member behind. A joiner that replays the log
+    from CreateVolume otherwise fetches its history slot by slot, and every slot the journals already reclaimed
+    answers `reclaimed_below`. #243 compacts only past a member the cap left behind, so with the cap at 0 it never
+    compacts; the compaction-follows-reclaim fix (in progress) closes this.
+  - nuraft's `num_reserved_log_items` doesn't hold this back: the manual compaction (`trigger_snapshot_creation`
+    with a compact index) calls HomeStore's log-store compact directly. Only when it runs matters: keep the RAFT log
+    trimmed once the data journal has reclaimed anything, so a new member always gets a snapshot.
+  - A member that is only briefly behind still replays the log: its `commit_lsn` holds `all_committed_lsn`, which
+    holds the reclaim, which holds the compaction.
 - **A member current on RAFT but behind on data (C2).** It applied every RAFT entry, so compaction never makes
   nuraft send it a snapshot, while every fetch answers `reclaimed_below`. The member reports this in its probe
   replies; the leader then removes it from the group and adds it back as a **fresh** learner, which makes nuraft
@@ -1419,7 +1447,7 @@ N = 3, members A, B, C, leader A unless stated.
 | **Login leader crashes after fencing** | B and C remain fenced and reject both sessions. The new RAFT leader sees `fence_term > session_term` in its own state or its probes, commits `LoginAborted{term}`, and the old owner is re-admitted. Alternatively, the new client retries and the new leader runs a fresh login. | The owner is wedged only until a new leader is elected. If RAFT has no quorum, until it regains one (the accepted trade-off). |
 | **Leader change mid-round** | The old leader's proposal fails or never commits. Its probes carried the old RAFT term, so they are ignored. The new leader's next trigger runs a fresh round. | No partial verdict ever takes effect. Rounds are atomic at the entry. |
 | **C down for an hour (past retention)** | The RAFT log was compacted with the cleanup floor, so C is behind it and the leader's nuraft sends C a snapshot: control state and `W`, then every LBA region. C then fetches the writes above `W` from any member. The leader keeps C at priority 0 throughout. | Re-admitted when its `commit_lsn` certificate reaches the client's view. No promotion gate, because C is already a voter. |
-| **C online but its data path failed for hours** (current on RAFT) | Every RAFT entry was applied, but fetches kept failing until retention passed C, after which it gets `reclaimed_below` and says so in its probe replies. Compaction alone would never send C a snapshot, so the leader removes C and re-adds it as a learner (`replace_member`); nuraft then sends the snapshot as above, and C is promoted back once it passes the gate. | The C2 case: recovered, not stuck. C could not win an election meanwhile (priority 0). |
+| **C online but its data path failed for hours** (current on RAFT) | Every RAFT entry was applied, but fetches kept failing until retention passed C, after which it gets `reclaimed_below` and says so in its probe replies. Compaction alone would never send C a snapshot, so the leader has nuraft send C a snapshot (open question 14); C then installs it as above. | The C2 case: recovered, not stuck. C could not win an election meanwhile (priority 0). |
 | **The leader crashes mid-snapshot** | The new leader's nuraft sends C a snapshot of its own, with a new snapshot index. C sees the new index and starts over; every batch replaces its whole range, so what the old leader sent is overwritten. If C itself crashes instead, it resumes the same snapshot from its saved region cursor. | Correct, at the cost of a restart. |
 | **Client vanishes** | The watchdog round heals up to `F_seen`. After the lease A asks B and C; neither heard from the client within it, so `InternalLogout` commits, and the stand-in login converges everyone to `max(quorum.last_append)`. Once a lease, while a member is behind, A proposes that watermark again. | The volume is fully converged before the next attach, so the next login is cheap. |
 | **The client is cut off from A only** | A hears nothing for the lease and asks B and C. B heard from the client within the lease, so the session stays, and A asks again once B's word is a lease old. | A working client keeps its session. Its writes still reach a quorum (B and C). |
@@ -1525,7 +1553,7 @@ Run the suites under TSAN (`tsan.supp` exists). The catch-up task, the commit wo
 
 > **Status (2026-11-18).** Overlaps with work merged meanwhile: A's apply ordering landed as #211 (InternalLogin v2
 > truncation and `LoginAborted` are not on `dev/v6.x`); B overlaps #206; C overlaps #212. S8a and S8b are closed.
-> The snapshot work is SN1–SN4. For the status as of 2026-12-10 and the remaining work, see
+> The snapshot work is SN1–SN4. For the status as of 2026-12-11 and the remaining work, see
 > [resync-plan.md](resync-plan.md).
 
 Each PR is small and testable with the existing mock scaffold (`src/lib/craft/tests/`). Target: **≥ 80% line
@@ -1546,9 +1574,9 @@ coverage** for `src/lib/craft/` and for every function a PR adds or changes (the
 | **SN1. Snapshot context** | HomeBlocks | #221 (merged) | `CraftGroupListener` forwards the snapshot callbacks to `CraftReplDev`, and creates the volume from object `0 | 0` on a member that has none (bootstrap); `create_snapshot` / `last_snapshot` / `apply_snapshot` persist the context in a per-volume superblock | — |
 | **SN2. Snapshot donor** | HomeBlocks | #221 (merged) | Object id codec, sealed object header, the region iterator in `read_snapshot_obj` (metadata, checksum-verified region batches, trailer with `W_hi`, resend and resume), `free_user_snp_ctx`; on the first object 0 of a context: pin `RetainFrom{W, L}`, wait for every journal source (not snapshot recipients) to apply it, then validate the retained tail, otherwise clear it and regenerate the snapshot; clear the pin when no transfer of `L` is active and every member reached `W` | — |
 | **SN3. Snapshot receiver** | HomeBlocks | #221 (merged) | `write_snapshot_obj`: control-only install when `W` is below its own `commit_lsn` (uncertified tail dropped, reads gated); install barrier with drain and install epoch, range replace, resume on the same transfer identity only, resumable region cursor persisted after a checkpoint flush, completion (whole journal dropped, `journal_floor = W`, `commit_lsn = W`, `(W, S]` missing), IO gate while installing and a persisted read gate up to `G` after; control-state merge with fence reconciliation | — |
-| **SN4. Triggers** | HomeBlocks | compaction #243 (merged, off by default); C2 not started | RAFT-log compaction following the cleanup floor (`trigger_snapshot_creation`); the C2 re-add as a learner (with S10) | C2 |
+| **SN4. Triggers** | HomeBlocks | compaction #243, on by default since #247, but only past a member the cap left behind; the compaction-follows-reclaim fix in progress; C2 not started | RAFT-log compaction following the cleanup floor unconditionally (`trigger_snapshot_creation`); the C2 snapshot for a member current on RAFT (needs HomeStore, open question 14) | C2 |
 | **Detached operation** | HomeBlocks + craft_client | #230, #242, craft_client #11 (0.8.2), all merged | §4.10, Case 9: the client's `logout()` (#230); the lease, checked with the members through `client_quiet_ms` in the `get_rs_commit_lsn` reply; `InternalLogout` on expiry; the stand-in login (token 0); healing once a lease | — |
-| Later | HomeBlocks | tbd | Membership promotion gate (S10) | — |
+| **Case 7. Replace a member** | HomeBlocks + craft_client + block_mgr2 | #251, craft_client #15 (0.9.1), block_mgr2 #16, all merged | `replace_member` through HomeStore's, with rollback; the joiner rule (`first_target`, `SWAP_POINT`) in place of a promotion gate; the exposure in the snapshot (meta v3); OUT's endpoint dropped on completion | — |
 
 PR A should land after the S7/S9 owner agrees the entry formats (`InternalLogin` v2, `LoginAborted`), because
 their login code proposes them.
@@ -1599,7 +1627,7 @@ when CSI is most likely to be late.
 This **changes the wiki** (open question 6).
 
 **C2. "The RAFT log is the snapshot trigger" misses a member that is current on RAFT but behind on data.
-Decided: re-add it as a learner, see §4.9.** Each member has two independent positions: its **RAFT position** (how many of
+Decided: the leader has nuraft send it a snapshot, see §4.9; the HomeStore mechanism is open question 14.** Each member has two independent positions: its **RAFT position** (how many of
 the small control entries it has applied) and its **data position** (`commit_lsn`). In classic RAFT they are the
 same thing, because the data is the log. CRAFT moves the data out of the log, so they diverge. Applying
 `SyncRSCommitLSN(N)` takes a microsecond, while fetching the data up to `N` can take a long time or keep failing:
@@ -1611,8 +1639,9 @@ itself first.
 
 **Resolution.** Snapshots go through nuraft (§4.9), and compaction follows the cleanup floor, which covers every
 member that is behind on RAFT. For the member that is current on RAFT but past retention on data, the trigger is
-data-side: it reports `reclaimed_below` in its probe replies, and the leader removes it and re-adds it as a learner
-through HomeStore's `replace_member`, which makes nuraft send it a snapshot. A data-behind or snapshot-receiving
+data-side: it reports `reclaimed_below` in its probe replies, and the leader makes nuraft send it a snapshot. How is
+open question 14: `replace_member(C, C)` keeps C's RAFT position, so it needs a re-add as a fresh learner or a
+HomeStore call that snapshots one peer. A data-behind or snapshot-receiving
 member gets nuraft priority 0, so it cannot become leader. Options considered: a CRAFT peer-plane snapshot stream
 (the earlier option b′), forcing a nuraft snapshot through the follower's `receiving_snapshot` flag or a
 leader-side fork API, and never letting retention pass a live member (§6).
