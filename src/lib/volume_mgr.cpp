@@ -1726,10 +1726,15 @@ sisl::async::task< void > HomeBlocksImpl::settle_craft_joiner(shared< CraftReplD
                                                               [[maybe_unused]] shared< OutstandingRef > ref,
                                                               uint32_t timeout_ms) {
     vol_io_guard const guard{vol};
+    // Checked once counted, as a hand-off is: shutdown sets its flag before it waits for the count, and the sweep can
+    // run after that wait (it stays armed through stop_craft_devices()), so either shutdown waits for this poll or
+    // this sees the flag. A volume whose removal started meanwhile, seen once its guard is held, settles nothing.
+    if (is_shutting_down() || vol->is_destroying()) co_return;
     co_await dev->settle_joiner_without_session(timeout_ms);
 }
 
 void HomeBlocksImpl::settle_craft_joiners() {
+    if (is_shutting_down()) return;
     for (auto const& vol : craft_volumes()) {
         if (vol->is_destroying()) continue;
         auto dev = vol->craft_dev_ref();
