@@ -2357,6 +2357,8 @@ TEST_F(CraftPreResolutionTest, ASettledJoinerAnswersOnlyTheNextLoginsPoll) {
     fetcher_.poll_replies = {poll_reply(1, 5, 4), poll_reply(2, 5, 4)};
     dev_->seed_commit_lsn(4);
     ASSERT_FALSE(settle_leaves_pending());
+    // Still a joiner: above its commit_lsn its lack is no evidence, as it may have missed a login since.
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({5})));
 
     auto const past = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/7, /*is_login=*/true));
     ASSERT_FALSE(past) << "a login at 6 may have come in between";
