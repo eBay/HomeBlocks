@@ -422,8 +422,8 @@ public:
     // to it.
     //  - OK: done; `out` has left and `in` is a voting member.
     //  - std::errc::operation_in_progress: started, or still running; ask again.
-    //  - homestore::ReplServiceError::NOT_LEADER: this member couldn't take the group's leadership; ask another one.
-    //  - homestore::ReplServiceError::QUORUM_NOT_MET: too few members other than `out` and `in` are up to start it.
+    //  - craft::craft_error::NOT_LEADER: this member couldn't take the group's leadership; ask another one.
+    //  - craft::craft_error::NO_QUORUM: too few members other than `out` and `in` are up to start it.
     //  - std::errc::device_or_resource_busy: another move of this partition is running.
     //  - std::errc::invalid_argument: `out` isn't a member, `out` == `in`, or this member is `out`.
     //  - volume_error::UNKNOWN_VOLUME: this node holds no member of the partition.
