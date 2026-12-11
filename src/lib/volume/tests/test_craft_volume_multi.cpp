@@ -2320,12 +2320,19 @@ TEST_F(CraftVolumeMultiTest, AMemberBehindTheCompactionGetsTheExposureFromTheSna
         EXPECT_EQ(hb()->get_exposure(id), s);
     }
     ASSERT_TRUE(sync());
-    // Deleted, so the tests after this one have its chunks.
+    // Deleted, so the tests after this one have its chunks. Member 2 has just restarted: the delete may commit and its
+    // peers leave the group before it is back in it, and a member that missed the delete keeps its copy until purged
+    // (AMemberThatMissedTheDeletePurgesItsCopy).
     if (me() == 0) {
         auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
         ASSERT_TRUE(deleted) << deleted.error().message();
     }
-    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    if (me() != 2) { EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; })); }
+    ASSERT_TRUE(sync());
+    if (me() == 2 && (hb()->get_volume(id) || group(id) != nullptr)) {
+        (void)homeblocks::detail::sync_get(hb()->purge_volume(id)); // gone meanwhile, if the delete came after all
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
     ASSERT_TRUE(sync());
 }
 
