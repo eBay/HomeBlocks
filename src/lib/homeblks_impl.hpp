@@ -416,9 +416,9 @@ public:
     // CRAFT, every second from the sweep: a pending joiner of a partition with no session settles if it can
     // (CraftReplDev::settle_joiner_without_session()).
     void settle_craft_joiners();
-    // CRAFT, a move that couldn't add its new member: the task cleaned, `out` a voter again and `in` removed, each best
-    // effort (replace_member()).
-    sisl::async::task< void > rollback_replace(volume_id_t id, std::string task_id, homestore::replica_member_info out,
+    // CRAFT, a move that couldn't add its new member: the task cleaned, then `out` a voter again, each best effort
+    // (replace_member()). False if `in` is a member after all, which leaves the move to complete forward.
+    sisl::async::task< bool > rollback_replace(volume_id_t id, std::string task_id, homestore::replica_member_info out,
                                                homestore::replica_member_info in);
     void notify_craft_volume_created(volume_handle const& vol);
     bool is_craft_destroyed(volume_id_t const& id);

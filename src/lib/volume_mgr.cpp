@@ -1631,7 +1631,8 @@ homestore::replica_member_info member_info(peer_id_t const& id) {
 //      `in`'s configuration before `in` caught up, and removing `out` then would leave a lagging voter.
 // A removal that failed is retried by HomeStore's own check, which also clears the task once `out` is gone; a replica
 // left on an `out` unreachable when removed is the BM's stale-volume cleanup. Starting or re-adding `in` that fails
-// rolls the move back (rollback_replace()), so a bad `in` doesn't leave `out` a learner and the group on two voters.
+// rolls the move back (rollback_replace()), so a bad `in` doesn't leave `out` a learner and the group on two voters;
+// one whose `in` joined anyway goes on forward.
 // `in` gets its replica from a snapshot or the log, as a joiner (CraftReplDev::pending_joiner()).
 namespace {
 // HomeStore's own laggy_threshold default: a member this close to the leader's log has caught up.
@@ -1729,28 +1730,34 @@ void HomeBlocksImpl::settle_craft_joiners() {
     }
 }
 
-sisl::async::task< void > HomeBlocksImpl::rollback_replace(volume_id_t id, std::string task_id,
+sisl::async::task< bool > HomeBlocksImpl::rollback_replace(volume_id_t id, std::string task_id,
                                                            homestore::replica_member_info out,
                                                            homestore::replica_member_info in) {
     auto& svc = homestore::hs()->repl_service();
     auto const vol_str = boost::uuids::to_string(id);
-    // Each best effort, logged: nuraft runs one configuration change at a time, so they need no coordination. The task
-    // first, so HomeStore's check can't complete the move under the rollback (removing `out` with `in` removed after).
-    // Then `in` removed while `out` is still a learner, and `out` a voter last: whichever step fails, or a stop between
-    // them, leaves a state a resend recognizes and finishes (replace_member(): `out` a learner, `in` a member and no
-    // task is this rollback unfinished; `out` a learner without `in` starts the move afresh).
+    // It never removes a member: `in`'s removal could run as HomeStore's check completes the move (it removes `out`
+    // on its own thread once `in` is a member, and the task a clean finds gone may be one it cleared just so), or
+    // remove a member the move never added. `in` a member already (its add failed late, or timed out and committed):
+    // no rollback, HomeStore's check completes the move, and the resend sees it.
+    auto const rd = svc.get_repl_dev(id);
+    if (!rd) co_return true; // nothing left to roll back
+    if (auto const members = (*rd)->get_replication_quorum(); std::ranges::find(members, in.id) != members.end()) {
+        LOGW("vol={}: not rolling the move back: {} joined anyway", vol_str, boost::uuids::to_string(in.id));
+        co_return false;
+    }
+    // The task first, so HomeStore's check can't complete the move once `in` joins late; failed, nothing changed.
     if (auto const r = co_await svc.clean_replace_member_task(id, task_id, 0); !r) {
         LOGW("vol={}: rolling a move back: cleaning task {} failed: {}", vol_str, task_id, r.error().message());
+        co_return true;
     }
-    if (auto const r = co_await svc.remove_member(id, in.id, 0); !r) {
-        LOGW("vol={}: rolling a move back: removing {} failed: {}", vol_str, boost::uuids::to_string(in.id),
-             r.error().message());
-        co_return; // `out` stays a learner, so a resend sees this rollback unfinished
-    }
+    // Then `out` a voter again. Failed, or a stop before it: a resend finds `out` a learner with no task, and makes it
+    // a voter (replace_member()). An `in` whose add commits after all makes a fourth voter, or, its add committed
+    // before the clean, lets HomeStore's check complete the move: no member lost either way.
     if (auto const r = co_await svc.flip_learner_flag(id, out, false /* a voter again */, 0); !r) {
         LOGW("vol={}: rolling a move back: making {} a voter again failed: {}", vol_str,
              boost::uuids::to_string(out.id), r.error().message());
     }
+    co_return true;
 }
 
 async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) {
@@ -1810,13 +1817,15 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         break;
     case homestore::ReplaceMemberStatus::TASK_NOT_FOUND:
     case homestore::ReplaceMemberStatus::UNKNOWN:
-        // A rollback that stopped short (rollback_replace()): its task cleaned, `in` still a member, `out` still the
-        // learner HomeStore made it. Only a move makes `out` a learner, so this is this move's: finished now, and the
-        // caller's resend starts the move again.
-        if (has(out) && has(in) && !can_vote(out)) {
-            LOGW("vol={}: replace_member out={} in={}: a rollback of this move didn't finish: finishing it", vol_str,
-                 out_str, in_str);
-            co_await rollback_replace(id, task_id, out_info, in_info);
+        // A rollback that stopped short (rollback_replace()): its task cleaned, `out` still the learner HomeStore
+        // made it. Only a move makes `out` a learner, though not necessarily one to this `in`: only `out` is touched,
+        // made a voter again, which is right whichever move it was, and the resend goes on from there.
+        if (has(out) && !can_vote(out)) {
+            LOGW("vol={}: replace_member out={} in={}: {} is a learner with no move running: a voter again", vol_str,
+                 out_str, in_str, out_str);
+            if (auto const r = co_await svc.flip_learner_flag(id, out_info, false /* a voter again */, 0); !r) {
+                LOGW("vol={}: making {} a voter again failed: {}", vol_str, out_str, r.error().message());
+            }
             co_return retry_later();
         }
         // No move of this partition running: a new one needs `out` a member and `in` not one. HomeStore accepts an
@@ -1848,7 +1857,9 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
             if (fresh && started.error() == homestore::ReplServiceError::REPLACE_MEMBER_TASK_MISMATCH) {
                 co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
             }
-            co_await rollback_replace(id, task_id, out_info, in_info);
+            if (!co_await rollback_replace(id, task_id, out_info, in_info)) {
+                co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+            }
             co_return retry_later();
         }
         // In the configuration now; caught up on the log some time later.

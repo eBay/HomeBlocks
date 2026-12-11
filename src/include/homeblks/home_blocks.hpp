@@ -429,7 +429,8 @@ public:
     //  - craft::craft_error::NO_QUORUM: too few members other than `out` and `in` are up to start the move (answered
     //    only before anything changed).
     //  - craft::craft_error::INTERNAL: a step failed (HomeStore couldn't add `in`, say); a move that couldn't add `in`
-    //    is rolled back as far as it can be. Ask again.
+    //    is rolled back as far as it can be (`out` a voter again; no member is removed). Ask again. One whose `in`
+    //    joined despite the failure answers operation_in_progress instead, and goes on.
     //  - std::errc::device_or_resource_busy: another move of this partition is running.
     //  - std::errc::invalid_argument: `out` isn't a member, `in` already is, `out` == `in`, or this member is `out`.
     //  - volume_error::UNKNOWN_VOLUME: this node holds no member of the partition.
