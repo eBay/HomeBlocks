@@ -3519,8 +3519,12 @@ async_status CraftReplDev::swap_point(craft::client_hdr hdr, int64_t j) {
     bool save = false;
     {
         std::lock_guard lock{state_mu_};
-        if (hdr.term != state_.term || logged_out_at_locked(hdr.term)) {
-            LOGW("swap_point rejected: stale term want={} got={}", state_.term, hdr.term);
+        // The fences a write checks: a committed login waiting to apply, or a login poll replacing the session. A fenced
+        // session's J is no longer the client's word: its next session tells it again (craft_client carries J across a
+        // re-login).
+        if (!session_current_locked(hdr.term) || logged_out_at_locked(hdr.term) || write_quiesced_locked(hdr.term)) {
+            LOGW("swap_point rejected: session {} not current or fenced (term {}, login fence {}, poll fence {})",
+                 hdr.term, state_.term, login_fence_term_, fence_term_);
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
         }
         note_client_contact();
@@ -7541,12 +7545,16 @@ bool CraftReplDev::pending_joiner() {
     return false;
 }
 
-// The session term when no client is in session here (none, one logged out, or the leader's stand-in, which has no
-// client to swap this member in), and no login is on its way (its fence above the session) to start one.
+// The session term when no client can write here: none ever (term 0: a login's term is never 0, so no write carries
+// it), or the leader's stand-in's, whose login fenced the last client's term on every member that took it. Not a
+// session merely logged out: its term is unchanged, so a member that hasn't applied the logout yet still takes the
+// old client's writes; the leader stands in for it a lease later (check_lease()). And no login on its way (its fence
+// above the session) to start one.
 std::optional< uint64_t > CraftReplDev::clientless_term_locked() const {
     auto const term = state_.term;
-    if (login_fence_term_ > term) return std::nullopt;
-    if (term == 0 || logged_out_at_locked(term) || state_.client_token == k_stand_in_token) return term;
+    if (login_fence_term_ > term || fence_term_ > term) return std::nullopt;
+    if (term == 0) return term;
+    if (state_.client_token == k_stand_in_token && !logged_out_at_locked(term)) return term;
     return std::nullopt;
 }
 

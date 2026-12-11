@@ -2571,10 +2571,19 @@ TEST_F(CraftRaftEntriesTest, QueuedLoginFencesOldSessionWritesAtCommit) {
     auto new_session = write_at(/*term=*/5, /*dlsn=*/6); // not admitted until the login applies
     ASSERT_FALSE(new_session.has_value());
     EXPECT_EQ(new_session.error(), stale);
+    // The old session's swap point is fenced as its writes are (Case 7): its J is no longer the client's word.
+    auto const swap_at = [this](uint64_t term) {
+        return homeblocks::detail::sync_get(
+            dev_->swap_point(craft::client_hdr{.term = term, .commit_lsn = -1, .all_committed_lsn = -1}, /*j=*/3));
+    };
+    auto old_swap = swap_at(/*term=*/0);
+    ASSERT_FALSE(old_swap.has_value());
+    EXPECT_EQ(old_swap.error(), stale);
 
     held.reset();
 
     EXPECT_TRUE(write_at(/*term=*/5, /*dlsn=*/6).has_value());
+    EXPECT_TRUE(swap_at(/*term=*/5).has_value());
 }
 
 // An old-session write already in flight when the login commits isn't acked either: its post-flight check sees the

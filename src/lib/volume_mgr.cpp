@@ -1074,7 +1074,6 @@ result< volume_handle > HomeBlocksImpl::form_craft_volume(volume_info info) {
 // stays. Returns whether its DeleteVolume may delete the group without having applied here yet: accepted by the leader
 // (forwarded), or still able to commit.
 bool HomeBlocksImpl::remove_craft_group(volume_id_t const& id) {
-    not_a_departure(id); // a create rolled back: the partition never held data here
     auto const group = homestore::hs()->repl_service().get_repl_dev(id);
     if (!group || is_going_away(**group)) { return false; } // gone, or already on its way out
     // Bounded by the create's deadline as well, so never without one: the create waits for its rollback, also without a
