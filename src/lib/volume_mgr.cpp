@@ -1206,9 +1206,7 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
             LOGI("vol={} lsn={}: failing the local create, for a test", vol_str, lsn);
             st = std::unexpected(volume_error::INTERNAL_ERROR);
         } else {
-            st = create_craft_volume_local(std::move(*entry), joiner ? std::function< void(CraftReplDev&) >{[](
-                                                                           CraftReplDev& dev) { (void)dev.mark_joiner(); }}
-                                                                     : nullptr);
+            st = create_craft_volume_local(std::move(*entry), {}, joiner);
         }
         if (st) {
             if (auto const vol = get_volume(id)) { notify_craft_volume_created(*vol); }
@@ -1284,10 +1282,8 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
     // receiver's begin_snapshot_install() saves it.
     // Empty, behind its barrier until the install, and a joiner (CraftReplDev::pending_joiner()): it holds nothing it
     // was sent by the client.
-    auto st = create_craft_volume_local(std::move(info), [](CraftReplDev& dev) {
-        dev.hold_new_replica_for_install();
-        (void)dev.mark_joiner();
-    });
+    auto st = create_craft_volume_local(
+        std::move(info), [](CraftReplDev& dev) { dev.hold_new_replica_for_install(); }, true /* joiner */);
     {
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.erase(creating_vols_.find(id));
@@ -1335,7 +1331,8 @@ shared< void > HomeBlocksImpl::hold_off_shutdown() {
 }
 
 status HomeBlocksImpl::create_craft_volume_local(volume_info&& info,
-                                                 std::function< void(CraftReplDev&) > const& before_serving) {
+                                                 std::function< void(CraftReplDev&) > const& before_serving,
+                                                 bool joiner) {
     auto const id_str = boost::uuids::to_string(info.id);
 #ifdef _PRERELEASE
     if (iomgr_flip::instance()->test_flip("craft_create_volume_apply_error")) {
@@ -1373,7 +1370,7 @@ status HomeBlocksImpl::create_craft_volume_local(volume_info&& info,
     auto const ordinal = info.ordinal;
     auto vol = volume::make_craft_volume(std::move(info), volume_chunk_selector_, index_chunk_selector_,
                                          dynamic_chunk_allocation(), orphan_idx ? orphan_idx->first : nullptr,
-                                         our_uuid(), before_serving);
+                                         our_uuid(), before_serving, joiner);
     if (!vol) {
         if (orphan_idx) {
             // The table stays behind, holding its ordinal, for the next create of this volume to take over.

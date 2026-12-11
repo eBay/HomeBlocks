@@ -2277,6 +2277,36 @@ TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoPeerFetch) {
     EXPECT_FALSE(ranged);
 }
 
+// A pending joiner answers no login poll, its own as a leader included: with the member holding an acked slot down,
+// its last_append_lsn could set the login's watermark below that slot, and the login would truncate it. Other polls
+// (a Sync's target, the lease) it answers.
+TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoLoginPoll) {
+    with_store();
+    dev_->seed_lsns(3, {});
+    ASSERT_TRUE(dev_->mark_joiner());
+    auto login = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/true));
+    ASSERT_FALSE(login);
+    EXPECT_EQ(login.error(), make_error_condition(volume_error::OFFLINE)) << "as a non-responder";
+    EXPECT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/false)));
+
+    // Caught up past the client's first write here, it answers login polls again.
+    ASSERT_TRUE(client_write(*dev_, 5));
+    dev_->seed_commit_lsn(4);
+    EXPECT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/true)));
+}
+
+// The client's write of a slot the joiner's catch-up already fetched still marks where the client's writes here begin:
+// it is idempotent, and records first_target all the same, so the joiner isn't left pending for want of a new write.
+TEST_F(CraftPreResolutionTest, AJoinersFirstTargetComesFromAnIdempotentWriteToo) {
+    with_store();
+    ASSERT_TRUE(dev_->mark_joiner());
+    dev_->seed_commit_lsn(5); // catch-up fetched slots 0..5
+    EXPECT_TRUE(dev_->pending_joiner()) << "the client hasn't written here yet";
+    ASSERT_TRUE(client_write(*dev_, 3)) << "already held: idempotent";
+    EXPECT_EQ(dev_->first_target(), 3);
+    EXPECT_FALSE(dev_->pending_joiner()) << "it holds every slot below it";
+}
+
 // Leading while pending (it hands leadership off, but may lead meanwhile), it counts itself among no lackers: self
 // and one responder lacking 3 would otherwise be a quorum of 3, and void a slot acked by the member it replaced.
 TEST_F(CraftPreResolutionTest, APendingJoinerLeaderIssuesNoFreshEmpty) {

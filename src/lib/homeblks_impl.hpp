@@ -550,8 +550,10 @@ private:
     // CRAFT: creates this member's replica of a volume a committed CreateVolume entry defines.
     // before_serving runs on the new replica's device before anything can reach it, peers included (see
     // create_craft_volume_from_snapshot()).
+    // `joiner`: the replica joins its group empty (a snapshot made it, or a CreateVolume that doesn't list this node).
     status create_craft_volume_local(volume_info&& info,
-                                     std::function< void(CraftReplDev&) > const& before_serving = {});
+                                     std::function< void(CraftReplDev&) > const& before_serving = {},
+                                     bool joiner = false);
 
     // CRAFT create_volume on the member that receives it. form_craft_volume blocks (group formation, then the wait
     // for CreateVolume), so it runs on a thread of its own, never on a reactor.

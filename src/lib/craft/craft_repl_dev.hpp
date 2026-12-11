@@ -647,6 +647,10 @@ unique< CraftStateStore > make_homestore_state_store(volume_id_t vol_id, homesto
 // Marks a partition's state record faulted as CraftStateStore::mark_faulted() does, keeping its image if it has one, or
 // writes a header alone: for a partition whose device never came, so has no store.
 void mark_craft_state_faulted(volume_id_t vol_id, homestore::superblk< craft_state_sb_t >& sb);
+// Writes `s` as a new partition's first state record, before its device exists: a joiner's mark
+// (CraftDurableState::joiner), durable before the volume's superblock is, so a restart never finds the volume without
+// it. A record left without its volume (a crash between the two) is removed at boot.
+void seed_craft_state(volume_id_t vol_id, homestore::superblk< craft_state_sb_t >& sb, CraftDurableState const& s);
 
 // ─── CraftReplDev ─────────────────────────────────────────────────────────────
 //

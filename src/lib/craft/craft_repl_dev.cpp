@@ -990,6 +990,14 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
         LOGE("get_rs_commit_lsn rejected: partition permanently faulted");
         co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
     }
+    // A pending joiner's last_append_lsn says nothing of the slots below the client's swap to it: counted toward a
+    // login's quorum, with the member that holds an acked slot down, it could set the watermark below that slot, and
+    // the login would truncate it. It answers no login poll, as a non-responder; its own, as a leader, included, so it
+    // leads no login either (it hands leadership off).
+    if (is_login && pending_joiner()) {
+        LOGD("login poll rejected: a joiner still catching up to the client's first write here");
+        co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    }
     RsCommitLsnReply reply;
     bool raised = false;
     {
@@ -2201,6 +2209,11 @@ async_result< craft::lsn_pair > CraftReplDev::write(craft::client_hdr hdr, int64
             if (unvoided_unsaved_.contains(dlsn)) {
                 LOGW("write not acked: dlsn={} is written, but not durably out of the install-voided set", dlsn);
                 co_return std::unexpected(make_error_condition(std::errc::operation_in_progress));
+            }
+            // A joiner's catch-up may have fetched the slot before the client's own write of it came: that write
+            // still says the client sends here from this slot on (first_target, below).
+            if (durable_.joiner && (durable_.first_target < 0 || dlsn < durable_.first_target)) {
+                durable_.first_target = dlsn;
             }
             LOGT("write idempotent: dlsn={} already written", dlsn);
             co_return craft::lsn_pair{state_.commit_lsn, state_.last_append_lsn};
@@ -5801,6 +5814,15 @@ unique< CraftStateStore > make_homestore_state_store(volume_id_t vol_id, homesto
 }
 
 // Keeps the image when the record has one, for whoever looks at it later.
+void seed_craft_state(volume_id_t vol_id, homestore::superblk< craft_state_sb_t >& sb, CraftDurableState const& s) {
+    auto const image = encode_durable_state(s);
+    sb.create(static_cast< uint32_t >(sizeof(craft_state_sb_t) + image.size()));
+    sb->vol_id = vol_id;
+    sb->image_len = static_cast< uint32_t >(image.size());
+    std::memcpy(sb.raw_buf()->bytes() + sizeof(craft_state_sb_t), image.data(), image.size());
+    sb.write();
+}
+
 void mark_craft_state_faulted(volume_id_t vol_id, homestore::superblk< craft_state_sb_t >& sb) {
     if (!valid_state_record(vol_id, sb)) {
         sb.create(static_cast< uint32_t >(sizeof(craft_state_sb_t)));

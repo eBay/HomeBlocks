@@ -3038,6 +3038,25 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
     EXPECT_TRUE(dev_->is_empty_slot(6));
 }
 
+// A joiner's mark survives a restart (Case 7): the record it was seeded with, before the volume's superblock, restores
+// it, and so does a later image. It ends as it would have: once commit_lsn reaches the client's first write here, less
+// one.
+TEST_F(CraftRaftEntriesTest, AJoinersMarkSurvivesARestart) {
+    restart(CraftDurableState{.joiner = 1}, {});
+    EXPECT_TRUE(dev_->pending_joiner()) << "the seeded record: the client hasn't written here yet";
+    EXPECT_EQ(dev_->first_target(), -1);
+
+    restart(CraftDurableState{.durable_commit_lsn = 3, .joiner = 1, .first_target = 5}, {});
+    EXPECT_TRUE(dev_->pending_joiner()) << "slot 4 is still to fetch";
+    EXPECT_EQ(dev_->first_target(), 5);
+
+    restart(CraftDurableState{.durable_commit_lsn = 4, .joiner = 1, .first_target = 5}, {});
+    EXPECT_FALSE(dev_->pending_joiner()) << "every slot below the client's first write here";
+
+    restart(std::nullopt, {});
+    EXPECT_FALSE(dev_->pending_joiner()) << "no record: an original member's new partition";
+}
+
 // ── codec ──
 
 // v10 carries the joiner flag and its first target, v9 the superseded blocks held with no record naming them, v8 where
@@ -3089,9 +3108,9 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     constexpr size_t k_v5_header = k_v4_header + sizeof(uint64_t);
     // the install fields, and the voided dLSNs' and the pins' counts
     constexpr size_t k_v6_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t);
-    constexpr size_t k_v7_header = k_v6_header + sizeof(uint64_t);                  // the RAFT term
-    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);                   // where superseded blocks started being held
-    constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t);                  // the held blocks' count
+    constexpr size_t k_v7_header = k_v6_header + sizeof(uint64_t); // the RAFT term
+    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);  // where superseded blocks started being held
+    constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t); // the held blocks' count
     constexpr size_t k_v10_header = k_v9_header + sizeof(uint8_t) + sizeof(int64_t); // the joiner and its first target
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
     auto const older = [&cur](size_t header, uint32_t version) {
@@ -4750,8 +4769,8 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
 
     constexpr size_t k_v5_header = 8 + 4 * 4 + 5 * 8 + 3 * sizeof(uint64_t);
     constexpr size_t k_v7_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t) + sizeof(uint64_t);
-    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);  // hold_superseded_from
-    constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t); // the held blocks' count
+    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);                    // hold_superseded_from
+    constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t);                   // the held blocks' count
     constexpr size_t k_v10_header = k_v9_header + sizeof(uint8_t) + sizeof(int64_t); // the joiner and its first target
     constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
     std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);

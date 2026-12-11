@@ -2336,7 +2336,9 @@ TEST_F(CraftVolumeMultiTest, AMemberBehindTheCompactionGetsTheExposureFromTheSna
         auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
         ASSERT_TRUE(deleted) << deleted.error().message();
     }
-    if (me() != 2) { EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; })); }
+    if (me() != 2) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
     ASSERT_TRUE(sync());
     if (me() == 2 && (hb()->get_volume(id) || group(id) != nullptr)) {
         (void)homeblocks::detail::sync_get(hb()->purge_volume(id)); // gone meanwhile, if the delete came after all
