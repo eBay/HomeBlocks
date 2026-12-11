@@ -99,8 +99,9 @@ void HomeBlocksImpl::on_vol_meta_blk_found(sisl::byte_view const& buf, void* coo
         // on_destroy never ran, so its departure isn't recorded yet: a later move back must find this member a joiner,
         // not an original one its old CreateVolume lists. A delete can't be told from a move away here (what marks
         // it, craft_not_departed_, isn't kept): recorded too, which costs a recreate under the same id only a joiner's
-        // wait, settled at once on a fresh group.
-        note_craft_group_left_here(id);
+        // wait, settled at once on a fresh group. Written once the volumes are read (write_staged_craft_left()):
+        // HomeStore holds its meta lock through this callback, and the write takes it again.
+        note_craft_group_left_here(id, false /* staged */);
         start_volume_removal(id);
     } else if (vol_ptr->is_craft()) {
         // Only now that its index table is installed: the CraftReplDev made once the journal replays keeps it. A CRAFT
@@ -1673,12 +1674,22 @@ void HomeBlocksImpl::not_a_departure(volume_id_t const& group_id) {
     craft_not_departed_.insert(group_id);
 }
 
-void HomeBlocksImpl::note_craft_group_left_here(volume_id_t const& group_id) {
+void HomeBlocksImpl::note_craft_group_left_here(volume_id_t const& group_id, bool write) {
     std::lock_guard lk{craft_left_mu_};
     // A delete, or a create rolled back, removes the partition rather than moving it away: nothing to rejoin.
     if (craft_not_departed_.erase(group_id) > 0) return;
     ++craft_left_gen_[group_id]; // a new departure, even of a group recorded already
     if (!craft_left_.insert(group_id).second) return;
+    if (!write) {
+        craft_left_staged_ = true;
+        return;
+    }
+    write_craft_left_locked();
+}
+
+void HomeBlocksImpl::write_staged_craft_left() {
+    std::lock_guard lk{craft_left_mu_};
+    if (!std::exchange(craft_left_staged_, false)) return;
     write_craft_left_locked();
 }
 
