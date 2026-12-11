@@ -3536,8 +3536,8 @@ async_status CraftReplDev::swap_point(craft::client_hdr hdr, int64_t j) {
     {
         std::lock_guard lock{state_mu_};
         // The fences a write checks: a committed login waiting to apply, or a login poll replacing the session. A
-        // fenced session's J is no longer the client's word: its next session tells it again (craft_client carries J
-        // across a re-login).
+        // fenced session's J is no longer the client's word: its next session tells every member that login's L as
+        // its swap point (craft_client 0.9.1).
         if (!session_current_locked(hdr.term) || logged_out_at_locked(hdr.term) || write_quiesced_locked(hdr.term)) {
             LOGW("swap_point rejected: session {} not current or fenced (term {}, login fence {}, poll fence {})",
                  hdr.term, state_.term, login_fence_term_, fence_term_);
