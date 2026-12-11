@@ -2425,6 +2425,11 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
     // The move, asked of member 1 until it answers OK. Its first answer is that it started: member 1 takes leadership
     // from member 0 to start it, and HomeStore completes it once member 3 has caught up on the RAFT log.
     if (me() == 1) {
+        // A member already in the group can't take another's place: HomeStore would accept it and leave two members.
+        auto const existing = homeblocks::detail::sync_get(hb()->replace_member(id, out, member_id(2)));
+        ASSERT_FALSE(existing);
+        EXPECT_EQ(existing.error(), std::errc::invalid_argument);
+        EXPECT_EQ(group(id)->get_replication_quorum().size(), 3u) << "nothing changed";
         bool started = false;
         auto const asked = wait_until([&] {
             auto const st = homeblocks::detail::sync_get(hb()->replace_member(id, out, in));

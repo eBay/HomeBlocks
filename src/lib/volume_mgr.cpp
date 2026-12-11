@@ -1629,16 +1629,10 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     }
     auto const rd = homestore::hs()->repl_service().get_repl_dev(id);
     if (!rd || is_going_away(**rd)) { co_return std::unexpected(make_error_condition(volume_error::UNKNOWN_VOLUME)); }
-    auto const members = (*rd)->get_replication_quorum();
-    auto const has = [&members](peer_id_t const& m) { return std::ranges::find(members, m) != members.end(); };
-    // A move already done answers OK on any member, leader or not: a resend after the reply was lost.
-    if (!has(out) && has(in)) { co_return ok(); }
-    if (!has(out)) {
-        LOGW("vol={}: replace_member out={}: not a member", vol_str, boost::uuids::to_string(out));
-        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
-    }
     // Only the leader starts or reports a move, and HomeStore doesn't forward: this member takes leadership, as the
-    // caller may ask any member (the leader may even be `out`).
+    // caller may ask any member (the leader may even be `out`). A move already done is reported by the leader too: a
+    // follower seeing `out` gone and `in` present can't tell a completed move from one whose COMPLETE hasn't committed
+    // (HomeStore removes `out` first), and only the latter still has `out`'s endpoint and the task to finish.
     if (!(*rd)->is_leader()) {
         if (auto const led = co_await (*rd)->become_leader(); !led || !(*rd)->is_leader()) {
             LOGW("vol={}: replace_member: this member couldn't take leadership: {}", vol_str,
@@ -1646,6 +1640,8 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
             co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
         }
     }
+    auto const members = (*rd)->get_replication_quorum(); // the leader's: learners included
+    auto const has = [&members](peer_id_t const& m) { return std::ranges::find(members, m) != members.end(); };
     // One task per move, the same however often the caller resends it: a name-based uuid of (out, in), as HomeStore
     // keeps at most 64 characters of a task id (an id it cut would never match its resend).
     std::string task_id = boost::uuids::to_string(
@@ -1654,10 +1650,15 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     auto const in_info = member_info(in);
     auto& svc = homestore::hs()->repl_service();
     switch (svc.get_replace_member_status(id, task_id, out_info, in_info, {})) {
-    case homestore::ReplaceMemberStatus::COMPLETED:
+    case homestore::ReplaceMemberStatus::COMPLETED: // `out` gone, `in` a member, and no task left
         co_return ok();
     case homestore::ReplaceMemberStatus::IN_PROGRESS:
-        co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+        // START committed, but adding `in` failed or leadership moved before it: HomeStore's timer completes a move
+        // only once `in` is a member, and waits for the caller to start it again (idempotent for the same task).
+        if (has(in)) { co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress)); }
+        LOGW("vol={}: replace_member out={} in={}: the move started but {} isn't a member: adding it again", vol_str,
+             boost::uuids::to_string(out), boost::uuids::to_string(in), boost::uuids::to_string(in));
+        break;
     case homestore::ReplaceMemberStatus::TASK_ID_MISMATCH:
         LOGW("vol={}: replace_member out={} in={}: another move of this partition is running", vol_str,
              boost::uuids::to_string(out), boost::uuids::to_string(in));
@@ -1666,6 +1667,13 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
     case homestore::ReplaceMemberStatus::TASK_NOT_FOUND:
     case homestore::ReplaceMemberStatus::UNKNOWN:
+        // No move of this partition running: a new one needs `out` a member and `in` not one. HomeStore accepts an
+        // `in` already in the group, which would shrink it by one.
+        if (!has(out) || has(in)) {
+            LOGW("vol={}: replace_member out={} in={}: {}", vol_str, boost::uuids::to_string(out),
+                 boost::uuids::to_string(in), !has(out) ? "out isn't a member" : "in is a member already");
+            co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+        }
         break;
     }
     LOGI("vol={}: replacing member {} with {} (task {})", vol_str, boost::uuids::to_string(out),
