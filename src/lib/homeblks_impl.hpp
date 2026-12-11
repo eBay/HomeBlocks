@@ -77,7 +77,7 @@ static_assert(offsetof(craft_snapshot_sb_t, meta_len) ==
               "version 2 only appends meta_len to version 1's header");
 inline const std::string craft_snapshot_meta_name{"CraftSnapshot"};
 
-// This node's metrics; each volume has its own (VolumeMetrics).
+// This node's metrics; each volume has its own (VolumeMetrics, and a CRAFT volume CraftVolumeMetrics too).
 class HomeBlocksMetrics : public sisl::MetricsGroup {
 public:
     HomeBlocksMetrics() : sisl::MetricsGroup("homeblocks", "node") {
@@ -87,6 +87,10 @@ public:
         REGISTER_COUNTER(craft_snapshot_objects_sent, "CRAFT snapshot objects this node sent");
         REGISTER_COUNTER(craft_snapshot_bytes_sent, "CRAFT snapshot object bytes this node sent");
         REGISTER_COUNTER(craft_snapshot_read_errors, "CRAFT snapshot objects this node failed to read (retried)");
+        REGISTER_COUNTER(craft_snapshot_installs, "CRAFT snapshots this node received and installed in full");
+        REGISTER_COUNTER(craft_log_compactions,
+                         "RAFT log compactions after the retention cap this node, leading, completed: each took a "
+                         "snapshot to serve");
         REGISTER_GAUGE(craft_groups_without_replica,
                        "CRAFT groups this node is a member of without a replica here, until a partition move "
                        "replaces this member");
@@ -154,6 +158,7 @@ private:
     std::unordered_set< volume_id_t > craft_replica_creating_;
     std::atomic< int > craft_create_apply_failures_{0};                // see fail_craft_create_applies_for_test()
     static inline std::atomic< bool > snapshot_bootstrap_held_{false}; // see hold_snapshot_bootstrap_for_test()
+    static inline std::atomic< uint64_t > snapshot_receive_stall_{0};  // see stall_snapshot_receive_for_test()
     // Failed CRAFT creates here whose rollback's DeleteVolume may delete the group without having applied here yet
     // (forwarded, or timed out), one mark each from before it proposes: a create retry here doesn't hand back the
     // replica it would remove, until the group goes. OM never creates a volume it deleted again, so its own deletes
@@ -305,6 +310,11 @@ public:
     // restart of HomeBlocks and from the moment one starts.
     static void hold_snapshot_bootstrap_for_test(bool hold) { snapshot_bootstrap_held_.store(hold); }
     static bool snapshot_bootstrap_held_for_test() { return snapshot_bootstrap_held_.load(); }
+    // For a test (Case 8): while `region` is non-zero, a snapshot's receiver installs no region numbered `region` or
+    // higher; nuraft asks for the batch again until it's lifted. 0 lifts it. Process-wide, like the hold above, so it
+    // holds across a restart of HomeBlocks.
+    static void stall_snapshot_receive_for_test(uint64_t region) { snapshot_receive_stall_.store(region); }
+    static uint64_t snapshot_receive_stall_for_test() { return snapshot_receive_stall_.load(); }
     void on_create_volume_commit(int64_t lsn, sisl::blob const& key, cintrusive< homestore::repl_req_ctx > const& ctx,
                                  bool replaying);
     // CRAFT: a CreateVolume entry about to commit here. Warns if this node may lack the space for the replica's data
@@ -468,14 +478,17 @@ public:
     // CRAFT, every second from the same timer: hands off again the groups whose backoff is over, and checks those whose
     // replica here doesn't serve: it may have stopped after the election.
     void retry_craft_handoffs();
-    // CRAFT, every second from the same timer, while craft_log_compaction_enabled and craft_snapshot_enabled (both off
+    // CRAFT, every second from the same timer, while craft_log_compaction_enabled and craft_snapshot_enabled (both on
     // by default): compacts the RAFT log of each group this member leads past a member the journal retention cap left
     // behind (CraftReplDev::claim_log_compaction()), so nuraft sends that member a snapshot (resync.md 4.8). One
     // compaction runs at a time in the process.
     void compact_craft_logs();
-    // A trigger_snapshot_creation() of compact_craft_logs(). HomeStore takes that snapshot on the calling thread, off
-    // nuraft's commit thread, compacts the log only if it took one, and reports nothing: the group's listener reads the
-    // snapshot's CRAFT state only if nothing commits past it meanwhile, and records here that it did.
+    // CRAFT, every second from the same timer: refreshes each CRAFT volume's metrics (volume::publish_craft_metrics()).
+    void publish_craft_metrics();
+    // A trigger_snapshot_creation() off nuraft's commit thread: compact_craft_logs()', or a listener's own (a snapshot
+    // read, a pin round, a pin release). HomeStore takes that snapshot on the calling thread, compacts the log only if
+    // it took one, and reports nothing: the group's listener reads the snapshot's CRAFT state only if nothing commits
+    // past it meanwhile, and records here that it did.
     struct manual_craft_snapshot {
         int64_t taken{-1}; // the RAFT index of the snapshot taken, with the CRAFT state at it; -1 if none
     };

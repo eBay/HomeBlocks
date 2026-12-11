@@ -117,6 +117,37 @@ public:
     void on_gather();
 };
 
+// A CRAFT volume's resync state as this member sees it (CraftReplDev::metrics_sample()), refreshed by HomeBlocks' 1 s
+// CRAFT sweep (volume::publish_craft_metrics()). docs/craft/api.md, Metrics.
+class CraftVolumeMetrics : public sisl::MetricsGroup {
+public:
+    explicit CraftVolumeMetrics(const std::string& vol_name) : sisl::MetricsGroup("craft_volume", vol_name) {
+        REGISTER_GAUGE(craft_commit_lsn, "CRAFT: the dLSN this member's committed prefix ends at (-1: none)");
+        REGISTER_GAUGE(craft_last_append_lsn, "CRAFT: the highest dLSN this member journaled (-1: none)");
+        REGISTER_GAUGE(craft_missing_slots, "CRAFT: dLSNs between commit_lsn and last_append_lsn this member lacks");
+        REGISTER_GAUGE(craft_catch_up_target, "CRAFT: the highest Sync watermark this member's catch-up works to");
+        REGISTER_GAUGE(craft_catch_up_reclaimed_below,
+                       "CRAFT: in this member's current catch-up, a responder had reclaimed the dLSNs below this: a "
+                       "snapshot brings them, not a fetch (-1: none)");
+        REGISTER_GAUGE(craft_journal_floor, "CRAFT: this member's journal holds nothing at or below this dLSN");
+        REGISTER_GAUGE(craft_log_compacted_through,
+                       "CRAFT: the RAFT index this member, leading, compacted the log through (-1: none)");
+        REGISTER_GAUGE(craft_member_lag_raft_entries,
+                       "CRAFT: on the leader, the RAFT entries the member furthest behind lacks (0 elsewhere)");
+        REGISTER_GAUGE(craft_snapshot_installing, "CRAFT: 1 while this member installs a snapshot");
+        REGISTER_GAUGE(craft_snapshot_regions_installed,
+                       "CRAFT: regions of the snapshot this member installs, installed so far");
+        REGISTER_GAUGE(craft_snapshot_regions, "CRAFT: regions of the snapshot this member installs");
+        register_me_to_farm();
+    }
+
+    CraftVolumeMetrics(const CraftVolumeMetrics&) = delete;
+    CraftVolumeMetrics(CraftVolumeMetrics&&) noexcept = delete;
+    CraftVolumeMetrics& operator=(const CraftVolumeMetrics&) = delete;
+    CraftVolumeMetrics& operator=(CraftVolumeMetrics&&) noexcept = delete;
+    ~CraftVolumeMetrics() { deregister_me_from_farm(); }
+};
+
 class volume : public std::enable_shared_from_this< volume > {
 public:
     inline static auto const VOL_META_NAME = std::string("Volume2"); // different from old releae;
@@ -182,6 +213,7 @@ public:
             sb_{VOL_META_NAME}, volume_chunk_selector_{vol_chunk_sel}, index_chunk_selector_{index_chunk_sel} {
         vol_info_ = std::make_shared< volume_info >(std::move(info));
         metrics_ = std::make_unique< VolumeMetrics >(vol_info_->name);
+        if (is_craft()) { craft_metrics_ = std::make_unique< CraftVolumeMetrics >(vol_info_->name); }
     }
     explicit volume(sisl::byte_view const& buf, void* cookie, shared< VolumeChunkSelector > vol_chunk_sel,
                     shared< VolumeChunkSelector > index_chunk_sel);
@@ -244,6 +276,10 @@ public:
         return craft_dev_;
     }
     bool is_craft() const { return vol_info_->repl_mode == replication_mode::CRAFT; }
+    // CRAFT: refreshes this volume's CraftVolumeMetrics from its device, if it has one. The device reads the RAFT
+    // group, so the caller counts the volume in flight (vol_io_guard) and skips one being destroyed.
+    void publish_craft_metrics();
+    CraftVolumeMetrics const* craft_metrics() const { return craft_metrics_.get(); } // null unless CRAFT
     // CRAFT: this replica serves its partition, or will once its device is reattached. One that fault containment took
     // offline doesn't (the CRAFT API refuses its every op), nor one whose device faulted, or never came back at a
     // restart (its journal didn't replay).
@@ -385,6 +421,7 @@ private:
         false}; // indicates if volume destroy has started, avoid destroy to be executed more than once.
     std::atomic< volume_state > m_state_; // in-memory sb state, avoid taking lock in IO path;
     std::unique_ptr< VolumeMetrics > metrics_;
+    std::unique_ptr< CraftVolumeMetrics > craft_metrics_; // CRAFT volumes only
     shared< CraftReplDev > craft_dev_{nullptr}; // CRAFT per-replica backend; null until a craft volume is wired
     bool journal_open_{false};                  // CRAFT: this boot created or reopened the volume's journal
     // CRAFT: the durable state record until the CraftReplDev's store takes it (empty if there is none yet).

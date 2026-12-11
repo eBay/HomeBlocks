@@ -10,7 +10,7 @@ required_conan_version = ">=1.60.0"
 
 class HomeBlocksConan(ConanFile):
     name = "homeblocks"
-    version = "6.0.55"
+    version = "6.0.56"
 
     homepage = "https://github.com/eBay/HomeBlocks"
     description = "Block Store built on HomeStore"
@@ -48,13 +48,13 @@ class HomeBlocksConan(ConanFile):
 
     def build_requirements(self):
         self.test_requires("gtest/[^1.17]")
-        self.test_requires("ublkpp/[^0.43]@oss/main")
+        self.test_requires("ublkpp/[^0.44]@oss/main")
 
     def requirements(self):
         self.requires("homestore/[^8.4.1]@oss/dev", transitive_headers=True)
         self.requires("iomgr/[^13.0]@oss/dev", transitive_headers=True)
         self.requires("sisl/[^14.9]@oss/dev", transitive_headers=True)
-        self.requires("craft_client/[^0.8.2]@oss/dev", transitive_headers=True)
+        self.requires("craft_client/[>=0.8.2 <0.10]@oss/dev", transitive_headers=True)
 
     def validate(self):
         if self.info.settings.compiler.cppstd:

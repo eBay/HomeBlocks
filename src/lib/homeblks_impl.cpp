@@ -789,6 +789,15 @@ void HomeBlocksImpl::expire_overdue_craft_waits() {
     }
 }
 
+void HomeBlocksImpl::publish_craft_metrics() {
+    for (auto const& vol : craft_volumes()) {
+        // Counted in flight while its group is read, as in compact_craft_logs().
+        vol_io_guard const guard{vol};
+        if (vol->is_destroying()) { continue; }
+        vol->publish_craft_metrics();
+    }
+}
+
 // HomeStore's trigger_snapshot_creation() takes a snapshot at the last commit and compacts the log through `through`.
 // It blocks on two forced checkpoints, so it runs on a thread of its own, which holds off shutdown. One runs at a time:
 // checkpoints are the process's, so more at once would only wait on each other's, each on a thread of its own. A sweep
@@ -796,8 +805,8 @@ void HomeBlocksImpl::expire_overdue_craft_waits() {
 // started a compaction for: a group is due again an interval after its last, so with more due in an interval than one
 // at a time gets through, a sweep from the first group on would leave the last ones waiting for good.
 void HomeBlocksImpl::compact_craft_logs() {
-    // Off until an integration test runs it. And with snapshots off, a member put behind the log would wait for a
-    // snapshot no leader serves.
+    // Either switch off stops it: with snapshots off, a member put behind the log would wait for a snapshot no leader
+    // serves. With the cap at 0 (its default), every claim is refused anyway.
     if (!HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) || !HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
     auto const vols = craft_volumes();
     auto const first = vols.empty() ? 0 : craft_compaction_next_.load(std::memory_order_relaxed) % vols.size();
@@ -843,7 +852,9 @@ void HomeBlocksImpl::compact_craft_logs() {
                 }
                 t_manual_craft_snapshot = nullptr;
                 bool const done = snap.taken >= through;
-                if (!done) {
+                if (done) {
+                    COUNTER_INCREMENT(metrics_, craft_log_compactions, 1);
+                } else {
                     LOGW("vol={}: compacting the RAFT log through {} took no snapshot to serve (one at the last commit "
                          "already, one being taken, or committing went on): tried again later",
                          boost::uuids::to_string(id), through);
@@ -924,6 +935,7 @@ void HomeBlocksImpl::start_reaper_thread() {
                 expire_overdue_craft_waits();
                 retry_craft_handoffs();
                 compact_craft_logs();
+                publish_craft_metrics();
             },
             true /* wait_to_schedule */);
     }

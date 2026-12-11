@@ -232,6 +232,21 @@ struct snapshot_transfer {
     unique< craft_snapshot::snapshot_source > source; // declared before the reader, which reads through it
     craft_snapshot::snapshot_reader reader;
 };
+
+// Asks HomeStore for a snapshot at the last commit, from a thread other than nuraft's commit thread: a snapshot read, a
+// pin round, or a pin release. HomeStore takes it on this thread, while nuraft may commit past it, so create_snapshot()
+// reads its CRAFT state only if nothing committed meanwhile, as for compact_craft_logs()' snapshot. Without that state
+// its record holds none, and nuraft's first read of it asks for a newer one (read_snapshot_obj()).
+void take_snapshot_off_commit(homestore::repl_dev& rd) {
+    HomeBlocksImpl::manual_craft_snapshot snap;
+    struct mark {
+        explicit mark(HomeBlocksImpl::manual_craft_snapshot* s) { HomeBlocksImpl::t_manual_craft_snapshot = s; }
+        ~mark() { HomeBlocksImpl::t_manual_craft_snapshot = nullptr; } // a throw leaves no dangling mark either
+        mark(mark const&) = delete;
+        mark& operator=(mark const&) = delete;
+    } const marked{&snap};
+    rd.trigger_snapshot_creation(rd.get_last_commit_lsn(), false /* wait_for_commit */);
+}
 } // namespace
 
 int CraftGroupListener::refuse_snapshot(int64_t lsn, char const* why) {
@@ -331,12 +346,13 @@ homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< hom
     if (!manual) {
         meta = capture_snapshot_meta(lsn);
     } else {
-        // compact_craft_logs()' trigger runs off nuraft's commit thread. If committing went on as the state was read,
-        // nothing is captured, and this snapshot isn't served; HomeStore compacts the log on it all the same, and the
-        // compaction is tried again later.
+        // A trigger off nuraft's commit thread: compact_craft_logs()', or take_snapshot_off_commit(). If committing
+        // went on as the state was read, nothing is captured, and this snapshot isn't served. HomeStore compacts the
+        // log on it all the same; the compaction is tried again later, and nuraft's first read of it asks for a newer
+        // one.
         if (auto const dev = craft_device()) meta = capture_snapshot_meta_off_commit(*dev, lsn);
         if (meta.empty()) {
-            LOGW("group={}: snapshot at raft lsn {}, taken to compact the log: nothing captured (committing went on "
+            LOGW("group={}: snapshot at raft lsn {}, taken off the commit thread: nothing captured (committing went on "
                  "as it was taken, or no replica state to take)",
                  boost::uuids::to_string(group_id_), lsn);
         }
@@ -460,6 +476,7 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
             std::max< uint64_t >({uint64_t{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)} * k_mib, needed, lba}), lba,
             craft_snapshot::k_max_batch_bytes);
         auto const digest = meta.digest;
+        meta.donor = hb_->our_uuid(); // this member serves it, whoever took it
         t = new snapshot_transfer{
             lsn, digest, round, std::move(source),
             craft_snapshot::snapshot_reader{std::move(meta), src, batch_bytes, k_craft_crc16_seed}};
@@ -563,7 +580,7 @@ void CraftGroupListener::ask_newer_snapshot(int64_t lsn, uint32_t digest) {
     if (static_cast< int64_t >(rd->get_last_commit_lsn()) > lsn) {
         for (auto asked = newer_snapshot_asked_.load(); asked < lsn;) {
             if (!newer_snapshot_asked_.compare_exchange_weak(asked, lsn)) continue;
-            rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
+            take_snapshot_off_commit(*rd);
             return;
         }
         return;
@@ -591,7 +608,7 @@ void CraftGroupListener::ask_newer_snapshot(int64_t lsn, uint32_t digest) {
                 releasing->compare_exchange_strong(expected, prev);
                 return;
             }
-            if (!is_going_away(*rd)) rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false);
+            if (!is_going_away(*rd)) take_snapshot_off_commit(*rd);
         }}.detach();
         return;
     }
@@ -705,7 +722,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         LOGW("group={}: the snapshot at raft lsn {} can't be served: {}; asking for a newer one", group, lsn, why);
         propose_release();
         round->st.store(pin_round::state::failed); // kept in the registry: this snapshot stays refused
-        if (!leaving()) rd->trigger_snapshot_creation(rd->get_last_commit_lsn(), false /* wait_for_commit */);
+        if (!leaving()) take_snapshot_off_commit(*rd);
     };
 
     // 1. Pin: every member takes it as soon as the entry is in its log (on_pre_commit(), which also records the
@@ -839,6 +856,15 @@ void CraftGroupListener::save_receive_state() {
         HomeBlocksImpl::craft_snapshot_receive{.hdr = recv_->hdr, .meta = craft_snapshot::encode(recv_->meta)});
 }
 
+void CraftGroupListener::note_install_progress(CraftReplDev& dev) const {
+    if (!recv_) return;
+    auto const regions = recv_->hdr.control_only ? uint64_t{0} : recv_->meta.region_count;
+    auto const next = recv_->hdr.next_region; // the regions before it are installed and durable
+    auto const installed =
+        next == craft_snapshot::snapshot_receive_sb_t::k_volume_pending ? uint64_t{0} : std::min(next - 1, regions);
+    dev.note_install_progress(installed, regions);
+}
+
 void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot_context > context,
                                             std::shared_ptr< homestore::snapshot_obj > snp_obj) {
     // Leaving snp_obj->offset as it came asks the leader for the same object again.
@@ -900,7 +926,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
     }
 
     if (std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) {
-        auto const& meta = std::get< craft_snapshot::snapshot_meta >(*obj);
+        auto meta = std::get< craft_snapshot::snapshot_meta >(*obj); // its donor moves to the record's header below
         // The meta is the snapshot nuraft is installing: the completion takes its L as the last applied log index, so
         // one naming another L would skip the entries between, or apply them twice.
         if (meta.raft_idx != lsn) {
@@ -941,11 +967,15 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 return; // asked again
             }
         }
-        // The member serving it: the leader.
-        boost::uuids::uuid donor{};
-        if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); rd) {
+        // The member serving it, as it stamped the meta. A donor on an older version stamps none: then the leader, if
+        // nuraft knows it, which a member behind the log learns only from an append it accepted.
+        boost::uuids::uuid donor = meta.donor;
+        if (auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_); donor.is_nil() && rd) {
             donor = (*rd)->get_leader_id();
         }
+        // Kept in the receive record's header (hdr.donor), not in its meta: the record stays version 1, which an
+        // older version, rolled back to, still decodes. And a resume compares the rest of the meta as before.
+        meta.donor = {};
         if (!dev) {
             // No replica here: a learner, or a member that lost it. The snapshot compacted the CreateVolume entry away.
             // The members are the receiving group's, not the definition's: a member that joined after the snapshot
@@ -985,6 +1015,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 : recv_->hdr.next_region <= regions   ? id_of(recv_->hdr.next_region, 1)
                                                       : id_of(regions + 1, 0);
             recv_->next_batch = 1;
+            note_install_progress(*dev);
             LOGI("group={}: resuming the snapshot at raft lsn {} from region {}", group, lsn, recv_->hdr.next_region);
             return;
         }
@@ -1016,6 +1047,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         hdr.control_only = meta.tuple.data_watermark < dev->commit_lsn() ? 1 : 0;
         recv_ = receive_state{.hdr = hdr, .meta = meta};
         save_receive_state();
+        note_install_progress(*dev);
         snp_obj->offset = hdr.control_only ? craft_snapshot::LAST_OBJ_ID : regions > 0 ? id_of(1, 1) : id_of(1, 0);
         LOGI("group={}: installing the snapshot at raft lsn {}: W={} S={} P={} {}", group, lsn,
              meta.tuple.data_watermark, meta.tuple.sync_watermark, hdr.p,
@@ -1037,6 +1069,9 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 recv_->hdr.next_region <= regions ? id_of(recv_->hdr.next_region, 1) : id_of(regions + 1, 0);
         };
         if (b.region != recv_->hdr.next_region) { return restart_region(); }
+        if (auto const stall = HomeBlocksImpl::snapshot_receive_stall_for_test(); stall != 0 && b.region >= stall) {
+            return; // asked again
+        }
         // Before anything of the range is replaced: the batch must be the next one of its region, contiguous with the
         // one before it, inside the region, and the region's last exactly when it reaches the region's end. Else it
         // could replace a neighbouring region's range, skip batches never installed, or certify an unfinished region.
@@ -1076,6 +1111,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         dev->release_snapshot_frees();
         recv_->hdr.next_region = b.region + 1;
         save_receive_state();
+        note_install_progress(*dev);
         snp_obj->offset = after_region(b.region, regions);
         return;
     }
@@ -1122,6 +1158,7 @@ bool CraftGroupListener::complete_receive(int64_t lsn) {
     }
     recv_->hdr.completed = 1;
     save_receive_state();
+    COUNTER_INCREMENT(hb_->metrics(), craft_snapshot_installs, 1);
     return true;
 }
 

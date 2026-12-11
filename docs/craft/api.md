@@ -522,7 +522,7 @@ A member that stops committing holds `all_committed_lsn`, and with it every memb
 `craft_journal_retention_slots` (0, off, by default), bounds that: a member's reclaim may go past `all_committed_lsn` up
 to that many slots below its tail, though never past the newest `SyncRSCommitLSN` it applied since it started and above
 any snapshot it installed since, the other bounds above, or a snapshot's `RetainFrom` pin. A member the cap passed needs
-a snapshot once back. With `craft_log_compaction_enabled` and `craft_snapshot_enabled` on (both off by default; off, that
+a snapshot once back. With `craft_log_compaction_enabled` and `craft_snapshot_enabled` on (both on by default; either off, that
 member stays behind until a partition move replaces it), the leader compacts its RAFT log (HomeStore's
 `trigger_snapshot_creation()`) through the first `SyncRSCommitLSN` at or above the reclaimed slots (the reclaim stops at
 the newest) once a member has lacked that Sync for `craft_log_compaction_interval_s` (60 s): exactly the members without
@@ -602,9 +602,38 @@ a restart also removes a replica whose group is gone.
 
 HomeStore compacts each group's RAFT log, and with `craft_log_compaction_enabled` on the leader compacts it past a member
 the retention cap left behind (see Journal reclaim). A member behind the compaction is sent a snapshot while
-`craft_snapshot_enabled` is on (off by default, until every member of a group installs them); off, it stays behind
-until a partition move replaces it. `replace_member` returns `not_supported`, and membership changes reaching a group
+`craft_snapshot_enabled` is on (on by default since 6.0.56; an upgrade from 6.0.45 or older turns it off on every member
+until each runs a version that installs snapshots, since an older one stops its process when sent one); off, it stays
+behind until a partition move replaces it. From 6.0.56 a donor names itself in the snapshot's first object, so a receiver
+interrupted by a restart resumes from the regions it made durable (a member behind the log never learns the leader from
+nuraft); a receiver on 6.0.55 or older can't decode that object and asks for it again until it is upgraded.
+`replace_member` returns `not_supported`, and membership changes reaching a group
 are logged, nothing more.
+
+### Metrics
+
+Each member reports its own view. The node's `homeblocks` group counts:
+
+- `craft_log_compactions`: compactions past a member the retention cap left behind that this node, leading,
+  completed, each with a snapshot to serve.
+- `craft_snapshot_objects_sent`, `craft_snapshot_bytes_sent`, `craft_snapshot_read_errors`: what this node served as a
+  snapshot's donor.
+- `craft_snapshot_installs`: snapshots this node received and installed in full, at the transfer's end or, after a
+  restart, behind the barrier it saved.
+
+Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
+
+| Gauge | Meaning |
+|---|---|
+| `craft_commit_lsn`, `craft_last_append_lsn` | The committed prefix's end and the highest journaled dLSN (-1: none) |
+| `craft_missing_slots` | dLSNs between the two that this member lacks |
+| `craft_catch_up_target` | The highest Sync watermark catch-up works to |
+| `craft_catch_up_reclaimed_below` | A responder in the current catch-up had reclaimed the dLSNs below this: they need a snapshot, not a fetch (-1: none). The interim signal for a member current on RAFT but behind the reclaimed journal (C2) |
+| `craft_journal_floor` | The journal holds nothing at or below this dLSN |
+| `craft_log_compacted_through` | The RAFT index this member, leading, last compacted the log through, since the process started (-1: none) |
+| `craft_member_lag_raft_entries` | On a leader ready for traffic, the RAFT entries the member furthest behind lacks; 0 elsewhere |
+| `craft_snapshot_installing` | 1 while this member installs a snapshot |
+| `craft_snapshot_regions_installed`, `craft_snapshot_regions` | The install's progress, as installed-and-durable regions of the snapshot's (0 of 0 for a control-only install, and for a barrier a restart restored until the transfer resumes) |
 
 ### Limitations
 
@@ -620,8 +649,11 @@ are logged, nothing more.
   is sent the Syncs it lacks and leaves the slots its peers reclaimed missing, its `commit_lsn` stopped below them:
   nothing sends it a snapshot yet. That needs the explicit trigger of [resync.md](resync.md) §4.9 (C2, #198), and the
   cap isn't to be enabled before it lands.
-- The compaction is off by default (`craft_log_compaction_enabled`), and isn't to be turned on before an integration
-  test runs it (a member silenced past the cap, then sent a snapshot): its tests cover the claims only.
+- A group whose leader stops while another member installs a snapshot it began right after its own start has no
+  leader until the old one is back. nuraft skips a receiving member's election timeouts, and only its own timeout
+  clears the "heard from a leader" state its start set, so it denies every pre-vote until the install ends, which needs
+  a leader. In a group of three, the remaining member then has no quorum. It is nuraft's (an ask to HomeStore); the
+  Case 8 test `AnInstallWhoseLeaderStopsCompletesOnceTheGroupLeadsAgain` brings the old leader back.
 - The compaction runs through HomeStore's `trigger_snapshot_creation()`, which reports nothing (the listener records
   whether it took a snapshot that can be served), and leaves three things to HomeStore 8.4:
   - A group torn down while the compaction runs in HomeStore: the reaper frees the group's RAFT server and log store
