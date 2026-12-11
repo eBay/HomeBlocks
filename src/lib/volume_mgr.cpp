@@ -1113,6 +1113,16 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
         return;
     }
     auto const vol_str = craft_vol_str(*entry);
+    // A member the CreateVolume doesn't list joined the group after it (a replacement, Case 7): it applies the create
+    // from the group's log, empty, so it is a joiner, as one that gets its replica from a snapshot is. Applying the
+    // group's log makes it a member, though not yet in the configuration the log has reached here (nuraft applies the
+    // configuration entries in log order, and the one adding this member comes later): it counts itself in.
+    bool joiner = false;
+    if (!entry->members.empty() && std::ranges::find(entry->members, our_uuid()) == entry->members.end()) {
+        LOGI("vol={} lsn={}: not among its members, applying its group's log: this replica is a joiner", vol_str, lsn);
+        entry->members.push_back(our_uuid());
+        joiner = true;
+    }
     // Held to the rules its proposer applied, this node a member included: the entry is log data, and a page size
     // this node can't serve (zero, say) would get as far as the index sizing.
     if (auto const valid = validate_craft_volume(*entry); !valid) {
@@ -1195,11 +1205,6 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
             LOGI("vol={} lsn={}: failing the local create, for a test", vol_str, lsn);
             st = std::unexpected(volume_error::INTERNAL_ERROR);
         } else {
-            // A member the CreateVolume doesn't list joined the group after it (a replacement): it applies the create
-            // from the log, empty, so it is a joiner, as one that gets its replica from a snapshot is.
-            bool const joiner = !entry->members.empty() &&
-                std::ranges::find(entry->members, our_uuid()) == entry->members.end();
-            if (joiner) { LOGI("vol={} lsn={}: not among its members: this replica is a joiner", vol_str, lsn); }
             st = create_craft_volume_local(std::move(*entry), joiner ? std::function< void(CraftReplDev&) >{[](
                                                                            CraftReplDev& dev) { (void)dev.mark_joiner(); }}
                                                                      : nullptr);
@@ -1643,8 +1648,10 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
             co_return std::unexpected(homestore::make_error_condition(homestore::ReplServiceError::NOT_LEADER));
         }
     }
-    // One task per move, the same however often the caller resends it.
-    std::string task_id = fmt::format("craft-move:{}>{}", boost::uuids::to_string(out), boost::uuids::to_string(in));
+    // One task per move, the same however often the caller resends it: a name-based uuid of (out, in), as HomeStore
+    // keeps at most 64 characters of a task id (an id it cut would never match its resend).
+    std::string task_id = boost::uuids::to_string(
+        craft_volume_id(fmt::format("craft-move:{}>{}", boost::uuids::to_string(out), boost::uuids::to_string(in))));
     auto const out_info = member_info(out);
     auto const in_info = member_info(in);
     auto& svc = homestore::hs()->repl_service();
