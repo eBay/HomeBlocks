@@ -525,7 +525,8 @@ public:
     // CRAFT, on a worker: hands the group's RAFT leadership off if this member leads it without a replica here that
     // serves, unless it did within craft_leadership_handoff_backoff_ms (it keeps leadership; retry_craft_handoffs()
     // tries again).
-    void hand_off_craft_leadership(volume_id_t const& id);
+    // `elected`: on the election itself (on_craft_group_leader()), not a retry.
+    void hand_off_craft_leadership(volume_id_t const& id, bool elected);
     // CRAFT, every second from the same timer: hands off again the groups whose backoff is over, and checks those whose
     // replica here doesn't serve: it may have stopped after the election.
     void retry_craft_handoffs();

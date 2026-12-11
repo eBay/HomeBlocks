@@ -2050,10 +2050,11 @@ void HomeBlocksImpl::on_craft_group_destroyed(volume_id_t const& id, volume_hand
 // faults while it leads, or fails its recovery): HomeBlocks' timer checks those every second (retry_craft_handoffs()).
 void HomeBlocksImpl::on_craft_group_leader(volume_id_t const& id) {
     if (is_shutting_down()) { return; }
-    iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [this, id]() { hand_off_craft_leadership(id); });
+    iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                            [this, id]() { hand_off_craft_leadership(id, true /* elected */); });
 }
 
-void HomeBlocksImpl::hand_off_craft_leadership(volume_id_t const& id) {
+void HomeBlocksImpl::hand_off_craft_leadership(volume_id_t const& id, bool elected) {
     // Counted before the shutdown check and released on every exit, as a create is: a shutdown either waits for this
     // or is seen here, before it calls into HomeStore.
     struct HandOffRef {
@@ -2087,6 +2088,14 @@ void HomeBlocksImpl::hand_off_craft_leadership(volume_id_t const& id) {
         // A login the previous leader left unfinished would keep the old session fenced: this leader ends it.
         if (dev) { dev->on_become_leader(); }
         return forget();
+    }
+    // A joiner elected ends a login the previous leader left unfinished first, as any leader does: that takes no
+    // resolution, only a poll for fences and LoginAborted. Joiners a login poll fenced (pending again) refuse every
+    // login poll and can't settle while fenced, so with the leader that fenced them gone, a quorum of them would keep
+    // the fence up for good. One attempt, then the hand-off: retry_craft_handoffs() comes back every second.
+    if (pending_joiner && vol->serves_craft() && !is_restricted()) {
+        if (elected) { dev->on_become_leader(); }
+        if (dev->unfinished_login_unattempted()) { return; }
     }
     auto const rd = homestore::hs()->repl_service().get_repl_dev(id);
     // Its stage before its RAFT server: once a destroyed group's reaper has run, the server is freed, and is_leader()
@@ -2153,7 +2162,8 @@ void HomeBlocksImpl::retry_craft_handoffs() {
         if (restricted || !vol->serves_craft() || (dev && dev->pending_joiner())) { due.push_back(vol->id()); }
     }
     for (auto const& id : due) {
-        iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [this, id]() { hand_off_craft_leadership(id); });
+        iomanager.run_on_forget(iomgr::reactor_regex::random_worker,
+                                [this, id]() { hand_off_craft_leadership(id, false /* elected */); });
     }
 }
 

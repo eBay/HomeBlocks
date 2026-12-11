@@ -1903,6 +1903,10 @@ void CraftReplDev::try_unfinished_login_cleanup() {
             mark_done(requested);
         else
             LOGW("on_become_leader: ending an unfinished login failed ({}) -- retried", r.error().message());
+        auto attempted = dev->unfinished_login_attempted_.load(std::memory_order_acquire);
+        while (
+            attempted < requested &&
+            !dev->unfinished_login_attempted_.compare_exchange_weak(attempted, requested, std::memory_order_acq_rel)) {}
         shared< sisl::async::value_awaitable< bool > > idle;
         {
             std::lock_guard lk{dev->state_mu_};

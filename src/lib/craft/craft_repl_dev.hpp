@@ -1040,6 +1040,12 @@ public:
     // This member became the RAFT leader (the volume's listener): ends a login another leader left unfinished, whose
     // fence would otherwise keep the old session out until the next login (resync.md Case 5). Runs detached.
     void on_become_leader();
+    // Whether the cleanup on_become_leader() asked for hasn't finished one attempt yet (each attempt aborts every
+    // unfinished login whose fence it finds). A pending joiner leading waits for one before it hands leadership off.
+    bool unfinished_login_unattempted() const {
+        return unfinished_login_attempted_.load(std::memory_order_acquire) <
+            unfinished_login_requested_.load(std::memory_order_acquire);
+    }
     // HomeBlocks' timer, every second: a login past craft_login_timeout_ms has its waits ended, the proposals
     // (CraftRaftProposer::expire_overdue()) and the journal writes
     // (CraftJournalBackend::expire_overdue()) past their deadline fail, and a checkpoint trigger that didn't checkpoint
@@ -2237,6 +2243,8 @@ private:
     // pending while requested > done, and HomeBlocks' timer retries it. One runs at a time.
     std::atomic< uint64_t > unfinished_login_requested_{0};
     std::atomic< uint64_t > unfinished_login_done_{0};
+    // The latest request an attempt finished for, failed or not (unfinished_login_unattempted()).
+    std::atomic< uint64_t > unfinished_login_attempted_{0};
     // Guarded by state_mu_: a cleanup is running; stop() refuses new ones and waits for the running one
     // (unfinished_login_idle_), because a cleanup outliving the device would use its peer fetcher freed. The next
     // retry isn't before unfinished_login_retry_at_ once a voter didn't reply, because each retry polls every member
