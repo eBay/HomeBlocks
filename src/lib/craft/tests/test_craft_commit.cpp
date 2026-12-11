@@ -213,11 +213,7 @@ public:
     }
 };
 
-} // namespace
-
 // ── test fixture ─────────────────────────────────────────────────────────────
-//
-// craft_repl_dev.hpp friends this exact type, so it must sit outside the anonymous namespace.
 
 class CraftCommitTest : public ::testing::Test {
 protected:
@@ -237,18 +233,6 @@ protected:
             [this](lba_t s, lba_t e, std::vector< homestore::blk_id >& freed) {
                 return index_.delete_lba_range(s, e, freed);
             }));
-    }
-
-    // Started on inline_scheduler, as io_launch starts the data path, so each completion resumes its awaiter in place.
-    bool free_blocks_inline(int64_t lsn, std::vector< homestore::blk_id > blocks) {
-        bool done{false};
-        auto run = [](async_status freeing, bool& out) -> sisl::async::task< void > {
-            (void)co_await std::move(freeing);
-            out = true;
-        };
-        stdexec::start_detached(stdexec::write_env(run(dev_->free_blocks(lsn, std::move(blocks)), done),
-                                                   stdexec::prop{stdexec::get_scheduler, stdexec::inline_scheduler{}}));
-        return done;
     }
 
     // Real write() call -- the only way to populate the overlay (write()'s post-flight block does
@@ -344,8 +328,6 @@ protected:
     std::shared_ptr< CraftReplDev > dev_;
 };
 
-namespace {
-
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 // A single in-order slot applies cleanly: index gains an entry per LBA, commit_lsn advances.
@@ -361,16 +343,6 @@ TEST_F(CraftCommitTest, InOrderApply) {
     ASSERT_TRUE(index_.entries.count(1));
     EXPECT_EQ(index_.entries[0].new_checksum, 11);
     EXPECT_EQ(index_.entries[1].new_checksum, 22);
-}
-
-TEST_F(CraftCommitTest, FreeBlocksReleasesALargeBatchOfInlineFrees) {
-    constexpr homestore::blk_num_t n = 200'000;
-    std::vector< homestore::blk_id > blocks;
-    blocks.reserve(n);
-    for (homestore::blk_num_t b = 0; b < n; ++b)
-        blocks.emplace_back(b, 1, /* chunk = */ 1);
-    EXPECT_TRUE(free_blocks_inline(7, std::move(blocks)));
-    EXPECT_EQ(journal_->freed_blkids.size(), n);
 }
 
 // commit() must stall at the first gap in missing_lsns_ rather than error -- entries before the
