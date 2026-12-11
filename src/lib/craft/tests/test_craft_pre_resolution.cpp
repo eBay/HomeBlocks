@@ -2397,6 +2397,16 @@ TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoPeerFetch) {
     EXPECT_EQ(refused.error(), make_error_condition(volume_error::OFFLINE)) << "as a non-responder";
     auto ranged = homeblocks::detail::sync_get(dev_->fetch_range({{2, 3}}, 1 << 20, 16));
     EXPECT_FALSE(ranged);
+
+    // At or below its commit_lsn it holds every slot or its verdict, as any member does: answered, though pending.
+    dev_->seed_commit_lsn(2);
+    dev_->mark_empty_for_test(2);
+    ASSERT_TRUE(dev_->pending_joiner());
+    auto const held = homeblocks::detail::sync_get(dev_->fetch_data({2}));
+    ASSERT_TRUE(held) << held.error().message();
+    ASSERT_EQ(held->size(), 1u);
+    EXPECT_TRUE(held->front().is_empty);
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({2, 3}))) << "3 is above its commit_lsn";
 }
 
 // A pending joiner answers no login poll, its own as a leader included: with the member holding an acked slot down,
