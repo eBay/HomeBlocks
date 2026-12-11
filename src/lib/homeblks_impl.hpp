@@ -384,6 +384,9 @@ public:
     // The snapshot is ahead of this member's log, and the entries after it apply on top. Endpoints are reconciled once
     // the install completes, not here: a member behind its install barrier doesn't serve yet.
     void adopt_craft_exposure(volume_id_t const& group_id, exposure_state s);
+    // A member left the group (a completed replace_member): its endpoint goes from the exposure, its record written
+    // before the handler hears of it. Runs on the RAFT commit thread, at the same entry on every member.
+    void drop_craft_endpoint(volume_id_t const& group_id, peer_id_t const& member);
     void notify_craft_volume_created(volume_handle const& vol);
     bool is_craft_destroyed(volume_id_t const& id);
     // CRAFT: a group got its listener (`recovered`: its log is still to replay), or has replayed its log. Once

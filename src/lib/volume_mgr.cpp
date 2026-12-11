@@ -1593,11 +1593,100 @@ void HomeBlocksImpl::on_delete_volume_commit(volume_id_t const& id, int64_t lsn,
     }
 }
 
-// Reconfiguration (S10) replaces this stub behind the same signature.
+namespace {
+homestore::replica_member_info member_info(peer_id_t const& id) {
+    homestore::replica_member_info m{};
+    m.id = id;
+    auto const name = boost::uuids::to_string(id);
+    std::strncpy(m.name, name.c_str(), homestore::replica_member_info::max_name_len - 1);
+    return m;
+}
+} // namespace
+
+// Case 7 (resync.md): HomeStore's replace_member does the RAFT side. It turns `out` into a learner, adds `in` as a
+// voter, and a timer on the leader completes it once `in` caught up on the log: `out` leaves and its replica is
+// destroyed (RaftReplDev::leave()). `in` gets its replica from a snapshot (or the log), and its data from its peers;
+// until it holds every slot below the client's first write to it, its lack of a slot is no evidence
+// (CraftReplDev::pending_joiner()).
 async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) {
-    LOGW("vol={}: replace_member out={} in={}: membership changes are not supported yet", boost::uuids::to_string(id),
-         boost::uuids::to_string(out), boost::uuids::to_string(in));
-    co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
+    OutstandingRef const ref{*this};
+    auto const vol_str = boost::uuids::to_string(id);
+    if (!is_craft() || is_restricted() || is_shutting_down()) {
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+    }
+    if (out.is_nil() || in.is_nil() || out == in) {
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
+    // The member leaving can't drive its own replacement: HomeStore has it yield leadership instead, and nothing
+    // here would finish the move.
+    if (out == our_uuid()) {
+        LOGW("vol={}: replace_member out={} asked of that member: ask another one", vol_str,
+             boost::uuids::to_string(out));
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
+    auto const rd = homestore::hs()->repl_service().get_repl_dev(id);
+    if (!rd || is_going_away(**rd)) { co_return std::unexpected(make_error_condition(volume_error::UNKNOWN_VOLUME)); }
+    auto const members = (*rd)->get_replication_quorum();
+    auto const has = [&members](peer_id_t const& m) { return std::ranges::find(members, m) != members.end(); };
+    // A move already done answers OK on any member, leader or not: a resend after the reply was lost.
+    if (!has(out) && has(in)) { co_return ok(); }
+    if (!has(out)) {
+        LOGW("vol={}: replace_member out={}: not a member", vol_str, boost::uuids::to_string(out));
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
+    // Only the leader starts or reports a move, and HomeStore doesn't forward: this member takes leadership, as the
+    // caller may ask any member (the leader may even be `out`).
+    if (!(*rd)->is_leader()) {
+        if (auto const led = co_await (*rd)->become_leader(); !led || !(*rd)->is_leader()) {
+            LOGW("vol={}: replace_member: this member couldn't take leadership: {}", vol_str,
+                 led ? std::string{"another member was elected"} : led.error().message());
+            co_return std::unexpected(homestore::make_error_condition(homestore::ReplServiceError::NOT_LEADER));
+        }
+    }
+    // One task per move, the same however often the caller resends it.
+    std::string task_id = fmt::format("craft-move:{}>{}", boost::uuids::to_string(out), boost::uuids::to_string(in));
+    auto const out_info = member_info(out);
+    auto const in_info = member_info(in);
+    auto& svc = homestore::hs()->repl_service();
+    switch (svc.get_replace_member_status(id, task_id, out_info, in_info, {})) {
+    case homestore::ReplaceMemberStatus::COMPLETED:
+        co_return ok();
+    case homestore::ReplaceMemberStatus::IN_PROGRESS:
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+    case homestore::ReplaceMemberStatus::TASK_ID_MISMATCH:
+        LOGW("vol={}: replace_member out={} in={}: another move of this partition is running", vol_str,
+             boost::uuids::to_string(out), boost::uuids::to_string(in));
+        co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
+    case homestore::ReplaceMemberStatus::NOT_LEADER:
+        co_return std::unexpected(homestore::make_error_condition(homestore::ReplServiceError::NOT_LEADER));
+    case homestore::ReplaceMemberStatus::TASK_NOT_FOUND:
+    case homestore::ReplaceMemberStatus::UNKNOWN:
+        break;
+    }
+    LOGI("vol={}: replacing member {} with {} (task {})", vol_str, boost::uuids::to_string(out),
+         boost::uuids::to_string(in), task_id);
+    if (auto const started = co_await svc.replace_member(id, task_id, out_info, in_info); !started) {
+        LOGW("vol={}: replace_member out={} in={} failed to start: {}", vol_str, boost::uuids::to_string(out),
+             boost::uuids::to_string(in), started.error().message());
+        if (started.error() == homestore::ReplServiceError::REPLACE_MEMBER_TASK_MISMATCH) {
+            co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
+        }
+        co_return std::unexpected(started.error());
+    }
+    // Started: `in` is a voter, and the leader completes the move once it caught up on the log.
+    co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+}
+
+void HomeBlocksImpl::drop_craft_endpoint(volume_id_t const& group_id, peer_id_t const& member) {
+    std::lock_guard lk{craft_exposure_mu_};
+    auto const it = craft_exposures_.find(group_id);
+    if (it == craft_exposures_.end() || it->second.state.endpoints.erase(member) == 0) { return; }
+    write_craft_exposure(group_id, it->second);
+    LOGI("group={}: member {} left: its endpoint dropped from the exposure", boost::uuids::to_string(group_id),
+         boost::uuids::to_string(member));
+    if (craft_handler_ && !craft_exposure_replaying_.contains(group_id)) {
+        craft_handler_->on_exposure_changed(group_id, it->second.state);
+    }
 }
 
 bool HomeBlocksImpl::start_volume_removal(volume_id_t const& id) {

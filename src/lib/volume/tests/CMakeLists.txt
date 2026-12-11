@@ -76,5 +76,15 @@ add_test(NAME CraftVolumeMultiTest COMMAND test_craft_volume_multi --index_chunk
          --data_chunk_size_mb=128 --base_port=47460 --config_path=craft_volume_multi_cfg
          --override_config homestore_config.generic.repl_dev_cleanup_interval_sec:1
          --override_config homestore_config.consensus.leadership_expiry_ms:-1)
+# A partition move (Case 7) needs a member outside the partition: a fourth, and only the tests that use it. HomeStore
+# checks a move for completion every second instead of every minute.
+add_test(NAME CraftVolumeMultiReplaceTest COMMAND test_craft_volume_multi --num_replicas=4 --index_chunk_size_mb=32
+         --data_chunk_size_mb=128 --base_port=47470 --config_path=craft_volume_multi_replace_cfg
+         --gtest_filter=*AReplaceMovesAPartitionsMember*
+         --override_config homestore_config.generic.repl_dev_cleanup_interval_sec:1
+         --override_config homestore_config.consensus.leadership_expiry_ms:-1
+         --override_config homestore_config.consensus.replace_member_sync_check_interval_ms:1000)
+# Both runs write the same members' files in this directory: never at once.
+set_tests_properties(CraftVolumeMultiTest CraftVolumeMultiReplaceTest PROPERTIES RESOURCE_LOCK craft_volume_multi_files)
 add_test(NAME VolumeIOTest COMMAND test_volume_io --index_chunk_size_mb=128 --data_chunk_size_mb=128)
 add_test(NAME VolumeChunkSelectorTest COMMAND test_volume_chunk_selector)

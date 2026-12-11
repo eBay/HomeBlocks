@@ -616,8 +616,12 @@ list it, as a replacement member does) is a joiner from 6.0.58: until it holds e
 client sends it directly, it answers no peer fetch, issues no Empty verdict, and hands RAFT leadership to another
 member. Its lack of a slot is no evidence before then: every slot went to the member it replaces, and an acked one may
 be on just one other member.
-`replace_member` returns `not_supported`, and membership changes reaching a group
-are logged, nothing more.
+`replace_member` moves a partition's member (Case 7) through HomeStore's own `replace_member`: ask any member but the
+one leaving, and ask again until it answers OK, which it does once the member leaving has left the group and the new one
+votes (`home_blocks.hpp` lists the answers). The member asked takes the group's leadership if it hasn't it, since
+HomeStore starts and reports a move only on the leader. HomeStore completes the move from a timer on the leader
+(`consensus.replace_member_sync_check_interval_ms`) once the new member has caught up on the RAFT log, and destroys the
+member leaving; the members left drop its endpoint from the exposure.
 
 ### Metrics
 
