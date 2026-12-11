@@ -967,6 +967,7 @@ TEST_F(CraftVolumeMultiTest, AMemberWithoutAReplicaGetsOneFromASnapshot) {
         ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev() != nullptr; }));
         EXPECT_TRUE((*vol)->craft_dev()->snapshot_installing()) << "the intent held it at the restart";
         EXPECT_FALSE(write_slot(*vol, hdr, 0, 0)) << "the barrier admits no write";
+        EXPECT_TRUE((*vol)->craft_dev()->pending_joiner()) << "a joiner, saved before it served";
 
         // Released, the receiver installs the snapshot nuraft sends again.
         HomeBlocksImpl::hold_snapshot_bootstrap_for_test(false);
@@ -989,6 +990,14 @@ TEST_F(CraftVolumeMultiTest, AMemberWithoutAReplicaGetsOneFromASnapshot) {
         for (int64_t k = 0; k < k_slots; ++k) {
             EXPECT_TRUE(reads_back(*again, read_hdr, k_w, k, page_of(k))) << "slot " << k << ", after the restart";
         }
+        // A joiner (Case 7), across the restart too: it holds nothing the client sent it, so its lack of a slot is no
+        // evidence until it holds every slot below the client's first write here. The install brought it to k_w; the
+        // client's first write here is the next slot.
+        EXPECT_TRUE((*again)->craft_dev()->pending_joiner()) << "the client hasn't written here yet";
+        auto const first = write_slot(*again, hdr, k_slots, page_of(k_slots));
+        ASSERT_TRUE(first) << first.error().message();
+        EXPECT_EQ((*again)->craft_dev()->first_target(), k_slots);
+        EXPECT_FALSE((*again)->craft_dev()->pending_joiner()) << "it holds every slot below the client's first write";
     }
     ASSERT_TRUE(sync());
 }

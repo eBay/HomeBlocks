@@ -1195,7 +1195,14 @@ void HomeBlocksImpl::on_create_volume_commit(int64_t lsn, sisl::blob const& key,
             LOGI("vol={} lsn={}: failing the local create, for a test", vol_str, lsn);
             st = std::unexpected(volume_error::INTERNAL_ERROR);
         } else {
-            st = create_craft_volume_local(std::move(*entry));
+            // A member the CreateVolume doesn't list joined the group after it (a replacement): it applies the create
+            // from the log, empty, so it is a joiner, as one that gets its replica from a snapshot is.
+            bool const joiner = !entry->members.empty() &&
+                std::ranges::find(entry->members, our_uuid()) == entry->members.end();
+            if (joiner) { LOGI("vol={} lsn={}: not among its members: this replica is a joiner", vol_str, lsn); }
+            st = create_craft_volume_local(std::move(*entry), joiner ? std::function< void(CraftReplDev&) >{[](
+                                                                           CraftReplDev& dev) { (void)dev.mark_joiner(); }}
+                                                                     : nullptr);
         }
         if (st) {
             if (auto const vol = get_volume(id)) { notify_craft_volume_created(*vol); }
@@ -1269,7 +1276,12 @@ status HomeBlocksImpl::create_craft_volume_from_snapshot(volume_info&& info) {
     // receiver saved its receive record, marked k_volume_pending, before the volume's first record, and a restart that
     // finds both raises the barrier again before publishing the replica (hold_pending_snapshot_install()). The
     // receiver's begin_snapshot_install() saves it.
-    auto st = create_craft_volume_local(std::move(info), [](CraftReplDev& dev) { dev.hold_new_replica_for_install(); });
+    // Empty, behind its barrier until the install, and a joiner (CraftReplDev::pending_joiner()): it holds nothing it
+    // was sent by the client.
+    auto st = create_craft_volume_local(std::move(info), [](CraftReplDev& dev) {
+        dev.hold_new_replica_for_install();
+        (void)dev.mark_joiner();
+    });
     {
         auto lg = std::scoped_lock(vol_lock_);
         creating_vols_.erase(creating_vols_.find(id));
@@ -1756,9 +1768,12 @@ void HomeBlocksImpl::hand_off_craft_leadership(volume_id_t const& id) {
         if (creating_vols_.contains(id)) { return forget(); }
         if (auto const it = vol_map_.find(id); it != vol_map_.end()) { vol = it->second; }
     }
-    if (vol && vol->serves_craft() && !is_restricted()) {
+    // A joiner still catching up leads no resolution (CraftReplDev::pending_joiner()): it hands leadership off too.
+    auto const dev = vol ? vol->craft_dev_ref() : nullptr;
+    bool const pending_joiner = dev && dev->pending_joiner();
+    if (vol && vol->serves_craft() && !pending_joiner && !is_restricted()) {
         // A login the previous leader left unfinished would keep the old session fenced: this leader ends it.
-        if (auto const dev = vol->craft_dev_ref()) { dev->on_become_leader(); }
+        if (dev) { dev->on_become_leader(); }
         return forget();
     }
     auto const rd = homestore::hs()->repl_service().get_repl_dev(id);
@@ -1786,10 +1801,26 @@ void HomeBlocksImpl::hand_off_craft_leadership(volume_id_t const& id) {
             it->second = now;
         }
     }
-    LOGW("vol={}: RAFT leader {} here: handing leadership to another member", boost::uuids::to_string(id),
-         vol ? "with a replica that can't serve" : "without a replica");
+    // A joiner names the member: it took the priority of the member it replaces (HomeStore's replace_member), and
+    // nuraft, picking by priority, could pick it again. The voter furthest along, of those that can vote.
+    peer_id_t target = boost::uuids::nil_uuid(); // nuraft picks the member
+    if (pending_joiner) {
+        uint64_t best = 0;
+        for (auto const& p : (*rd)->get_replication_status()) {
+            if (p.id_ == our_uuid() || !p.can_vote) continue;
+            if (target.is_nil() || p.replication_idx_ > best) {
+                target = p.id_;
+                best = p.replication_idx_;
+            }
+        }
+    }
+    LOGW("vol={}: RAFT leader {} here: handing leadership to {}", boost::uuids::to_string(id),
+         pending_joiner ? "with a joiner still catching up"
+             : vol      ? "with a replica that can't serve"
+                        : "without a replica",
+         target.is_nil() ? std::string{"another member"} : boost::uuids::to_string(target));
     COUNTER_INCREMENT(metrics_, craft_leaderships_handed_off, 1);
-    (*rd)->yield_leadership(false /* immediate_yield */, boost::uuids::nil_uuid() /* nuraft picks the member */);
+    (*rd)->yield_leadership(false /* immediate_yield */, target);
 }
 
 void HomeBlocksImpl::retry_craft_handoffs() {
@@ -1805,7 +1836,9 @@ void HomeBlocksImpl::retry_craft_handoffs() {
     // Not one being destroyed: its group is going away too.
     bool const restricted = is_restricted();
     for (auto const& vol : craft_volumes()) {
-        if (!vol->is_destroying() && (restricted || !vol->serves_craft())) { due.push_back(vol->id()); }
+        if (vol->is_destroying()) continue;
+        auto const dev = vol->craft_dev_ref();
+        if (restricted || !vol->serves_craft() || (dev && dev->pending_joiner())) { due.push_back(vol->id()); }
     }
     for (auto const& id : due) {
         iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [this, id]() { hand_off_craft_leadership(id); });

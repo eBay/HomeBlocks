@@ -586,6 +586,12 @@ struct CraftDurableState {
     // The superseded blocks held with no journalled record naming them (version 9; empty in older images): restored at
     // a restart, removed from here, and saved, before each is freed, so a crash neither loses one nor frees it twice.
     std::vector< CraftHeldBlock > held_blocks{};
+    // A member that joined the group empty (version 10; 0 in older images, whose members all predate joining): it got
+    // its replica from a snapshot, or applied a CreateVolume that doesn't list it. Until it holds every slot below the
+    // first write the client sent it directly, its lack of a slot is no evidence (CraftReplDev::pending_joiner()).
+    // Cleared once it does.
+    uint8_t joiner{0};
+    int64_t first_target{-1}; // the lowest dLSN the client wrote to this joiner directly; -1: none yet
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -941,6 +947,18 @@ public:
     }
     // True once the partition is permanently faulted (see faulted_): never false again.
     bool is_faulted() const { return faulted_.load(std::memory_order_acquire); }
+    // Case 7 (resync.md): this replica joined its group empty, as a replacement member does. Persisted before it
+    // returns, so a restart never takes the empty replica for one of the group's original members. Called before the
+    // replica serves peers (volume::init_craft()'s before_serving). A replica whose mark can't be persisted is faulted.
+    status mark_joiner();
+    // A joiner that doesn't yet hold every slot below the first write the client sent it directly (CraftDurableState::
+    // first_target). Before the client swapped it in, every slot went to the member it replaces, and an acked one
+    // may be on just one other member: counting this replica among the members lacking it would let a resolution void
+    // an acked write. So while pending it answers no peer fetch (OFFLINE, as behind an install barrier), issues no
+    // Empty verdict as a leader (pre_resolve_slots()), and hands leadership off (HomeBlocksImpl). Once its commit_lsn
+    // reaches first_target - 1 it holds them all, and is an ordinary member from then on.
+    bool pending_joiner();
+    int64_t first_target() const;
 
     // Proposes an AddExposure, AddEndpoint or RemExposure from this member, leader or not, and completes once it has
     // applied here, or with the proposal's error.
