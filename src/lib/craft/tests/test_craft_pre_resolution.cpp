@@ -36,6 +36,7 @@
 #include <homestore/crc.hpp>
 #include <array>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <sisl/logging/logging.h>
@@ -173,7 +174,27 @@ public:
     async_result< std::vector< QuorumLsnResponse > > poll_quorum_lsns(uint64_t, bool, uint32_t) override {
         co_return std::unexpected(std::make_error_condition(std::errc::not_supported));
     }
+
+    // A joiner's settling poll (settle_joiner_without_session()): these replies, after on_poll.
+    std::vector< QuorumLsnResponse > poll_replies;
+    std::function< void() > on_poll;
+    int follower_polls{0};
+    async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns_as_follower(uint64_t, uint32_t) override {
+        ++follower_polls;
+        if (on_poll) on_poll();
+        co_return poll_replies;
+    }
 };
+
+// Member i's settling-poll reply: at session `term`, its last append at `last_append`.
+QuorumLsnResponse poll_reply(uint32_t i, uint64_t term, int64_t last_append, uint64_t fence = 0) {
+    QuorumLsnResponse r;
+    r.member = test_member_id(i);
+    r.reply.term = term;
+    r.reply.fence_term = fence;
+    r.reply.lsns = craft::lsn_pair{.commit_lsn = last_append, .last_append_lsn = last_append};
+    return r;
+}
 
 } // namespace
 
@@ -202,6 +223,30 @@ protected:
     auto do_pre_resolve(int64_t upto) { return do_pre_resolve(upto, dev_->term()); }
     // The watermark mutex, which a login holds from its poll through its InternalLogin.
     AsyncMutex& watermark_mu() { return dev_->watermark_mu_; }
+    // Saves the durable image now, as the next checkpoint would.
+    auto persist() { return homeblocks::detail::sync_get(dev_->persist_state()); }
+    // The session as a login applied it: `token` 0 is the leader's stand-in's.
+    void set_session(uint64_t term, uint64_t token) {
+        std::lock_guard lk{dev_->state_mu_};
+        dev_->state_.term = term;
+        dev_->state_.client_token = token;
+        // The login that opened the session fenced at its term, as a committed login does.
+        dev_->login_fence_term_ = std::max(dev_->login_fence_term_, term);
+    }
+    void set_logged_out(uint64_t term) {
+        std::lock_guard lk{dev_->state_mu_};
+        dev_->logged_out_term_ = term;
+    }
+    // A login committed here, waiting to apply.
+    void raise_login_fence(uint64_t term) {
+        std::lock_guard lk{dev_->state_mu_};
+        dev_->login_fence_term_ = term;
+    }
+    // One settling attempt; whether the joiner is still pending after it.
+    bool settle_leaves_pending() {
+        homeblocks::detail::sync_get(dev_->settle_joiner_without_session(/*timeout_ms=*/100));
+        return dev_->pending_joiner();
+    }
 
     // Replaces dev_ with one whose durable state goes to the returned store, over a fresh journal mock, wired as
     // SetUp() (and CraftAppendTest's) wire theirs.
@@ -2219,6 +2264,215 @@ TEST_P(CraftFenceMatrixTest, WhileFencedThenOnceSettled) {
 
 INSTANTIATE_TEST_SUITE_P(Cells, CraftFenceMatrixTest, ::testing::ValuesIn(fence_cells()),
                          [](auto const& info) { return std::string{info.param.name}; });
+
+// ── Case 7: a joiner ─────────────────────────────────────────────────────────
+//
+// A replica that joined empty (a replacement member) holds nothing below the client's swap to it: every slot went to
+// the member it replaces, and an acked one may be on just one other member. Until it holds every slot below the first
+// write the client sent it directly, its lack of a slot is no evidence.
+
+// One-block client write at dlsn in the device's session.
+auto client_write(CraftReplDev& dev, int64_t dlsn) {
+    static std::array< uint8_t, k_page_size > buf{};
+    sisl::sg_list data;
+    data.size = k_page_size;
+    data.iovs.push_back(iovec{buf.data(), buf.size()});
+    return homeblocks::detail::sync_get(
+        dev.write(craft::client_hdr{dev.term(), -1, -1}, dlsn, 0, k_page_size, std::move(data)));
+}
+
+TEST_F(CraftPreResolutionTest, AJoinerIsMarkedDurablyAndPendingUntilItHoldsTheSlotsUpToTheSwapPoint) {
+    auto* store = with_store();
+    EXPECT_FALSE(dev_->pending_joiner()) << "an original member";
+    ASSERT_TRUE(dev_->mark_joiner());
+    ASSERT_TRUE(store->saved);
+    EXPECT_EQ(store->saved->joiner, 1) << "durable before it serves";
+    EXPECT_TRUE(dev_->pending_joiner()) << "the client hasn't said where it swapped it in";
+    EXPECT_EQ(dev_->first_target(), -1);
+
+    // The client sends it writes above J, and some at or below: none of them is the swap point.
+    ASSERT_TRUE(client_write(*dev_, 3));
+    ASSERT_TRUE(client_write(*dev_, 7));
+    EXPECT_EQ(dev_->first_target(), -1) << "a write sets no swap point";
+    EXPECT_TRUE(dev_->pending_joiner());
+
+    // The client swapped it in at J = 5, and says so: saved before the answer.
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, 5)));
+    EXPECT_EQ(dev_->first_target(), 6);
+    EXPECT_EQ(store->saved->first_target, 6);
+    // A swap point outside the session is refused.
+    auto const stale = homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term() + 1, -1, -1}, 5));
+    ASSERT_FALSE(stale);
+    EXPECT_EQ(stale.error(), craft::make_error_condition(craft::craft_error::STALE_TERM));
+    // J + 1 is saved: a J it would overflow is refused.
+    auto const too_far = homeblocks::detail::sync_get(
+        dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, std::numeric_limits< int64_t >::max()));
+    ASSERT_FALSE(too_far);
+    EXPECT_EQ(too_far.error(), std::make_error_condition(std::errc::invalid_argument));
+    EXPECT_EQ(dev_->first_target(), 6);
+
+    // Its catch-up brings commit_lsn to 4: still short of J.
+    dev_->seed_commit_lsn(4);
+    EXPECT_TRUE(dev_->pending_joiner());
+    // Then to J: it holds every slot up to the swap point, an ordinary member from then on.
+    dev_->seed_commit_lsn(5);
+    EXPECT_FALSE(dev_->pending_joiner());
+    EXPECT_EQ(store->saved->joiner, 1) << "not saved yet";
+    // The client's repeat waits on a save, which holds the cleared flag.
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, 5)));
+    EXPECT_EQ(store->saved->joiner, 0);
+    EXPECT_EQ(store->saved->first_target, 6);
+}
+
+// A joiner with no client to tell it the swap point settles on the members' word (settle_joiner_without_session()):
+// with no session ever, once it holds every other voter's last append.
+TEST_F(CraftPreResolutionTest, AJoinerWithNoSessionEverSettlesOnceItHoldsEveryVotersLastAppend) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(4);
+    ASSERT_TRUE(dev_->mark_joiner());
+    fetcher_.poll_replies = {poll_reply(1, 0, 4), poll_reply(2, 0, 2)};
+    dev_->seed_commit_lsn(3);
+    EXPECT_TRUE(settle_leaves_pending()) << "member 1 holds slot 4, this one doesn't yet";
+    EXPECT_EQ(fetcher_.follower_polls, 1) << "polled as a follower";
+    dev_->seed_commit_lsn(4);
+    EXPECT_FALSE(settle_leaves_pending());
+}
+
+// Under the leader's stand-in: its login fenced the last client on every member at its term.
+TEST_F(CraftPreResolutionTest, AJoinerSettlesUnderTheStandIn) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(4);
+    ASSERT_TRUE(dev_->mark_joiner());
+    set_session(5, /*stand-in token=*/0);
+    fetcher_.poll_replies = {poll_reply(1, 5, 4), poll_reply(2, 5, 4)};
+    dev_->seed_commit_lsn(4);
+    EXPECT_FALSE(settle_leaves_pending());
+}
+
+// Settled, it answers the poll of the login next after the sessions it knows, and no later one: a login past that may
+// follow one it missed, whose client's writes went around it.
+TEST_F(CraftPreResolutionTest, ASettledJoinerAnswersOnlyTheNextLoginsPoll) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(4);
+    ASSERT_TRUE(dev_->mark_joiner());
+    set_session(5, /*stand-in token=*/0);
+    fetcher_.poll_replies = {poll_reply(1, 5, 4), poll_reply(2, 5, 4)};
+    dev_->seed_commit_lsn(4);
+    ASSERT_FALSE(settle_leaves_pending());
+    // Still a joiner: above its commit_lsn its lack is no evidence, as it may have missed a login since.
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({5})));
+
+    auto const past = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/7, /*is_login=*/true));
+    ASSERT_FALSE(past) << "a login at 6 may have come in between";
+    EXPECT_EQ(past.error(), make_error_condition(volume_error::OFFLINE)) << "as a non-responder";
+    EXPECT_FALSE(dev_->pending_joiner()) << "refused before fencing anything";
+
+    auto const next = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/6, /*is_login=*/true));
+    ASSERT_TRUE(next) << next.error().message();
+    EXPECT_TRUE(dev_->pending_joiner()) << "fenced by that login: pending again until its client's swap point";
+}
+
+// Anything short of that evidence keeps the joiner pending: a client may still write, or a member may hold a slot.
+TEST_F(CraftPreResolutionTest, AJoinerStaysPendingWithoutEveryVotersWordOrWithAClientAbout) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(4);
+    ASSERT_TRUE(dev_->mark_joiner());
+    dev_->seed_commit_lsn(4);
+
+    fetcher_.poll_replies = {poll_reply(1, 0, 4)};
+    EXPECT_TRUE(settle_leaves_pending()) << "member 2 silent: it may hold a slot no other has";
+
+    fetcher_.poll_replies = {poll_reply(1, 0, 4), poll_reply(2, 1, 4)};
+    EXPECT_TRUE(settle_leaves_pending()) << "member 2 knows of a session this one hasn't seen";
+
+    fetcher_.poll_replies = {poll_reply(1, 0, 4), poll_reply(2, 0, 4, /*fence=*/1)};
+    EXPECT_TRUE(settle_leaves_pending()) << "a login is fencing member 2";
+
+    fetcher_.poll_replies = {poll_reply(1, 0, 4), poll_reply(2, 0, 4)};
+    fetcher_.on_poll = [this] { raise_login_fence(1); };
+    EXPECT_TRUE(settle_leaves_pending()) << "a login committed here during the poll";
+    fetcher_.on_poll = nullptr;
+
+    raise_login_fence(0);
+    set_session(5, /*client token=*/7);
+    fetcher_.poll_replies = {poll_reply(1, 5, 4), poll_reply(2, 5, 4)};
+    EXPECT_TRUE(settle_leaves_pending()) << "a client's session: it tells the swap point";
+    EXPECT_EQ(fetcher_.follower_polls, 4) << "no poll with a client in session";
+
+    set_logged_out(5);
+    EXPECT_TRUE(settle_leaves_pending()) << "logged out, not yet stood in for: a member may still take its writes";
+
+    set_session(6, /*stand-in token=*/0);
+    fetcher_.poll_replies = {poll_reply(1, 6, 4), poll_reply(2, 6, 4)};
+    EXPECT_FALSE(settle_leaves_pending()) << "the stand-in's session: settled";
+
+    // Still a joiner: a client's session may route around it, so it waits for that client's swap point.
+    set_session(7, /*client token=*/9);
+    EXPECT_TRUE(dev_->pending_joiner()) << "a client logged in: pending again";
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{.term = 7, .client_token = 9}, 4)));
+    EXPECT_FALSE(dev_->pending_joiner()) << "the client swapped it in at 4, and it holds slot 4";
+}
+
+TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoPeerFetch) {
+    with_store();
+    dev_->seed_lsns(3, {2, 3});
+    ASSERT_TRUE(dev_->mark_joiner());
+    auto refused = homeblocks::detail::sync_get(dev_->fetch_data({2, 3}));
+    ASSERT_FALSE(refused) << "its lack of a slot would count toward an Empty verdict";
+    EXPECT_EQ(refused.error(), make_error_condition(volume_error::OFFLINE)) << "as a non-responder";
+
+    // At or below its commit_lsn it holds every slot or its verdict, as any member does: answered, though pending.
+    dev_->seed_commit_lsn(2);
+    dev_->mark_empty_for_test(2);
+    ASSERT_TRUE(dev_->pending_joiner());
+    auto const held = homeblocks::detail::sync_get(dev_->fetch_data({2}));
+    ASSERT_TRUE(held) << held.error().message();
+    ASSERT_EQ(held->size(), 1u);
+    EXPECT_TRUE(held->front().is_empty);
+    EXPECT_FALSE(homeblocks::detail::sync_get(dev_->fetch_data({2, 3}))) << "it lacks 3, above its commit_lsn";
+
+    // Above it, what it holds is evidence as anyone's, and may be the only copy left once a member fails: a leader that
+    // can't fetch it can't publish the Sync this joiner needs to catch up. Only a slot it lacks there is refused.
+    dev_->mark_empty_for_test(3);
+    auto const above = homeblocks::detail::sync_get(dev_->fetch_data({3}));
+    ASSERT_TRUE(above) << above.error().message();
+    ASSERT_EQ(above->size(), 1u);
+    EXPECT_TRUE(above->front().is_empty);
+}
+
+// A pending joiner answers no login poll, its own as a leader included: with the member holding an acked slot down,
+// its last_append_lsn could set the login's watermark below that slot, and the login would truncate it. Other polls
+// (a Sync's target, the lease) it answers.
+TEST_F(CraftPreResolutionTest, APendingJoinerAnswersNoLoginPoll) {
+    with_store();
+    dev_->seed_lsns(3, {});
+    ASSERT_TRUE(dev_->mark_joiner());
+    auto login = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/true));
+    ASSERT_FALSE(login);
+    EXPECT_EQ(login.error(), make_error_condition(volume_error::OFFLINE)) << "as a non-responder";
+    EXPECT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/false)));
+
+    // Caught up to the client's swap point, it answers login polls again.
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, 4)));
+    dev_->seed_commit_lsn(4);
+    EXPECT_TRUE(homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(/*term=*/0, /*is_login=*/true)));
+}
+
+// Leading while pending (it hands leadership off, but may lead meanwhile), it counts itself among no lackers: self
+// and one responder lacking 3 would otherwise be a quorum of 3, and void a slot acked by the member it replaced.
+TEST_F(CraftPreResolutionTest, APendingJoinerLeaderIssuesNoFreshEmpty) {
+    with_store();
+    dev_->seed_lsns(5, {3});
+    fetcher_.response = {QuorumSlotResponse{}};
+    ASSERT_TRUE(dev_->mark_joiner());
+
+    auto r = do_pre_resolve(/*upto=*/5);
+
+    ASSERT_TRUE(r.has_value());
+    EXPECT_TRUE(r->empty_slots.empty());
+    EXPECT_EQ(r->unresolved, (std::vector< int64_t >{3}));
+    EXPECT_TRUE(dev_->is_missing(3));
+}
 
 } // namespace
 } // namespace homeblocks

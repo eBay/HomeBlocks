@@ -159,6 +159,13 @@ async_result< craft::read_result > async_read(volume_handle const& vol, craft::c
     co_return co_await vol->craft_dev()->read(hdr, read_lsn, addr, len, std::move(dest));
 }
 
+async_status swap_point(volume_handle const& vol, craft::client_hdr hdr, int64_t j) {
+    if (!vol) co_return no_craft_backend();
+    vol_io_guard const guard{vol};
+    if (auto const err = craft_unavailable(vol, "swap_point")) co_return std::unexpected(*err);
+    co_return co_await vol->craft_dev()->swap_point(hdr, j);
+}
+
 async_result< craft::lsn_pair > keep_alive(volume_handle const& vol, craft::client_hdr hdr) {
     if (!vol) co_return no_craft_backend();
     vol_io_guard const guard{vol};

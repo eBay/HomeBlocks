@@ -994,6 +994,26 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
     bool raised = false;
     {
         std::lock_guard lk{state_mu_};
+        // A pending joiner's last_append_lsn says nothing of the slots below the client's swap to it: counted toward a
+        // login's quorum, with the member that holds an acked slot down, it could set the watermark below that slot,
+        // and the login would truncate it. It answers no login poll, as a non-responder; its own, as a leader,
+        // included, so it leads no login either (it hands leadership off). Checked under the lock the reply is read
+        // and the fence raised under: a login applied in between would make it pending after the check.
+        if (is_login && pending_joiner_locked()) {
+            LOGD("login poll rejected: a joiner still catching up to the client's swap point");
+            co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+        }
+        // A joiner settled with no client (still a joiner, not pending) holds every slot of the sessions it knows. It
+        // may have missed a login since (neither polled nor applied it yet), and that client's writes may have gone
+        // around it: then this login's term is past the next one after those it knows, since a leader picks one above
+        // every session, fence and abort it knows of (next_login_term_locked()), the missed login's included. It
+        // answers only the login next after them.
+        if (is_login && durable_.joiner && term != std::max(state_.term, aborted_upto_) + 1) {
+            LOGD("login poll rejected: a joiner settled at session term {} (aborted up to {}), polled for {}: it may "
+                 "have missed a login",
+                 state_.term, aborted_upto_, term);
+            co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+        }
         // The RAFT-term fence again, under the lock note_raft_term() records a term under: a term recorded after the
         // responder's first check is seen here, before the poll fences anything.
         if (requester_raft_term != 0 && requester_raft_term < durable_.raft_term) {
@@ -1883,6 +1903,10 @@ void CraftReplDev::try_unfinished_login_cleanup() {
             mark_done(requested);
         else
             LOGW("on_become_leader: ending an unfinished login failed ({}) -- retried", r.error().message());
+        auto attempted = dev->unfinished_login_attempted_.load(std::memory_order_acquire);
+        while (
+            attempted < requested &&
+            !dev->unfinished_login_attempted_.compare_exchange_weak(attempted, requested, std::memory_order_acq_rel)) {}
         shared< sisl::async::value_awaitable< bool > > idle;
         {
             std::lock_guard lk{dev->state_mu_};
@@ -3493,6 +3517,49 @@ async_result< craft::lsn_pair > CraftReplDev::keep_alive(craft::client_hdr hdr) 
     co_return craft::lsn_pair{state_.commit_lsn, state_.last_append_lsn};
 }
 
+// ─── swap point (Case 7) ─────────────────────────────────────────────────────
+// The client swapped this member in at J (craft_client replace_member(): every dLSN above J is sent here, and some at
+// or below may be too). Saved before the answer, so a restart keeps it: until commit_lsn reaches J, this joiner's
+// lack of a slot is no evidence (pending_joiner()).
+async_status CraftReplDev::swap_point(craft::client_hdr hdr, int64_t j) {
+    auto const admission = admit_op();
+    if (!admission) co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
+    if (faulted_.load(std::memory_order_acquire)) {
+        LOGE("swap_point rejected: partition permanently faulted");
+        co_return std::unexpected(make_error_condition(volume_error::INTERNAL_ERROR));
+    }
+    // J + 1 is what's saved: INT64_MAX would overflow it.
+    if (j < -1 || j == std::numeric_limits< int64_t >::max()) {
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
+    bool save = false;
+    {
+        std::lock_guard lock{state_mu_};
+        // The fences a write checks: a committed login waiting to apply, or a login poll replacing the session. A
+        // fenced session's J is no longer the client's word: its next session tells every member that login's L as
+        // its swap point (craft_client 0.9.1).
+        if (!session_current_locked(hdr.term) || logged_out_at_locked(hdr.term) || write_quiesced_locked(hdr.term)) {
+            LOGW("swap_point rejected: session {} not current or fenced (term {}, login fence {}, poll fence {})",
+                 hdr.term, state_.term, login_fence_term_, fence_term_);
+            co_return std::unexpected(craft::make_error_condition(craft::craft_error::STALE_TERM));
+        }
+        note_client_contact();
+        // Only a joiner waits on it; an ordinary member holds the slots the client sent before its swap already. The
+        // client's J is the swap point: a write it sent here may carry a dLSN at or below J, so no write sets it.
+        // Every such call waits on a save, a repeat too: one before it may have failed, or not finished, and a member
+        // that settled since has its cleared joiner flag to save.
+        if (durable_.joiner && durable_.first_target != j + 1) {
+            durable_.first_target = j + 1;
+            LOGI("joiner: the client swapped it in at J={}: pending until commit_lsn reaches it", j);
+        }
+        save = durable_.joiner || durable_.first_target == j + 1;
+    }
+    if (save) {
+        if (auto r = co_await persist_state(); !r) co_return r;
+    }
+    co_return ok();
+}
+
 // ─── client-liveness watchdog (S7) ───────────────────────────────────────────
 
 void CraftReplDev::touch_watchdog() {
@@ -4183,6 +4250,16 @@ async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector<
     kinds.reserve(lsns.size());
     {
         std::lock_guard lk{state_mu_};
+        // A joiner's lack of a slot above its commit_lsn is no evidence: asked for one it lacks, it answers as a member
+        // behind an install barrier does, as a non-responder. What it holds there (the client's writes since its swap
+        // point, the Empty verdicts of committed Syncs) is evidence as anyone's, and may be the only copy left: a
+        // leader that can't fetch it can't publish the Sync this joiner needs to catch up. At or below its commit_lsn
+        // it holds each slot or its Empty verdict, as every member does (none is missing there). Until the client's
+        // swap point clears the joiner flag, settled with no client included: one that missed a login since can't
+        // tell that client's writes went around it.
+        pending_joiner_locked(); // clears the flag once it reached the swap point
+        bool const joiner = durable_.joiner != 0;
+        auto const commit_lsn = state_.commit_lsn;
         for (int64_t lsn : lsns) {
             if (lsn >= 0 && lsn <= std::max(reclaimed_upto_, reclaim_target_)) {
                 // Held here, and reclaimed from the journal since (or by the reclaim running): the batch fails.
@@ -4198,6 +4275,11 @@ async_result< std::vector< JournalSlot > > CraftReplDev::fetch_data(std::vector<
                 kinds.push_back(SlotKind::Empty);
             } else if (lsn >= 0 && lsn <= state_.last_append_lsn && !missing_lsns_.contains(lsn)) {
                 kinds.push_back(SlotKind::Present);
+            } else if (joiner && lsn > commit_lsn) {
+                LOGD("fetch_data rejected: a joiner not yet at the client's swap point lacks lsn={}, above its "
+                     "commit_lsn {}",
+                     lsn, commit_lsn);
+                co_return std::unexpected(make_error_condition(volume_error::OFFLINE));
             } else {
                 kinds.push_back(SlotKind::Absent);
             }
@@ -5371,7 +5453,9 @@ constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" littl
 // image decodes with it 0: the fence then starts from the entries committed after the restart.
 // v8 adds hold_superseded_from: a v7 or older image decodes with it unknown (CraftDurableState::k_hold_unknown).
 // v9 adds the held blocks no record names, counted in the header and stored at the image's end; older images hold none.
-constexpr uint32_t k_durable_version = 9;
+// v10 adds the joiner flag and its first target at the header's end; an older image is no joiner's.
+constexpr uint32_t k_durable_version = 10;
+constexpr uint32_t k_durable_version_v9 = 9;
 constexpr uint32_t k_durable_version_v8 = 8;
 constexpr uint32_t k_durable_version_v7 = 7;
 constexpr uint32_t k_durable_version_v6 = 6;
@@ -5413,8 +5497,12 @@ struct DurableHeaderV7 : DurableHeaderV6 {
 struct DurableHeaderV8 : DurableHeaderV7 {
     int64_t hold_superseded_from;
 };
-struct DurableHeader : DurableHeaderV8 {
+struct DurableHeaderV9 : DurableHeaderV8 {
     uint32_t n_held;
+};
+struct DurableHeader : DurableHeaderV9 {
+    uint8_t joiner;
+    int64_t first_target;
 };
 struct HeldRecord {
     int64_t replacing;
@@ -5428,7 +5516,9 @@ static_assert(sizeof(DurableHeaderV6) == sizeof(DurableHeaderV5) + 5 * sizeof(in
               "the image header is packed");
 static_assert(sizeof(DurableHeaderV7) == sizeof(DurableHeaderV6) + sizeof(uint64_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV8) == sizeof(DurableHeaderV7) + sizeof(int64_t), "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV8) + sizeof(uint32_t), "the image header is packed");
+static_assert(sizeof(DurableHeaderV9) == sizeof(DurableHeaderV8) + sizeof(uint32_t), "the image header is packed");
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV9) + sizeof(uint8_t) + sizeof(int64_t),
+              "the image header is packed");
 static_assert(sizeof(HeldRecord) == 24, "the image's held records are packed");
 struct PinRecord {
     int64_t raft_idx;
@@ -5492,6 +5582,8 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.raft_term = s.raft_term;
     h.hold_superseded_from = s.hold_superseded_from;
     h.n_held = static_cast< uint32_t >(s.held_blocks.size());
+    h.joiner = s.joiner;
+    h.first_target = s.first_target;
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
                                s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecordV6) +
                                frees * sizeof(int64_t) + s.retain_pins.size() * sizeof(PinRecord) +
@@ -5559,9 +5651,13 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     h.raft_term = 0;                                            // no fence known
     h.hold_superseded_from = CraftDurableState::k_hold_unknown; // written by code that freed at the durable frontier
     h.n_held = 0;                                               // nothing held without a record
+    h.joiner = 0;                                               // its members all predate joining
+    h.first_target = -1;
     size_t hsize;
     if (h.version == k_durable_version) {
         hsize = sizeof(DurableHeader);
+    } else if (h.version == k_durable_version_v9) {
+        hsize = sizeof(DurableHeaderV9); // no joiner
     } else if (h.version == k_durable_version_v8) {
         hsize = sizeof(DurableHeaderV8); // no held blocks saved
     } else if (h.version == k_durable_version_v7) {
@@ -5595,7 +5691,10 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                         .install_gate_floor = h.install_gate_floor,
                         .install_raft_idx = h.install_raft_idx,
                         .raft_term = h.raft_term,
-                        .hold_superseded_from = h.hold_superseded_from};
+                        .hold_superseded_from = h.hold_superseded_from,
+                        .joiner = h.joiner,
+                        .first_target = h.first_target};
+    if (h.joiner > 1 || h.first_target < -1) return std::nullopt;
     int64_t prev = -1;
     for (uint32_t i = 0; i < h.n_empty; ++i) {
         int64_t lsn;
@@ -5771,6 +5870,15 @@ unique< CraftStateStore > make_homestore_state_store(volume_id_t vol_id, homesto
 }
 
 // Keeps the image when the record has one, for whoever looks at it later.
+void seed_craft_state(volume_id_t vol_id, homestore::superblk< craft_state_sb_t >& sb, CraftDurableState const& s) {
+    auto const image = encode_durable_state(s);
+    sb.create(static_cast< uint32_t >(sizeof(craft_state_sb_t) + image.size()));
+    sb->vol_id = vol_id;
+    sb->image_len = static_cast< uint32_t >(image.size());
+    std::memcpy(sb.raw_buf()->bytes() + sizeof(craft_state_sb_t), image.data(), image.size());
+    sb.write();
+}
+
 void mark_craft_state_faulted(volume_id_t vol_id, homestore::superblk< craft_state_sb_t >& sb) {
     if (!valid_state_record(vol_id, sb)) {
         sb.create(static_cast< uint32_t >(sizeof(craft_state_sb_t)));
@@ -6458,11 +6566,16 @@ CraftReplDev::pre_resolve_slots(int64_t upto, uint64_t term,
         co_return std::unexpected(no_evidence);
     }
 
-    // Every candidate is a slot this leader lacks, so it counts itself among the members lacking it.
-    bool const quorum_lacks = tally.has_quorum();
-    if (!quorum_lacks)
+    // Every candidate is a slot this leader lacks, so it counts itself among the members lacking it. Unless it is a
+    // pending joiner, whose lack is no evidence (pending_joiner()): it hands leadership off, and meanwhile issues none.
+    bool const self_pending = pending_joiner();
+    bool const quorum_lacks = !self_pending && tally.has_quorum();
+    if (self_pending) {
+        LOGW("pre_resolve_slots: this leader is a joiner still catching up -- no fresh Empty verdicts");
+    } else if (!quorum_lacks) {
         LOGW("pre_resolve_slots: {} distinct voter(s) + self < quorum {} -- no fresh Empty verdicts", tally.counted(),
              tally.quorum_size());
+    }
 
     auto const term_changed = [this, term] {
         std::lock_guard lk{state_mu_};
@@ -7426,6 +7539,102 @@ void CraftReplDev::hold_new_replica_for_install() {
     catch_up_held_ = true;
     install_barrier_durable_ = false; // begin_snapshot_install() drains, then saves it
     LOGI("snapshot install: barrier up on a new replica, saved when the install begins");
+}
+
+status CraftReplDev::mark_joiner() {
+    {
+        std::lock_guard lk{state_mu_};
+        if (durable_.joiner) return ok();
+        durable_.joiner = 1;
+        durable_.first_target = -1;
+    }
+    if (auto r = detail::sync_get(persist_state()); !r) {
+        // A restart would take the empty replica for an original member: it serves nothing instead.
+        LOGE("marking the replica a joiner: persisting failed: {} -- faulting it", r.error().message());
+        fault();
+        return r;
+    }
+    LOGI("a joiner: its lack of a slot is no evidence until it holds every slot up to the client's swap point");
+    return ok();
+}
+
+bool CraftReplDev::pending_joiner() {
+    std::lock_guard lk{state_mu_};
+    return pending_joiner_locked();
+}
+
+bool CraftReplDev::pending_joiner_locked() {
+    if (!durable_.joiner) return false;
+    if (durable_.first_target >= 0 && state_.commit_lsn >= durable_.first_target - 1) {
+        // It holds every slot below the first one the client sent it: an ordinary member from here on, saved with the
+        // next image.
+        durable_.joiner = 0;
+        LOGI("joiner caught up: commit_lsn={} reached the client's swap point ({})", state_.commit_lsn,
+             durable_.first_target - 1);
+        return false;
+    }
+    // Settled with no client (settle_joiner_without_session()): for that clientless session only. A client's session
+    // may still route its writes around this member (one that never swapped it in), so it waits for that client's
+    // swap point again.
+    return !(clientless_settled_term_ && clientless_term_locked() == clientless_settled_term_);
+}
+
+// The session term when no client can write here: none ever (term 0: a login's term is never 0, so no write carries
+// it), or the leader's stand-in's, whose login fenced the last client's term on every member that took it. Not a
+// session merely logged out: its term is unchanged, so a member that hasn't applied the logout yet still takes the
+// old client's writes; the leader stands in for it a lease later (check_lease()). And no login on its way (its fence
+// above the session) to start one.
+std::optional< uint64_t > CraftReplDev::clientless_term_locked() const {
+    auto const term = state_.term;
+    if (login_fence_term_ > term || fence_term_ > term) return std::nullopt;
+    if (term == 0) return term;
+    if (state_.client_token == k_stand_in_token && !logged_out_at_locked(term)) return term;
+    return std::nullopt;
+}
+
+sisl::async::task< void > CraftReplDev::settle_joiner_without_session(uint32_t timeout_ms) {
+    auto self = shared_from_this();
+    // Not while a snapshot installs or a log replays here: commit_lsn and the session aren't this member's yet.
+    if (snapshot_installing() || !pending_joiner() || !raft_proposer_ || !peer_fetcher_) co_return;
+    std::optional< uint64_t > term;
+    {
+        std::lock_guard lk{state_mu_};
+        if (catch_up_held_) co_return;
+        term = clientless_term_locked();
+    }
+    if (!term) co_return;
+    // As a follower: a joiner that led for a while, then handed off, is no deposed leader asking.
+    auto const polled = co_await peer_fetcher_->poll_every_member_lsns_as_follower(*term, timeout_ms);
+    if (!polled) co_return;
+    // Every voter but this member: one silent may hold a slot no other has. Each at this member's session term, with no
+    // login fencing it past it: a member ahead knows of a session (with writes or not) this one hasn't seen.
+    auto const me = raft_proposer_->my_id();
+    int64_t highest = -1;
+    for (auto const& voter : raft_proposer_->voters()) {
+        if (voter == me) continue;
+        auto const it = std::ranges::find_if(*polled, [&voter](auto const& r) { return r.member == voter; });
+        if (it == polled->end()) co_return;
+        if (it->reply.term != *term || it->reply.fence_term > *term) {
+            LOGD("joiner: member {} is at session term {} (fence {}), this one at {}: not settled",
+                 boost::uuids::to_string(voter), it->reply.term, it->reply.fence_term, *term);
+            co_return;
+        }
+        highest = std::max(highest, it->reply.lsns.last_append_lsn);
+    }
+    if (snapshot_installing()) co_return;
+    // Checked again under the lock that clears the flag: a login meanwhile keeps it.
+    std::lock_guard lk{state_mu_};
+    if (catch_up_held_ || clientless_term_locked() != term) co_return;
+    if (!durable_.joiner || state_.commit_lsn < highest) co_return;
+    clientless_settled_term_ = term;
+    LOGI("joiner settled with no client (session term {}): commit_lsn={} holds every member's last append ({}); "
+         "pending again under a client's session until its swap point",
+         *term, state_.commit_lsn, highest);
+}
+
+int64_t CraftReplDev::first_target() const {
+    std::lock_guard lk{state_mu_};
+    return durable_.first_target;
 }
 
 result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds timeout, int64_t snapshot_idx) {

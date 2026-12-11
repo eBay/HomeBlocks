@@ -2571,10 +2571,19 @@ TEST_F(CraftRaftEntriesTest, QueuedLoginFencesOldSessionWritesAtCommit) {
     auto new_session = write_at(/*term=*/5, /*dlsn=*/6); // not admitted until the login applies
     ASSERT_FALSE(new_session.has_value());
     EXPECT_EQ(new_session.error(), stale);
+    // The old session's swap point is fenced as its writes are (Case 7): its J is no longer the client's word.
+    auto const swap_at = [this](uint64_t term) {
+        return homeblocks::detail::sync_get(
+            dev_->swap_point(craft::client_hdr{.term = term, .commit_lsn = -1, .all_committed_lsn = -1}, /*j=*/3));
+    };
+    auto old_swap = swap_at(/*term=*/0);
+    ASSERT_FALSE(old_swap.has_value());
+    EXPECT_EQ(old_swap.error(), stale);
 
     held.reset();
 
     EXPECT_TRUE(write_at(/*term=*/5, /*dlsn=*/6).has_value());
+    EXPECT_TRUE(swap_at(/*term=*/5).has_value());
 }
 
 // An old-session write already in flight when the login commits isn't acked either: its post-flight check sees the
@@ -3038,10 +3047,29 @@ TEST_F(CraftRaftEntriesTest, ASyncBehindALogoutIsRejected) {
     EXPECT_TRUE(dev_->is_empty_slot(6));
 }
 
+// A joiner's mark survives a restart (Case 7): the record it was seeded with, before the volume's superblock, restores
+// it, and so does a later image. It ends as it would have: once commit_lsn reaches the client's swap point J
+// (first_target - 1).
+TEST_F(CraftRaftEntriesTest, AJoinersMarkSurvivesARestart) {
+    restart(CraftDurableState{.joiner = 1}, {});
+    EXPECT_TRUE(dev_->pending_joiner()) << "the seeded record: the client hasn't written here yet";
+    EXPECT_EQ(dev_->first_target(), -1);
+
+    restart(CraftDurableState{.durable_commit_lsn = 3, .joiner = 1, .first_target = 5}, {});
+    EXPECT_TRUE(dev_->pending_joiner()) << "slot 4 is still to fetch";
+    EXPECT_EQ(dev_->first_target(), 5);
+
+    restart(CraftDurableState{.durable_commit_lsn = 4, .joiner = 1, .first_target = 5}, {});
+    EXPECT_FALSE(dev_->pending_joiner()) << "every slot below the client's first write here";
+
+    restart(std::nullopt, {});
+    EXPECT_FALSE(dev_->pending_joiner()) << "no record: an original member's new partition";
+}
+
 // ── codec ──
 
-// v9 carries the superseded blocks held with no record naming them, v8 where superseded blocks started being held, v7
-// the RAFT term of the entries committed, v6 a snapshot
+// v10 carries the joiner flag and its first target, v9 the superseded blocks held with no record naming them, v8 where
+// superseded blocks started being held, v7 the RAFT term of the entries committed, v6 a snapshot
 // install's journal floor, read gate and snapshot index and the RetainFrom pins, v5 logged_out_term, v4 the fence and
 // aborted_upto. An older image decodes with the fields it lacks at their defaults, because none of them existed when it
 // was written; a v7 or older one with the hold unknown, as the code that wrote it freed superseded blocks earlier.
@@ -3060,27 +3088,29 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     s.hold_superseded_from = 14;
     s.held_blocks = {CraftHeldBlock{.replacing = 15, .chunk = 2, .blk = 77},
                      CraftHeldBlock{.replacing = 16, .chunk = 3, .blk = 5}};
+    s.joiner = 1;
+    s.first_target = 42;
     {
-        auto const v9 = encode_durable_state(s);
-        auto const d9 = decode_durable_state(v9.data(), v9.size());
-        ASSERT_TRUE(d9);
-        EXPECT_EQ(*d9, s);
-        auto img = v9;
+        auto const cur = encode_durable_state(s);
+        auto const d = decode_durable_state(cur.data(), cur.size());
+        ASSERT_TRUE(d);
+        EXPECT_EQ(*d, s);
+        auto img = cur;
         img.resize(img.size() - 1); // a held record cut short
         EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
     }
     s.held_blocks.clear();
     {
-        auto const v9 = encode_durable_state(s);
+        auto const cur = encode_durable_state(s);
         auto bad = s;
         bad.install_voided.clear();
         auto img = encode_durable_state(bad);
-        img.insert(img.end(), v9.end() - sizeof(int64_t), v9.end()); // a voided dLSN the header doesn't count
+        img.insert(img.end(), cur.end() - sizeof(int64_t), cur.end()); // a voided dLSN the header doesn't count
         EXPECT_FALSE(decode_durable_state(img.data(), img.size()));
     }
     // The older images below are cut from one with nothing voided and nothing held, as those end the image.
     s.install_voided.clear();
-    auto const v9 = encode_durable_state(s);
+    auto const cur = encode_durable_state(s);
 
     constexpr size_t k_v3_header = 8 + 4 * 4 + 5 * 8;
     constexpr size_t k_v4_header = k_v3_header + 2 * sizeof(uint64_t);
@@ -3090,23 +3120,44 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     constexpr size_t k_v7_header = k_v6_header + sizeof(uint64_t); // the RAFT term
     constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);  // where superseded blocks started being held
     constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t); // the held blocks' count
+    constexpr size_t k_v10_header = k_v9_header + sizeof(uint8_t) + sizeof(int64_t); // the joiner and its first target
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
-    auto const older = [&v9](size_t header, uint32_t version) {
-        std::vector< uint8_t > img(v9.begin(), v9.begin() + header);
-        img.insert(img.end(), v9.begin() + k_v9_header, v9.end());
+    auto const older = [&cur](size_t header, uint32_t version) {
+        std::vector< uint8_t > img(cur.begin(), cur.begin() + header);
+        img.insert(img.end(), cur.begin() + k_v10_header, cur.end());
         std::memcpy(img.data() + 8, &version, sizeof(version));
         return img;
     };
 
+    // A joiner flag other than 0 or 1, or a first target below -1, is a malformed image.
+    {
+        auto bad = cur;
+        bad[k_v9_header] = 2;
+        EXPECT_FALSE(decode_durable_state(bad.data(), bad.size()));
+    }
+    {
+        auto bad = cur;
+        int64_t const below = -2;
+        std::memcpy(bad.data() + k_v9_header + sizeof(uint8_t), &below, sizeof(below));
+        EXPECT_FALSE(decode_durable_state(bad.data(), bad.size()));
+    }
+
+    auto const v9 = older(k_v9_header, 9); // no joiner: every member of an older image predates joining
+    auto const d9 = decode_durable_state(v9.data(), v9.size());
+    ASSERT_TRUE(d9);
+    auto expected = s;
+    expected.joiner = 0;
+    expected.first_target = -1;
+    EXPECT_EQ(*d9, expected);
+
     auto const v8 = older(k_v8_header, 8); // nothing held without a record saved
     auto const d8 = decode_durable_state(v8.data(), v8.size());
     ASSERT_TRUE(d8);
-    EXPECT_EQ(*d8, s);
+    EXPECT_EQ(*d8, expected);
 
     auto const v7 = older(k_v7_header, 7); // superseded blocks freed at the durable frontier
     auto const d7 = decode_durable_state(v7.data(), v7.size());
     ASSERT_TRUE(d7);
-    auto expected = s;
     expected.hold_superseded_from = CraftDurableState::k_hold_unknown;
     EXPECT_EQ(*d7, expected);
 
@@ -4727,13 +4778,14 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
 
     constexpr size_t k_v5_header = 8 + 4 * 4 + 5 * 8 + 3 * sizeof(uint64_t);
     constexpr size_t k_v7_header = k_v5_header + 5 * sizeof(int64_t) + 2 * sizeof(uint32_t) + sizeof(uint64_t);
-    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);  // hold_superseded_from
-    constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t); // the held blocks' count
+    constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);                    // hold_superseded_from
+    constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t);                   // the held blocks' count
+    constexpr size_t k_v10_header = k_v9_header + sizeof(uint8_t) + sizeof(int64_t); // the joiner and its first target
     constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
     std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);
     uint32_t const five = 5;
     std::memcpy(v5.data() + 8, &five, sizeof(five));
-    size_t off = k_v9_header;
+    size_t off = k_v10_header;
     size_t const lists = s.empty_lsns.size() * sizeof(int64_t) + s.logins.size() * 2 * sizeof(int64_t);
     v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + lists);
     off += lists;

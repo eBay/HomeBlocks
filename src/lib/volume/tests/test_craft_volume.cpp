@@ -345,17 +345,32 @@ TEST_F(CraftVolumeTest, CreateRetryReturnsTheVolume) {
     EXPECT_EQ(hb()->get_volume(id).value_or(nullptr), *first);
 }
 
-// Membership changes are not supported yet: the call answers not_supported and the group keeps its members.
-TEST_F(CraftVolumeTest, ReplaceMemberNotSupportedYet) {
+// replace_member refuses what can't be a move, and changes nothing then: the member leaving asked to drive its own
+// replacement, a member that isn't one, the same member in and out, an unknown partition. (The move itself needs more
+// than one member: test_craft_volume_multi.)
+TEST_F(CraftVolumeTest, ReplaceMemberRefusesWhatCantBeAMove) {
     auto info = craft_vol_info("craft_vol_replace");
     auto const id = info.id;
     ASSERT_TRUE(create(std::move(info)));
+    auto const me = g_helper->svc_id();
+    auto const other = boost::uuids::random_generator()();
+    auto const replace = [this](volume_id_t const& v, peer_id_t const& out, peer_id_t const& in) {
+        return homeblocks::detail::sync_get(hb()->replace_member(v, out, in));
+    };
 
-    auto const st =
-        homeblocks::detail::sync_get(hb()->replace_member(id, g_helper->svc_id(), boost::uuids::random_generator()()));
+    auto st = replace(id, me, other);
     ASSERT_FALSE(st);
-    EXPECT_EQ(st.error(), std::errc::not_supported);
-    EXPECT_EQ(group(id)->get_replication_quorum(), std::vector< homestore::replica_id_t >{g_helper->svc_id()});
+    EXPECT_EQ(st.error(), std::errc::invalid_argument) << "asked of the member leaving";
+    st = replace(id, other, boost::uuids::random_generator()());
+    ASSERT_FALSE(st);
+    EXPECT_EQ(st.error(), std::errc::invalid_argument) << "out isn't a member";
+    st = replace(id, other, other);
+    ASSERT_FALSE(st);
+    EXPECT_EQ(st.error(), std::errc::invalid_argument) << "the same member in and out";
+    st = replace(boost::uuids::random_generator()(), other, boost::uuids::random_generator()());
+    ASSERT_FALSE(st);
+    EXPECT_EQ(st.error(), volume_error::UNKNOWN_VOLUME);
+    EXPECT_EQ(group(id)->get_replication_quorum(), std::vector< homestore::replica_id_t >{me});
 }
 
 TEST_F(CraftVolumeTest, CreateRejectsInvalidRequests) {

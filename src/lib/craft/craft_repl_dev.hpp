@@ -288,6 +288,12 @@ public:
                                                                                     uint32_t timeout_ms) {
         return poll_quorum_lsns(term, /*is_login=*/false, timeout_ms);
     }
+    // The same, sent as a follower: with no leadership term, so no responder refuses it as from a deposed leader. For
+    // a member asking for itself (a joiner settling with no session), not for a leader's round.
+    virtual async_result< std::vector< QuorumLsnResponse > > poll_every_member_lsns_as_follower(uint64_t term,
+                                                                                                uint32_t timeout_ms) {
+        return poll_every_member_lsns(term, timeout_ms);
+    }
     // Ranged, size-bounded variant used by catch-up (see FetchRangeResult). The default expands the ranges and
     // delegates to fetch_data, covering everything in one response (next = -1) -- correct, just unbounded -- so
     // existing transports keep working; a real transport (S9) overrides it to bound the response on the wire.
@@ -586,6 +592,12 @@ struct CraftDurableState {
     // The superseded blocks held with no journalled record naming them (version 9; empty in older images): restored at
     // a restart, removed from here, and saved, before each is freed, so a crash neither loses one nor frees it twice.
     std::vector< CraftHeldBlock > held_blocks{};
+    // A member that joined the group empty (version 10; 0 in older images, whose members all predate joining): it got
+    // its replica from a snapshot, or applied a CreateVolume that doesn't list it. Until it holds every slot up to the
+    // client's swap point, its lack of a slot is no evidence (CraftReplDev::pending_joiner()).
+    // Cleared once it does.
+    uint8_t joiner{0};
+    int64_t first_target{-1}; // J + 1, J the client's swap point (swap_point()); -1: not known yet
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -641,6 +653,10 @@ unique< CraftStateStore > make_homestore_state_store(volume_id_t vol_id, homesto
 // Marks a partition's state record faulted as CraftStateStore::mark_faulted() does, keeping its image if it has one, or
 // writes a header alone: for a partition whose device never came, so has no store.
 void mark_craft_state_faulted(volume_id_t vol_id, homestore::superblk< craft_state_sb_t >& sb);
+// Writes `s` as a new partition's first state record, before its device exists: a joiner's mark
+// (CraftDurableState::joiner), durable before the volume's superblock is, so a restart never finds the volume without
+// it. A record left without its volume (a crash between the two) is removed at boot.
+void seed_craft_state(volume_id_t vol_id, homestore::superblk< craft_state_sb_t >& sb, CraftDurableState const& s);
 
 // ─── CraftReplDev ─────────────────────────────────────────────────────────────
 //
@@ -941,6 +957,31 @@ public:
     }
     // True once the partition is permanently faulted (see faulted_): never false again.
     bool is_faulted() const { return faulted_.load(std::memory_order_acquire); }
+    // Case 7 (resync.md): this replica joined its group empty, as a replacement member does. Persisted before it
+    // returns, so a restart never takes the empty replica for one of the group's original members. Called before the
+    // replica serves peers (volume::init_craft()'s before_serving). A replica whose mark can't be persisted is faulted.
+    status mark_joiner();
+    // A joiner that doesn't yet hold every slot up to the client's swap point J (swap_point(); CraftDurableState::
+    // first_target = J + 1). A slot at or below J may have gone to the member it replaces only, and an acked one may
+    // be on just one other member: counting this replica among the members lacking it would let a resolution void an
+    // acked write. So while pending it answers no peer fetch above its commit_lsn and no login poll (OFFLINE, as behind
+    // an install barrier),
+    // issues no Empty verdict as a leader (pre_resolve_slots()), and hands leadership off (HomeBlocksImpl). Once its
+    // commit_lsn reaches J it holds them all, and is an ordinary member from then on. With no client it may settle
+    // sooner (settle_joiner_without_session()), but only while that clientless session lasts: still a joiner, it is
+    // pending again under a client's session until that client's swap point.
+    bool pending_joiner();
+    bool pending_joiner_locked();
+    // The client's swap point for this member (craft_client's swap point op), saved before the answer. STALE_TERM
+    // outside the session.
+    async_status swap_point(craft::client_hdr hdr, int64_t j);
+    int64_t first_target() const;
+    // A pending joiner of a partition with no live session (never logged in, or logged out, as the lease does to an
+    // idle one) ends pending without a client write, once every voter answers a poll and its own commit_lsn is at least
+    // each one's last_append_lsn. With no session no write can be acked, so the slots it must hold are exactly those
+    // some member holds. Without this, joiners of an idle partition would stay pending, and two of them would leave no
+    // login quorum. Leaves it pending if anything is off (a member silent, a session since); the next call tries again.
+    sisl::async::task< void > settle_joiner_without_session(uint32_t timeout_ms);
 
     // Proposes an AddExposure, AddEndpoint or RemExposure from this member, leader or not, and completes once it has
     // applied here, or with the proposal's error.
@@ -999,6 +1040,15 @@ public:
     // This member became the RAFT leader (the volume's listener): ends a login another leader left unfinished, whose
     // fence would otherwise keep the old session out until the next login (resync.md Case 5). Runs detached.
     void on_become_leader();
+    // Whether the cleanup on_become_leader() asked for hasn't finished one attempt yet (each attempt aborts every
+    // unfinished login whose fence it finds). A pending joiner leading waits for one before it hands leadership off.
+    bool unfinished_login_unattempted() const {
+        return unfinished_login_attempted_.load(std::memory_order_acquire) <
+            unfinished_login_requested_.load(std::memory_order_acquire);
+    }
+    // A login is running here (one at a time). A joiner settled with no client that leads one is pending again once its
+    // own poll fences it, and keeps leadership until that login ends.
+    bool login_running() const { return login_running_.load(std::memory_order_acquire); }
     // HomeBlocks' timer, every second: a login past craft_login_timeout_ms has its waits ended, the proposals
     // (CraftRaftProposer::expire_overdue()) and the journal writes
     // (CraftJournalBackend::expire_overdue()) past their deadline fail, and a checkpoint trigger that didn't checkpoint
@@ -1251,10 +1301,11 @@ public:
     // Seeds partition watermarks and the missing set directly, bypassing write().
     // Only compiled when _PRERELEASE is defined; never present in production binaries.
     void seed_lsns(int64_t last_append, std::initializer_list< int64_t > missing = {});
-    // Verdicts lsn Empty, as a committed Sync's verdict does, and nothing else.
+    // Verdicts lsn Empty, as a committed Sync's verdict does: the slot is resolved, no longer missing.
     void mark_empty_for_test(int64_t lsn) {
         std::lock_guard lk{state_mu_};
         empty_lsns_.insert(lsn);
+        missing_lsns_.erase(lsn);
     }
     // Seeds commit_lsn, raising last_append_lsn to it and dropping missing slots at or below it, so the state stays
     // reachable (seed_lsns only touches last_append and missing).
@@ -2009,6 +2060,8 @@ private:
     // True if a committed InternalLogout ended the session at term. Caller holds state_mu_.
     bool logged_out_at_locked(uint64_t term) const { return term != 0 && term <= logged_out_term_; }
     bool logged_out_locked() const { return logged_out_at_locked(state_.term); }
+    // The session term when no client is in session (settle_joiner_without_session()). Requires state_mu_.
+    std::optional< uint64_t > clientless_term_locked() const;
     // Releases lsn's write claim. The release that empties in_flight_write_dlsns_ resumes the drain_writes() callers on
     // this thread, one at a time; a release made while it does leaves them to it.
     void release_slot_write(int64_t lsn);
@@ -2194,6 +2247,8 @@ private:
     // pending while requested > done, and HomeBlocks' timer retries it. One runs at a time.
     std::atomic< uint64_t > unfinished_login_requested_{0};
     std::atomic< uint64_t > unfinished_login_done_{0};
+    // The latest request an attempt finished for, failed or not (unfinished_login_unattempted()).
+    std::atomic< uint64_t > unfinished_login_attempted_{0};
     // Guarded by state_mu_: a cleanup is running; stop() refuses new ones and waits for the running one
     // (unfinished_login_idle_), because a cleanup outliving the device would use its peer fetcher freed. The next
     // retry isn't before unfinished_login_retry_at_ once a voter didn't reply, because each retry polls every member
@@ -2262,6 +2317,9 @@ private:
     // rounds at a lower term are rejected (STALE_TERM), so the old session can't act while the login waits in the apply
     // queue. keep_alive changes over at the apply. Guarded by state_mu_.
     uint64_t login_fence_term_{0};
+    // The clientless session term a joiner settled at (settle_joiner_without_session()); not saved: after a restart it
+    // settles again. Guarded by state_mu_.
+    std::optional< uint64_t > clientless_settled_term_;
     // Each committed login's watermark by term, recorded at its commit with its truncation; rejected and not-newer
     // logins aren't. dropped_by_login_locked() reads it. The image keeps it too (durable_.logins), with the Empty
     // verdicts: recovery tells a dead journal record by both. Never pruned. Guarded by state_mu_.

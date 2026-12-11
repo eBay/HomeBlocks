@@ -305,6 +305,9 @@ async_status async_unmap(volume_handle const& vol, uint64_t addr, uint64_t len);
 // Returns the achieved {commit_lsn, last_append_lsn}. The dedicated commit carrier; write/read piggyback
 // it too, so there is no standalone commit() verb.
 [[nodiscard]] async_result< craft::lsn_pair > keep_alive(volume_handle const& vol, craft::client_hdr hdr);
+// The client swapped this replica in for another at dLSN J (craft_client replace_member()): a replica that joined
+// empty (Case 7) holds no slot at or below J until it fetched them, and is no evidence of any until then.
+[[nodiscard]] async_status swap_point(volume_handle const& vol, craft::client_hdr hdr, int64_t j);
 
 // ============================================= home_blocks =============================================
 
@@ -414,8 +417,23 @@ public:
     // group nor a replica.
     [[nodiscard]] virtual async_status purge_volume(volume_id_t id) = 0;
 
-    // CRAFT partition move: replaces member `out` of volume `id`'s RAFT group with `in`. Not supported yet: returns
-    // std::errc::not_supported until reconfiguration lands behind this same call.
+    // CRAFT partition move (Case 7): replaces member `out` of volume `id`'s RAFT group with `in`. Ask any member but
+    // `out`, and ask again until it answers OK: each call takes the group's leadership and does the next step, adding
+    // `in`, then, once `in` has caught up on the RAFT log, removing `out` (best effort: HomeStore retries a failed
+    // removal, and OK doesn't wait for it). Resending the same move is safe, on any member. `in` gets the partition
+    // from a snapshot or the log, and its data from its peers; it doesn't count as holding or lacking any slot until it
+    // holds every slot up to the client's swap point (CraftReplDev::pending_joiner()).
+    //  - OK: done; `in` votes, and `out` is removed or being removed.
+    //  - std::errc::operation_in_progress: a step is done or under way; ask again.
+    //  - craft::craft_error::NOT_LEADER: this member couldn't take the group's leadership; ask another one.
+    //  - craft::craft_error::NO_QUORUM: too few members other than `out` and `in` are up to start the move (answered
+    //    only before anything changed).
+    //  - craft::craft_error::INTERNAL: a step failed (HomeStore couldn't add `in`, say); a move that couldn't add `in`
+    //    is rolled back as far as it can be (`out` a voter again; no member is removed). Ask again. One whose `in`
+    //    joined despite the failure answers operation_in_progress instead, and goes on.
+    //  - std::errc::device_or_resource_busy: another move of this partition is running.
+    //  - std::errc::invalid_argument: `out` isn't a member, `in` already is, `out` == `in`, or this member is `out`.
+    //  - volume_error::UNKNOWN_VOLUME: this node holds no member of the partition.
     [[nodiscard]] virtual async_status replace_member(volume_id_t const& id, peer_id_t const& out,
                                                       peer_id_t const& in) = 0;
 

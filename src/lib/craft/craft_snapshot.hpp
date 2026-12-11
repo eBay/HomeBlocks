@@ -9,7 +9,7 @@
 //   id = 1 << 63 | region (48 bits) << 15 | batch (15 bits)       LAST_OBJ_ID = all ones: end of the snapshot
 //
 //   0 | 0       meta: the transfer identity {L, digest}, the control tuple captured at L, the volume's definition
-//               (what a member needs to create it), the region geometry and, as served, the donor
+//               (what a member needs to create it), the region geometry and, as served, the donor and its exposure
 //   r | b       r >= 1: one batch of region r, the volume over [start, end) exactly (every mapped LBA with its data
 //               and checksum; holes implicit)
 //   R+1 | 0     trailer: W_hi
@@ -101,6 +101,13 @@ struct snapshot_meta {
     // can't ask nuraft: a member behind the log learns the leader only from an append it accepts, never from a
     // snapshot. Nil in a version-1 object.
     boost::uuids::uuid donor{};
+    // The partition's exposure on the donor as it serves the meta (encode_exposure_state()'s image; this file doesn't
+    // parse it), not at L: it is kept outside the control tuple, by HomeBlocksImpl, and is replicated by its own
+    // entries, which a receiver applies after L. A later state is fine, since applying the log again from an earlier
+    // entry ends in the same state (apply_exposure_entry()). A receiver adopts it, so that a member that missed the
+    // exposure entries the snapshot covers (a joiner, or one behind the compaction) gets its auth and publishes its
+    // endpoint. Like the donor, never in a record. Empty in a version-1 or version-2 object.
+    std::vector< uint8_t > exposure{};
 
     bool operator==(snapshot_meta const&) const = default;
 };
@@ -143,6 +150,9 @@ inline constexpr uint16_t k_version = 1;
 // receive record's header), so every record stays version 1 and decodes on an older version too. Every other object
 // is version 1. A receiver on an older version can't decode a version-2 meta, and asks for it again.
 inline constexpr uint16_t k_version_meta_donor = 2;
+// A meta with a donor and an exposure (6.0.59 and later), on the wire only, as version 2. A receiver on an older
+// version asks for it again.
+inline constexpr uint16_t k_version_meta_exposure = 3;
 
 enum class msg_type : uint8_t { meta = 1, region_batch = 2, trailer = 3 };
 

@@ -196,6 +196,24 @@ private:
     shared< craft_handler > craft_handler_;                                 // guarded by craft_exposure_mu_
     // Groups still replaying their logs at boot: their state may be behind or ahead of the log until done.
     std::unordered_set< volume_id_t > craft_exposure_replaying_; // guarded by craft_exposure_mu_
+    // Groups whose last reconcile failed to publish this member's endpoint (a member that just joined or installed a
+    // snapshot may know no leader yet): reconciled again every second (retry_craft_reconciles()) until one publishes
+    // it or finds none due.
+    std::unordered_set< volume_id_t > craft_reconcile_retry_; // guarded by craft_exposure_mu_
+    // The CRAFT groups this node left (craft_left_sb_t), read at boot.
+    std::mutex craft_left_mu_;
+    superblk< craft_left_sb_t > craft_left_sb_{craft_left_meta_name}; // guarded by craft_left_mu_
+    std::set< volume_id_t > craft_left_;                              // guarded by craft_left_mu_
+    // How many departures were noted per group since boot: a create that rejoins forgets the record only if no teardown
+    // noted another while it made the replica (forget_craft_left()). Guarded by craft_left_mu_.
+    std::unordered_map< volume_id_t, uint64_t > craft_left_gen_;
+    // Groups this node is destroying itself (a delete, a create rolled back): their teardown records no departure.
+    std::unordered_set< volume_id_t > craft_not_departed_; // guarded by craft_left_mu_
+    // Departures noted while the volumes are recovered, not written yet (write_staged_craft_left()). Guarded by
+    // craft_left_mu_.
+    bool craft_left_staged_{false};
+    // Their volumes' removals, started once those departures are written. Guarded by craft_left_mu_.
+    std::vector< volume_id_t > craft_removals_staged_;
     ExposureReconciler craft_reconciler_{[this](volume_id_t id) { return reconcile_craft_exposure(id); }};
 
     // CRAFT reattaches started and not done yet, and what their waiters await: completed when the count drops to 0.
@@ -373,6 +391,39 @@ public:
     void on_craft_exposure_commit(volume_id_t const& group_id, int64_t lsn, CraftEntryType type, sisl::blob const& key,
                                   cintrusive< homestore::repl_req_ctx > const& ctx, bool replaying);
     void remove_craft_exposure(volume_id_t const& group_id);
+    // CRAFT snapshots carry the group's exposure (craft_snapshot::snapshot_meta::exposure). The image of this member's,
+    // as it serves one: an unexposed state if it has none, so a receiver drops an exposure it kept past a conceal.
+    std::vector< uint8_t > craft_exposure_image(volume_id_t const& group_id) const;
+    // Makes the exposure a received snapshot carries this member's, its record written before the handler hears of it.
+    // The snapshot is ahead of this member's log, and the entries after it apply on top. Endpoints are reconciled once
+    // the install completes, not here: a member behind its install barrier doesn't serve yet.
+    void adopt_craft_exposure(volume_id_t const& group_id, exposure_state s);
+    // A member left the group (a completed replace_member): its endpoint goes from the exposure, its record written
+    // before the handler hears of it. Runs on the RAFT commit thread, at the same entry on every member.
+    void drop_craft_endpoint(volume_id_t const& group_id, peer_id_t const& member);
+    // CRAFT: this node left the group (its replica destroyed). Saved, so a replica of it made again is a joiner.
+    // `write` false stages it in memory, for write_staged_craft_left(): inside a meta-block recovery callback, which
+    // holds HomeStore's meta lock.
+    void note_craft_group_left_here(volume_id_t const& group_id, bool write = true);
+    // Writes the departures staged, then starts the removals staged with them (stage_craft_removal()).
+    void write_staged_craft_left();
+    void stage_craft_removal(volume_id_t const& id);
+    // The group's coming teardown removes the partition (a delete, a create rolled back): no departure to record.
+    void not_a_departure(volume_id_t const& group_id);
+    // Whether this node left the group before; forget_craft_left() once a replica made again is marked a joiner.
+    // Whether this node left the group before, with the departure generation forget_craft_left() takes.
+    std::optional< uint64_t > left_craft_group(volume_id_t const& group_id);
+    // Forgets the departure, unless another was noted since `gen` (a teardown racing the rejoining create).
+    void forget_craft_left(volume_id_t const& group_id, uint64_t gen);
+    void write_craft_left_locked();
+    void on_craft_left_meta_blk_found(sisl::byte_view const& buf, void* cookie);
+    // CRAFT, every second from the sweep: a pending joiner of a partition with no session settles if it can
+    // (CraftReplDev::settle_joiner_without_session()).
+    void settle_craft_joiners();
+    // CRAFT, a move that couldn't add its new member: the task cleaned, then `out` a voter again, each best effort
+    // (replace_member()). False if `in` is a member after all, which leaves the move to complete forward.
+    sisl::async::task< bool > rollback_replace(volume_id_t id, std::string task_id, homestore::replica_member_info out,
+                                               homestore::replica_member_info in);
     void notify_craft_volume_created(volume_handle const& vol);
     bool is_craft_destroyed(volume_id_t const& id);
     // CRAFT: a group got its listener (`recovered`: its log is still to replay), or has replayed its log. Once
@@ -474,10 +525,13 @@ public:
     // CRAFT, on a worker: hands the group's RAFT leadership off if this member leads it without a replica here that
     // serves, unless it did within craft_leadership_handoff_backoff_ms (it keeps leadership; retry_craft_handoffs()
     // tries again).
-    void hand_off_craft_leadership(volume_id_t const& id);
+    // `elected`: on the election itself (on_craft_group_leader()), not a retry.
+    void hand_off_craft_leadership(volume_id_t const& id, bool elected);
     // CRAFT, every second from the same timer: hands off again the groups whose backoff is over, and checks those whose
     // replica here doesn't serve: it may have stopped after the election.
     void retry_craft_handoffs();
+    // CRAFT, every second from the same timer: reconciles again each group whose endpoint wasn't published.
+    void retry_craft_reconciles();
     // CRAFT, every second from the same timer, while craft_log_compaction_enabled and craft_snapshot_enabled (both on
     // by default): compacts the RAFT log of each group this member leads past a member the journal retention cap left
     // behind (CraftReplDev::claim_log_compaction()), so nuraft sends that member a snapshot (resync.md 4.8). One
@@ -534,8 +588,10 @@ private:
     // CRAFT: creates this member's replica of a volume a committed CreateVolume entry defines.
     // before_serving runs on the new replica's device before anything can reach it, peers included (see
     // create_craft_volume_from_snapshot()).
+    // `joiner`: the replica joins its group empty (a snapshot made it, or a CreateVolume that doesn't list this node).
     status create_craft_volume_local(volume_info&& info,
-                                     std::function< void(CraftReplDev&) > const& before_serving = {});
+                                     std::function< void(CraftReplDev&) > const& before_serving = {},
+                                     bool joiner = false);
 
     // CRAFT create_volume on the member that receives it. form_craft_volume blocks (group formation, then the wait
     // for CreateVolume), so it runs on a thread of its own, never on a reactor.
@@ -585,6 +641,8 @@ private:
     result< std::pair< volume_handle, shared< CraftReplDev > > > exposure_device(volume_id_t const& id) const;
     sisl::async::task< void > reconcile_craft_exposure(volume_id_t group_id);
     void start_craft_reconcile(volume_id_t const& group_id);
+    sisl::async::task< void > settle_craft_joiner(shared< CraftReplDev > dev, volume_handle vol,
+                                                  shared< OutstandingRef > ref, uint32_t timeout_ms);
     sisl::async::task< void > run_craft_reconcile(volume_id_t group_id, shared< OutstandingRef > ref);
     void on_craft_snapshot_receive_meta_blk_found(sisl::byte_view const& buf, void* cookie);
 

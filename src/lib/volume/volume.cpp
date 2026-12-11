@@ -174,7 +174,7 @@ bool volume::init(bool is_recovery) {
 }
 
 bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id,
-                        std::function< void(CraftReplDev&) > const& before_serving) {
+                        std::function< void(CraftReplDev&) > const& before_serving, bool joiner) {
 #ifdef _PRERELEASE
     if (iomgr_flip::instance()->test_flip("craft_create_volume_init_error")) {
         LOGI("vol={}: flip craft_create_volume_init_error set, local create fails", id_str());
@@ -224,6 +224,10 @@ bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, pee
     }
 #endif
 
+    // A joiner's mark, durable before the superblock: a restart that finds the volume finds the mark too (the device
+    // restores it from this record), and one that finds the record alone removes it. Nothing below fails before the
+    // superblock is written, so a create that fails leaves no second record behind.
+    if (joiner) { seed_craft_state(id(), craft_state_sb_, CraftDurableState{.joiner = 1}); }
     sb_.create(sizeof(vol_sb_t) + (chunk_ids.size() * sizeof(homestore::chunk_num_t)));
     sb_->init(vol_info_->page_size, vol_info_->size_bytes, vol_info_->id, vol_info_->name, vol_info_->ordinal, pdev_id,
               chunk_ids);
@@ -235,6 +239,8 @@ bool volume::init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, pee
     state_change(volume_state::ONLINE);
 
     craft_dev_ = make_craft_dev(std::move(journal), my_id); // a new partition: nothing to recover
+    // The device starts from a blank image; its mark, saved above, goes into the image it persists from now on.
+    if (joiner) { (void)craft_dev_->mark_joiner(); }
     // Before the peers can poll it: a replica created for a snapshot install is held behind its barrier first, so a
     // login's quorum never counts the empty replica.
     if (before_serving) before_serving(*craft_dev_);

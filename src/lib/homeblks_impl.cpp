@@ -590,6 +590,15 @@ void HomeBlocksImpl::on_init_complete() {
     }
     finish_received_snapshot_installs();
 
+    // The CRAFT groups this node left: before the groups replay their logs, whose CreateVolume may make a replica.
+    homestore::hs()->meta_service().register_handler(
+        craft_left_meta_name,
+        [this](homestore::meta_blk* mblk, sisl::byte_view buf, size_t size) {
+            on_craft_left_meta_blk_found(std::move(buf), reinterpret_cast< void* >(mblk));
+        },
+        nullptr /*recovery_comp_cb*/, true /* do_crc */);
+    homestore::hs()->meta_service().read_sub_sb(craft_left_meta_name);
+
     // CRAFT groups' exposures, before the groups replay their logs onto them; a gone group's goes, as its snapshot's.
     homestore::hs()->meta_service().register_handler(
         craft_exposure_meta_name,
@@ -618,6 +627,9 @@ void HomeBlocksImpl::on_init_complete() {
         std::optional< meta_subtype_vec_t >({homestore::hs()->repl_service().get_meta_blk_name()}));
 
     homestore::hs()->meta_service().read_sub_sb(volume::VOL_META_NAME);
+    // Departures noted while the volumes were read (a CRAFT volume whose group is gone): written now, out of
+    // HomeStore's meta lock, and only then those volumes' removals started.
+    write_staged_craft_left();
 
     // A volume removes its record before its superblock, so none should be left. One that is goes: a later create of
     // the same volume would write a second record for it, and every boot after that would refuse the two.
@@ -934,6 +946,8 @@ void HomeBlocksImpl::start_reaper_thread() {
             [this](void*) {
                 expire_overdue_craft_waits();
                 retry_craft_handoffs();
+                retry_craft_reconciles();
+                settle_craft_joiners();
                 compact_craft_logs();
                 publish_craft_metrics();
             },

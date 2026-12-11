@@ -253,9 +253,13 @@ public:
     static volume_handle make_craft_volume(volume_info&& info, shared< VolumeChunkSelector > volume_chunk_sel,
                                            shared< VolumeChunkSelector > index_chunk_sel, bool dynamic_chunk_alloc,
                                            VolIdxTablePtr orphan_idx, peer_id_t const& my_id,
-                                           std::function< void(CraftReplDev&) > const& before_serving = {}) {
+                                           std::function< void(CraftReplDev&) > const& before_serving = {},
+                                           bool joiner = false) {
         auto vol = std::make_shared< volume >(std::move(info), volume_chunk_sel, index_chunk_sel);
-        return vol->init_craft(dynamic_chunk_alloc, std::move(orphan_idx), my_id, before_serving) ? vol : nullptr;
+        if (!vol->init_craft(dynamic_chunk_alloc, std::move(orphan_idx), my_id, before_serving, joiner)) {
+            return nullptr;
+        }
+        return vol;
     }
 
     VolIdxTablePtr indx_table() const { return indx_tbl_; }
@@ -389,9 +393,10 @@ private:
     // destroyed automatically; if success, the repl dev will be stored in the volume object;
     //
     bool init(bool is_recovery);
-    // before_serving runs on the new device before the group's peers can poll it.
+    // before_serving runs on the new device before the group's peers can poll it. `joiner`: the replica joins its
+    // group empty (CraftReplDev::mark_joiner()), marked durably before the superblock is written.
     bool init_craft(bool dynamic_chunk_alloc, VolIdxTablePtr orphan_idx, peer_id_t const& my_id,
-                    std::function< void(CraftReplDev&) > const& before_serving);
+                    std::function< void(CraftReplDev&) > const& before_serving, bool joiner = false);
     shared< CraftReplDev > make_craft_dev(shared< homestore::home_log_store > journal, peer_id_t const& my_id);
     // Hands `dev` what was held for it, in order, and publishes it once nothing more is: the entries committed during
     // the delivery are held too, until then. Returns how many commits it delivered.
