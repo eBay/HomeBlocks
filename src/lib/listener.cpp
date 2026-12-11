@@ -187,11 +187,13 @@ void CraftGroupListener::on_destroy(homestore::group_id_t const& group_id) {
 
 static void log_member_change(homestore::group_id_t const& group_id, char const* event, std::string const& task_id,
                               homestore::replica_member_info const& out, homestore::replica_member_info const& in) {
-    LOGW("group={}: {} (task {}, out={}, in={}): membership changes are not supported yet",
-         boost::uuids::to_string(group_id), event, task_id, boost::uuids::to_string(out.id),
-         boost::uuids::to_string(in.id));
+    LOGI("group={}: {} (task {}, out={}, in={})", boost::uuids::to_string(group_id), event, task_id,
+         boost::uuids::to_string(out.id), boost::uuids::to_string(in.id));
 }
 
+// Case 7: HomeStore runs the move (HomeBlocksImpl::replace_member()). The member joining gets its replica from a
+// snapshot or the log and is a joiner until it catches up (CraftReplDev::pending_joiner()); the member leaving is
+// destroyed by HomeStore once the move completes.
 void CraftGroupListener::on_start_replace_member(std::string const& task_id,
                                                  homestore::replica_member_info const& member_out,
                                                  homestore::replica_member_info const& member_in,
@@ -199,11 +201,14 @@ void CraftGroupListener::on_start_replace_member(std::string const& task_id,
     log_member_change(group_id_, "replace member started", task_id, member_out, member_in);
 }
 
+// The member that left no longer serves the partition: its endpoint goes, so an expose answers the member that took
+// its place instead (once that one publishes its own).
 void CraftGroupListener::on_complete_replace_member(std::string const& task_id,
                                                     homestore::replica_member_info const& member_out,
                                                     homestore::replica_member_info const& member_in,
                                                     homestore::trace_id_t) {
     log_member_change(group_id_, "replace member completed", task_id, member_out, member_in);
+    hb_->drop_craft_endpoint(group_id_, member_out.id);
 }
 
 void CraftGroupListener::on_clean_replace_member_task(std::string const& task_id,
@@ -214,8 +219,8 @@ void CraftGroupListener::on_clean_replace_member_task(std::string const& task_id
 }
 
 void CraftGroupListener::on_remove_member(homestore::replica_id_t const& member, homestore::trace_id_t) {
-    LOGW("group={}: member {} removed: membership changes are not supported yet", boost::uuids::to_string(group_id_),
-         boost::uuids::to_string(member));
+    LOGI("group={}: member {} removed", boost::uuids::to_string(group_id_), boost::uuids::to_string(member));
+    hb_->drop_craft_endpoint(group_id_, member);
 }
 
 // ─── snapshots (docs/craft/resync.md 4.9) ───────────────────────────────────

@@ -414,8 +414,20 @@ public:
     // group nor a replica.
     [[nodiscard]] virtual async_status purge_volume(volume_id_t id) = 0;
 
-    // CRAFT partition move: replaces member `out` of volume `id`'s RAFT group with `in`. Not supported yet: returns
-    // std::errc::not_supported until reconfiguration lands behind this same call.
+    // CRAFT partition move (Case 7): replaces member `out` of volume `id`'s RAFT group with `in`. Ask any member but
+    // `out`, and ask again until it answers OK: the first call starts the move, and it completes in the background
+    // once `in` has caught up on the RAFT log, when `out` leaves the group and its replica is destroyed. Resending the
+    // same move is safe, on any member. `in` gets the partition from a snapshot or the log, and its data from its
+    // peers; it doesn't count as holding or lacking any slot until it holds every slot below the client's first write
+    // to it.
+    //  - OK: done; `out` has left and `in` is a voting member.
+    //  - std::errc::operation_in_progress: started, or still running; ask again.
+    //  - homestore::ReplServiceError::NOT_LEADER: this member couldn't take the group's leadership; ask another one.
+    //  - homestore::ReplServiceError::QUORUM_NOT_MET: too few members other than `out` and `in` are up to start it.
+    //  - std::errc::device_or_resource_busy: another move of this partition is running.
+    //  - std::errc::invalid_argument: `out` isn't a member, `out` == `in`, or this member is `out`.
+    //  - volume_error::UNKNOWN_VOLUME: this node holds no member of the partition.
+    //  - another homestore::ReplServiceError: HomeStore couldn't add `in` (e.g. unreachable).
     [[nodiscard]] virtual async_status replace_member(volume_id_t const& id, peer_id_t const& out,
                                                       peer_id_t const& in) = 0;
 

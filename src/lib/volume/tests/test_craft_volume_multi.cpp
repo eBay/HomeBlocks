@@ -2345,6 +2345,164 @@ TEST_F(CraftVolumeMultiTest, AMemberBehindTheCompactionGetsTheExposureFromTheSna
     ASSERT_TRUE(sync());
 }
 
+// Case 7, a partition move. Members 0, 1 and 2 hold the partition, member 3 none; the client has written to all three
+// and the group committed it. Member 1 is asked to replace member 0 (the leader) with member 3, as OM asks a member
+// that stays, and asked again until it answers OK, as OM resends. Member 3 joins empty: it applies the CreateVolume,
+// which doesn't list it, from the log, and is a joiner, its lack of a slot no evidence, until it holds every slot below
+// the client's first write to it. Member 0 leaves, its replica and its endpoint gone. The client then writes to the
+// new set, member 3 catches up through a Sync, and serves every slot.
+//
+// Runs with a fourth member only (CraftVolumeMultiReplaceTest).
+TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
+    if (num_members() != 4) { GTEST_SKIP() << "needs a fourth member, as CraftVolumeMultiReplaceTest runs it"; }
+    auto handler = std::make_shared< test_common::FakeExposureHandler >();
+    hb()->set_craft_handler(handler);
+    struct restore {
+        ~restore() { hb()->set_craft_handler(nullptr); }
+    } const restore_handler;
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(50);
+    auto const out = member_id(0);
+    auto const in = member_id(3);
+    bool const holder = me() <= 2; // holds the partition before the move
+    bool const after = me() >= 1;  // holds it after
+    if (me() == 0) {
+        auto info = vol_info(50);
+        info.members.pop_back(); // members 0, 1 and 2
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(std::move(info)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    if (holder) {
+        ASSERT_TRUE(wait_until([&id] {
+            auto vol = hb()->get_volume(id);
+            auto rd = group(id);
+            return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+        }));
+    }
+    ASSERT_TRUE(sync());
+
+    // A session, an exposure with the three endpoints, and slots the client wrote to all three, committed.
+    constexpr int64_t k_slots = 16;
+    constexpr int64_t k_w = k_slots - 1;
+    auto const page_of = [](int64_t k) -> uint64_t { return static_cast< uint64_t >(k) * 7; };
+    craft::client_hdr const hdr{7 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    exposure_client const client{.name = "10.9.8.5", .addr = "10.9.8.5"};
+    if (me() == 0) {
+        auto const rd = group(id);
+        ASSERT_TRUE(rd->is_leader());
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(42 /* client_token */, 7 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            make_homestore_raft_proposer(rd, member_id(0))
+                ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+        ASSERT_TRUE(homeblocks::detail::sync_get(hb()->expose_volume(id, client)));
+    }
+    if (holder) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; }));
+        for (int64_t k = 0; k < k_slots; ++k) {
+            auto const w = write_slot(*vol, hdr, k, page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+        EXPECT_TRUE(wait_until([&id] {
+            auto const s = hb()->get_exposure(id);
+            return s && s->endpoints.size() == 3;
+        }));
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_w));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_w);
+    }
+    ASSERT_TRUE(sync());
+
+    // The move, asked of member 1 until it answers OK. Its first answer is that it started: member 1 takes leadership
+    // from member 0 to start it, and HomeStore completes it once member 3 has caught up on the RAFT log.
+    if (me() == 1) {
+        bool started = false;
+        auto const asked = wait_until([&] {
+            auto const st = homeblocks::detail::sync_get(hb()->replace_member(id, out, in));
+            if (!st && st.error() == std::errc::operation_in_progress) started = true;
+            if (!st) LOGINFO("replace_member: {}", st.error().message());
+            return st.has_value();
+        });
+        ASSERT_TRUE(asked) << "the move never completed";
+        EXPECT_TRUE(started) << "the first answer is that it started";
+        auto const members = group(id)->get_replication_quorum();
+        EXPECT_EQ(std::ranges::find(members, out), members.end()) << "member 0 left";
+        EXPECT_NE(std::ranges::find(members, in), members.end()) << "member 3 joined";
+        // Asked again, as a resend after a lost reply: OK, on any member.
+        EXPECT_TRUE(homeblocks::detail::sync_get(hb()->replace_member(id, out, in)));
+    }
+    if (me() == 0) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }))
+            << "the member that left keeps its replica";
+    }
+    if (me() == 3) {
+        ASSERT_TRUE(wait_until([&id] {
+            auto vol = hb()->get_volume(id);
+            return vol && (*vol)->craft_dev() != nullptr && !(*vol)->craft_dev()->snapshot_installing();
+        }));
+        auto vol = hb()->get_volume(id);
+        EXPECT_TRUE((*vol)->craft_dev()->pending_joiner()) << "the client hasn't written here yet";
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 7; })) << "the session";
+    }
+    ASSERT_TRUE(sync());
+
+    // The members left drop member 0's endpoint, and member 3 publishes its own.
+    if (after) {
+        EXPECT_TRUE(wait_until([&id, &out, &in, &client] {
+            auto const s = hb()->get_exposure(id);
+            return s && s->client == client && s->endpoints.size() == 3 && !s->endpoints.contains(out) &&
+                s->endpoints.contains(in);
+        }));
+    }
+    ASSERT_TRUE(sync());
+
+    // The client swaps member 3 in and writes to the new set; a Sync then has member 3 fetch everything below.
+    constexpr int64_t k_next = k_slots;
+    if (after) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        auto const w = write_slot(*vol, hdr, k_next, page_of(k_next));
+        ASSERT_TRUE(w) << w.error().message();
+    }
+    if (me() == 3) { EXPECT_EQ((*hb()->get_volume(id))->craft_dev()->first_target(), k_next); }
+    ASSERT_TRUE(sync());
+    if (after && group(id)->is_leader()) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_next));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_next);
+        EXPECT_TRUE(res->empty_slots.empty()) << "nothing the client wrote is voided";
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() >= k_next; }))
+            << "caught up through its peers";
+        EXPECT_FALSE((*vol)->craft_dev()->pending_joiner()) << "it holds every slot below the client's first write";
+        craft::client_hdr const read_hdr{7 /* term */, k_next /* commit_lsn */, -1 /* all_committed_lsn */};
+        for (int64_t k = 0; k <= k_next; ++k) {
+            EXPECT_TRUE(reads_back(*vol, read_hdr, k_next, k, page_of(k))) << "slot " << k;
+        }
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == 1) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    if (after) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
+    ASSERT_TRUE(sync());
+}
+
 int main(int argc, char* argv[]) {
     int parsed_argc = argc;
     char** orig_argv = argv;
