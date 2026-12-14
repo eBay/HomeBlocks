@@ -6305,6 +6305,30 @@ CraftReplDev::MetricsSample CraftReplDev::metrics_sample() const {
     return s;
 }
 
+craft_status CraftReplDev::status_of(MetricsSample const& m) const {
+    craft_status s;
+    s.data.commit_lsn = m.commit_lsn;
+    s.data.last_append_lsn = m.last_append_lsn;
+    s.data.journal_floor = m.journal_floor;
+    s.data.missing_slots = m.missing_slots;
+    s.data.catch_up_target = m.catch_up_target;
+    s.data.catch_up_reclaimed_below = m.catch_up_reclaimed_below;
+    s.data.snapshot_installing = m.snapshot_installing;
+    s.data.snapshot_regions_installed = m.snapshot_regions_installed;
+    s.data.snapshot_regions = m.snapshot_regions;
+    std::lock_guard lk{state_mu_};
+    s.data.all_committed_lsn = state_.all_committed_lsn;
+    s.data.durable_commit_lsn = durable_.durable_commit_lsn;
+    s.data.sync_watermark = durable_.sync_watermark;
+    s.session.term = state_.term;
+    s.session.login_fence_term = login_fence_term_;
+    s.session.client_token = state_.client_token;
+    s.session.aborted_upto = aborted_upto_;
+    s.session.recovering = recovering_.load(std::memory_order_acquire);
+    s.session.faulted = faulted_.load(std::memory_order_acquire);
+    return s;
+}
+
 std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_clock::time_point now) {
     auto const started = std::chrono::steady_clock::now(); // `now` may be a test's
     if (HB_DYNAMIC_CONFIG(craft_journal_retention_slots) == 0) return std::nullopt;

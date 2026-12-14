@@ -950,13 +950,8 @@ public:
         std::lock_guard lk{state_mu_};
         return std::max(state_.term, login_fence_term_);
     }
-    craft_session_status session_status() const {
-        std::lock_guard lk{state_mu_};
-        return {.term = state_.term,
-                .login_fence_term = login_fence_term_,
-                .recovering = recovering_.load(std::memory_order_acquire),
-                .faulted = faulted_.load(std::memory_order_acquire)};
-    }
+    // `m` is this device's metrics_sample(): the status reports what the gauges do.
+    craft_status status_of(MetricsSample const& m) const;
     int64_t last_applied_raft_idx() const {
         std::lock_guard lk{state_mu_};
         return durable_.last_applied_raft_idx;

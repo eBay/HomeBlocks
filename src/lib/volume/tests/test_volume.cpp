@@ -324,6 +324,7 @@ TEST_F(VolumeTest, LegacyVolumeStatus) {
     ASSERT_TRUE(before);
     EXPECT_EQ(before->id, id);
     EXPECT_EQ(before->state, volume_state::ONLINE);
+    EXPECT_EQ(before->repl_mode, replication_mode::DISABLED);
     EXPECT_FALSE(before->raft);
     EXPECT_FALSE(before->craft);
 

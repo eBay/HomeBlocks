@@ -2241,6 +2241,7 @@ result< volume_status > HomeBlocksImpl::get_status(volume_id_t id) const {
     auto vol = get_volume(id);
     if (!vol) return std::unexpected(vol.error());
     vol_io_guard const guard{*vol};
+    if (is_shutting_down()) return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
     if ((*vol)->is_destroying()) return std::unexpected(volume_error::UNKNOWN_VOLUME);
     return (*vol)->get_status();
 }
