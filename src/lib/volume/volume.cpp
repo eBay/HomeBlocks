@@ -907,6 +907,36 @@ void volume::submit_read_to_backend(read_blks_list_t const& blks_to_read, const 
 // Note: Metrics scrapping can happen at any point after volume instance is created and registered with metrics farm;
 void VolumeMetrics::on_gather() {}
 
+volume_status volume::get_status() const {
+    volume_status s;
+    s.id = vol_info_->id;
+    s.state = m_state_.load();
+    if (rd_) {
+        uint64_t used_blks{0};
+        for (auto const& chunk : volume_chunk_selector_->get_chunks(ordinal())) {
+            used_blks += chunk->get_used_blks();
+        }
+        s.data_used_bytes = used_blks * rd_->get_blk_size();
+    }
+    if (!is_craft()) return s;
+    if (rd_) {
+        raft_group_status r;
+        r.leader = rd_->get_leader_id();
+        r.is_leader = rd_->is_leader();
+        r.commit_lsn = rd_->get_last_commit_lsn();
+        for (auto const& p : rd_->get_replication_status()) {
+            r.peers.push_back(
+                {.id = p.id_, .replication_idx = p.replication_idx_, .last_resp_us = p.last_succ_resp_us_});
+        }
+        s.raft = std::move(r);
+    }
+    if (auto const dev = craft_dev_ref()) {
+        if (s.raft) s.raft->applied_lsn = dev->last_applied_raft_idx();
+        s.craft = dev->session_status();
+    }
+    return s;
+}
+
 void volume::publish_craft_metrics() {
     auto const dev = craft_dev_ref();
     if (!dev || !craft_metrics_) return;

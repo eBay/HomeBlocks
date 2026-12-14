@@ -150,6 +150,37 @@ struct volume_stats {
     volume_state state;
 };
 
+// A RAFT group member's replication progress, as this member sees it.
+struct raft_peer_status {
+    peer_id_t id;
+    uint64_t replication_idx{0}; // the last RAFT index known to be in the member's log
+    uint64_t last_resp_us{0};    // time since its last successful response to the leader; 0 for this member
+};
+
+struct raft_group_status {
+    peer_id_t leader; // nil while the group has none
+    bool is_leader{false};
+    int64_t commit_lsn{-1};
+    int64_t applied_lsn{-1}; // can lead commit_lsn briefly: HomeStore raises it after the entry's commit callback
+    std::vector< raft_peer_status > peers; // every member on the leader, only this one on a follower
+};
+
+// A CRAFT partition's client session on this replica.
+struct craft_session_status {
+    uint64_t term{0};             // the session's term: a client op at another term fails STALE_TERM
+    uint64_t login_fence_term{0}; // the latest committed login's term, raised at its commit ahead of its apply
+    bool recovering{false};       // rebuilding after a restart: client ops fail OFFLINE until done
+    bool faulted{false};          // permanently: every client op fails
+};
+
+struct volume_status {
+    volume_id_t id;
+    volume_state state;
+    uint64_t data_used_bytes{0};
+    std::optional< raft_group_status > raft;     // CRAFT only
+    std::optional< craft_session_status > craft; // CRAFT only, once its replica is wired
+};
+
 // The client a CRAFT partition is exposed to. In NuBlox the name is the client's IP.
 struct exposure_client {
     std::string name;
@@ -401,6 +432,8 @@ public:
     // volume_error::UNKNOWN_VOLUME.
     [[nodiscard]] virtual result< volume_handle > get_volume(volume_id_t const& id) const = 0;
     [[nodiscard]] virtual result< volume_stats > get_stats(volume_id_t id) const = 0;
+    // volume_error::UNKNOWN_VOLUME also for a volume being destroyed.
+    [[nodiscard]] virtual result< volume_status > get_status(volume_id_t id) const = 0;
     virtual std::vector< volume_id_t > volume_ids() const = 0;
     // CRAFT: every partition this node holds, its RAFT groups without a replica here included (one whose local create
     // failed, say), but those whose delete or purge already applied here (one still in flight is listed): what to

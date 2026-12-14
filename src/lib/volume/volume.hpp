@@ -236,6 +236,8 @@ public:
         stats.id = vol_info_->id;
         stats.state = sb_->state;
     }
+    // Reads the RAFT group and the chunks, so the caller counts the volume in flight and skips one being destroyed.
+    volume_status get_status() const;
 
     static volume_handle make_volume(volume_info&& info, shared< VolumeChunkSelector > volume_chunk_sel,
                                      shared< VolumeChunkSelector > index_chunk_sel) {

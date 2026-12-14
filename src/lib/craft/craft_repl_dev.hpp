@@ -950,6 +950,17 @@ public:
         std::lock_guard lk{state_mu_};
         return std::max(state_.term, login_fence_term_);
     }
+    craft_session_status session_status() const {
+        std::lock_guard lk{state_mu_};
+        return {.term = state_.term,
+                .login_fence_term = login_fence_term_,
+                .recovering = recovering_.load(std::memory_order_acquire),
+                .faulted = faulted_.load(std::memory_order_acquire)};
+    }
+    int64_t last_applied_raft_idx() const {
+        std::lock_guard lk{state_mu_};
+        return durable_.last_applied_raft_idx;
+    }
     // The highest all_committed_lsn a client op carried -- floors journal reclaim.
     int64_t all_committed_lsn() const {
         std::lock_guard lk{state_mu_};

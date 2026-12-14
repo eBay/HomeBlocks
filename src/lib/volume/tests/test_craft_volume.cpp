@@ -303,6 +303,39 @@ TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
     EXPECT_EQ((*vol)->craft_dev()->term(), 1u);
 }
 
+TEST_F(CraftVolumeTest, StatusReportsTheGroupAndTheSession) {
+    auto info = craft_vol_info("craft_vol_status");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol) << vol.error().message();
+    RemoveAtExit< CraftVolumeTest > const cleanup{id};
+
+    auto const before = hb()->get_status(id);
+    ASSERT_TRUE(before);
+    ASSERT_TRUE(before->raft);
+    EXPECT_EQ(before->raft->leader, g_helper->svc_id());
+    EXPECT_TRUE(before->raft->is_leader);
+    ASSERT_EQ(before->raft->peers.size(), 1u);
+    EXPECT_EQ(before->raft->peers[0].id, g_helper->svc_id());
+    ASSERT_TRUE(before->craft);
+    EXPECT_EQ(before->craft->term, 0u);
+    EXPECT_FALSE(before->craft->recovering);
+    EXPECT_FALSE(before->craft->faulted);
+
+    ASSERT_TRUE(homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */)));
+    auto const after = hb()->get_status(id);
+    ASSERT_TRUE(after);
+    ASSERT_TRUE(after->raft);
+    EXPECT_GT(after->raft->applied_lsn, before->raft->applied_lsn) << "the login applied";
+    ASSERT_TRUE(wait_until([&] {
+        auto const s = hb()->get_status(id);
+        return s && s->raft && s->raft->commit_lsn >= s->raft->applied_lsn;
+    }));
+    ASSERT_TRUE(after->craft);
+    EXPECT_EQ(after->craft->term, 1u);
+    EXPECT_EQ(after->craft->login_fence_term, 1u);
+}
+
 // client_token 0 is the leader's stand-in's: the public login refuses it, and installs no session.
 TEST_F(CraftVolumeTest, LoginRefusesTheStandInsToken) {
     auto info = craft_vol_info("craft_vol_login_token_0");

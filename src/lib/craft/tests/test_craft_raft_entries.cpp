@@ -2581,11 +2581,15 @@ TEST_F(CraftRaftEntriesTest, QueuedLoginFencesOldSessionWritesAtCommit) {
     auto old_swap = swap_at(/*term=*/0);
     ASSERT_FALSE(old_swap.has_value());
     EXPECT_EQ(old_swap.error(), stale);
+    auto const queued = dev_->session_status();
+    EXPECT_EQ(queued.term, 0u);
+    EXPECT_EQ(queued.login_fence_term, 5u);
 
     held.reset();
 
     EXPECT_TRUE(write_at(/*term=*/5, /*dlsn=*/6).has_value());
     EXPECT_TRUE(swap_at(/*term=*/5).has_value());
+    EXPECT_EQ(dev_->session_status().term, 5u);
 }
 
 // An old-session write already in flight when the login commits isn't acked either: its post-flight check sees the
@@ -3678,6 +3682,9 @@ TEST_F(CraftRaftEntriesTest, RestartFaultsWhenItCantCommitALiveSlotsBlocks) {
     journal_->fail_commit = true;
     dev_->trigger_on_restart();
     EXPECT_TRUE(dev_->is_faulted());
+    auto const status = dev_->session_status();
+    EXPECT_TRUE(status.faulted);
+    EXPECT_TRUE(status.recovering) << "a failed recovery never ends";
 }
 
 // The verdicts at or below the durable frontier survive a restart too: a late write to a voided slot is still refused,
