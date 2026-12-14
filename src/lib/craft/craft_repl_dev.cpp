@@ -7165,10 +7165,16 @@ async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > range
             }
             if (r->reclaimed_below >= 0) {
                 // Past retention on the responder: baseline recovery (§4.9) is the remedy, not a retry. Those slots
-                // stay missing but are left out of later passes; the rest of the request continues.
-                LOGW("catch-up: responder reclaimed below {} -- baseline recovery needed", r->reclaimed_below);
+                // stay missing but are left out of later passes; the rest of the request continues. The floor never
+                // passes this member's commit_lsn, so it strands only a slot still missing below it: a pass runs for
+                // seconds from its runner's snapshot, and the slots it asks for may have been filled since.
                 std::lock_guard lk{state_mu_};
-                catch_up_reclaimed_below_ = std::max(catch_up_reclaimed_below_, r->reclaimed_below);
+                if (!missing_lsns_.empty() && *missing_lsns_.begin() < r->reclaimed_below) {
+                    LOGW("catch-up: responder reclaimed below {} -- baseline recovery needed", r->reclaimed_below);
+                    catch_up_reclaimed_below_ = std::max(catch_up_reclaimed_below_, r->reclaimed_below);
+                } else {
+                    LOGD("catch-up: responder reclaimed below {}, which this member already holds", r->reclaimed_below);
+                }
             }
             bool const answered = !r->slots.empty();
             // A slot a login dropped, from a peer that missed the login, stays missing for a later pass to fill from
