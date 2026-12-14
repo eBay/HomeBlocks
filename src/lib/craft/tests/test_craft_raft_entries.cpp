@@ -259,9 +259,11 @@ public:
     std::vector< std::vector< LsnRange > > range_requests;
     bool hold_range{false};
     sisl::async::value_awaitable< bool > range_gate;
+    std::function< void() > on_range; // runs inside fetch_range, while the request is out
     async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
                                                  uint32_t timeout_ms) override {
         range_requests.push_back(ranges);
+        if (auto hook = std::exchange(on_range, nullptr)) hook();
         if (std::exchange(hold_range, false)) co_await range_gate;
         if (!range_script.empty()) {
             auto r = std::move(range_script.front());
@@ -6530,6 +6532,21 @@ TEST_F(CraftRaftEntriesTest, CatchUpLeavesReclaimedSlotsForBaseline) {
     EXPECT_FALSE(dev_->catch_up_running());
     EXPECT_TRUE(dev_->is_missing(3));
     EXPECT_TRUE(dev_->is_missing(4));
+    EXPECT_FALSE(dev_->is_missing(5));
+    EXPECT_FALSE(dev_->is_missing(6));
+}
+
+// A responder's floor below every slot still missing strands nothing: the slots under it were filled while the
+// request was out.
+TEST_F(CraftRaftEntriesTest, CatchUpIgnoresAFloorBelowItsOwnHoles) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.on_range = [this] { dev_->seed_commit_lsn(4); };
+    fetcher_.range_script = {FetchRangeResult{.slots = {zero_slot(5), zero_slot(6)}, .next = -1, .reclaimed_below = 5}};
+
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/6, /*client_token=*/0).has_value());
+
+    EXPECT_EQ(dev_->metrics_sample().catch_up_reclaimed_below, -1);
     EXPECT_FALSE(dev_->is_missing(5));
     EXPECT_FALSE(dev_->is_missing(6));
 }

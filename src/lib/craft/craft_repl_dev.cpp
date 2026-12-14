@@ -7012,7 +7012,8 @@ async_status CraftReplDev::run_catch_up() {
             bool below_floor = false;
             if (!stop) {
                 for (int64_t lsn : missing_lsns_) {
-                    if (lsn > target) break; // missing_lsns_ is ordered
+                    if (lsn > target) break;                            // missing_lsns_ is ordered
+                    if (in_flight_write_dlsns_.contains(lsn)) continue; // its own write is landing
                     // Past the responder's retention: these need a baseline (snapshot, §4.9), not another fetch.
                     if (lsn < catch_up_reclaimed_below_) {
                         below_floor = true;
@@ -7121,6 +7122,21 @@ async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > range
         max_bytes = catch_up_max_bytes_;
         max_slots = catch_up_max_slots_;
     }
+    // A pass runs for seconds from its runner's snapshot: what has been filled since, or is in flight, isn't asked for.
+    auto const still_missing_locked = [this](std::vector< LsnRange > const& asked) {
+        std::vector< LsnRange > out;
+        for (auto [lo, hi] : asked) {
+            for (auto it = missing_lsns_.lower_bound(lo); it != missing_lsns_.end() && *it <= hi; ++it) {
+                if (in_flight_write_dlsns_.contains(*it)) continue;
+                if (!out.empty() && out.back().second + 1 == *it) {
+                    out.back().second = *it;
+                } else {
+                    out.emplace_back(*it, *it);
+                }
+            }
+        }
+        return out;
+    };
     size_t resolved = 0;
     size_t i = 0;
     while (i < ranges.size()) {
@@ -7148,7 +7164,9 @@ async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > range
                 // faulted partition journals nothing more.
                 std::lock_guard lk{state_mu_};
                 if (catch_up_stopped_ || catch_up_held_ || faulted_.load(std::memory_order_acquire)) co_return resolved;
+                batch = still_missing_locked(batch);
             }
+            if (batch.empty()) break;
             auto r = co_await peer_fetcher_->fetch_range(batch, max_bytes, peer_fetch_timeout_ms_);
             if (!r) {
                 LOGE("catch-up: fetch_range failed: {} -- leaving the slots missing", r.error().message());
@@ -7165,10 +7183,16 @@ async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > range
             }
             if (r->reclaimed_below >= 0) {
                 // Past retention on the responder: baseline recovery (§4.9) is the remedy, not a retry. Those slots
-                // stay missing but are left out of later passes; the rest of the request continues.
-                LOGW("catch-up: responder reclaimed below {} -- baseline recovery needed", r->reclaimed_below);
+                // stay missing but are left out of later passes; the rest of the request continues. The floor never
+                // passes this member's commit_lsn, so it only strands a slot still missing below it: the rest of the
+                // request was filled while it was out.
                 std::lock_guard lk{state_mu_};
-                catch_up_reclaimed_below_ = std::max(catch_up_reclaimed_below_, r->reclaimed_below);
+                if (!missing_lsns_.empty() && *missing_lsns_.begin() < r->reclaimed_below) {
+                    LOGW("catch-up: responder reclaimed below {} -- baseline recovery needed", r->reclaimed_below);
+                    catch_up_reclaimed_below_ = std::max(catch_up_reclaimed_below_, r->reclaimed_below);
+                } else {
+                    LOGD("catch-up: responder reclaimed below {}, which this member already holds", r->reclaimed_below);
+                }
             }
             bool const answered = !r->slots.empty();
             // A slot a login dropped, from a peer that missed the login, stays missing for a later pass to fill from
