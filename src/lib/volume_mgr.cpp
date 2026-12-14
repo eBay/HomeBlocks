@@ -2243,7 +2243,12 @@ result< volume_status > HomeBlocksImpl::get_status(volume_id_t id) const {
     vol_io_guard const guard{*vol};
     if (is_shutting_down()) return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
     if ((*vol)->is_destroying()) return std::unexpected(volume_error::UNKNOWN_VOLUME);
-    return (*vol)->get_status();
+    try {
+        return (*vol)->get_status();
+    } catch (std::exception const& e) {
+        LOGE("status of volume {} threw: {}", (*vol)->id_str(), e.what());
+        return std::unexpected(std::make_error_condition(std::errc::io_error));
+    }
 }
 
 std::vector< volume_id_t > HomeBlocksImpl::volume_ids() const {

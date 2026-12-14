@@ -381,6 +381,54 @@ TEST_F(CraftVolumeTest, StatusIsSafeWhileThePartitionIsDeleted) {
     EXPECT_EQ(gone.error(), volume_error::UNKNOWN_VOLUME);
 }
 
+// get_status() polled throughout a session's life: logins, writes, a second client's login and a logout.
+TEST_F(CraftVolumeTest, StatusIsSafeThroughLoginsWritesAndLogout) {
+    auto info = craft_vol_info("craft_vol_status_io");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol) << vol.error().message();
+    RemoveAtExit< CraftVolumeTest > const cleanup{id};
+
+    std::atomic< bool > stop{false};
+    std::atomic< uint64_t > polls{0};
+    std::atomic< uint64_t > failed{0};
+    std::thread poller([&] {
+        while (!stop.load()) {
+            if (!hb()->get_status(id)) failed.fetch_add(1);
+            polls.fetch_add(1);
+        }
+    });
+    struct JoinAtExit {
+        std::atomic< bool >& stop;
+        std::thread& t;
+        ~JoinAtExit() {
+            stop.store(true);
+            if (t.joinable()) t.join();
+        }
+    } join_poller{stop, poller};
+
+    auto const first = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
+    ASSERT_TRUE(first) << first.error().message();
+    craft::client_hdr const hdr1{.term = first->term, .commit_lsn = -1, .all_committed_lsn = -1};
+    for (int64_t dlsn = 0; dlsn < 8; ++dlsn) {
+        ASSERT_TRUE(write_slot(*vol, hdr1, dlsn));
+    }
+    ASSERT_TRUE(homeblocks::detail::sync_get(homeblocks::keep_alive(*vol, hdr1)));
+    auto const second = homeblocks::detail::sync_get(homeblocks::login(*vol, 43 /* client_token */));
+    ASSERT_TRUE(second) << second.error().message();
+    craft::client_hdr const hdr2{.term = second->term, .commit_lsn = -1, .all_committed_lsn = -1};
+    ASSERT_TRUE(write_slot(*vol, hdr2, second->dLSN + 1));
+    ASSERT_TRUE(homeblocks::detail::sync_get(homeblocks::logout(*vol, hdr2)));
+
+    stop.store(true);
+    poller.join();
+    EXPECT_GT(polls.load(), 0u);
+    EXPECT_EQ(failed.load(), 0u);
+    auto const after = hb()->get_status(id);
+    ASSERT_TRUE(after && after->craft);
+    EXPECT_EQ(after->craft->session.term, second->term);
+}
+
 // client_token 0 is the leader's stand-in's: the public login refuses it, and installs no session.
 TEST_F(CraftVolumeTest, LoginRefusesTheStandInsToken) {
     auto info = craft_vol_info("craft_vol_login_token_0");

@@ -475,7 +475,7 @@ public:
     [[nodiscard]] virtual result< volume_handle > get_volume(volume_id_t const& id) const = 0;
     [[nodiscard]] virtual result< volume_stats > get_stats(volume_id_t id) const = 0;
     // volume_error::UNKNOWN_VOLUME also for a volume being destroyed; std::errc::operation_not_supported once shutdown
-    // starts.
+    // starts; std::errc::io_error if HomeStore threw.
     [[nodiscard]] virtual result< volume_status > get_status(volume_id_t id) const = 0;
     virtual std::vector< volume_id_t > volume_ids() const = 0;
     // CRAFT: every partition this node holds, its RAFT groups without a replica here included (one whose local create
