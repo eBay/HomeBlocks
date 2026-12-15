@@ -907,6 +907,58 @@ void volume::submit_read_to_backend(read_blks_list_t const& blks_to_read, const 
 // Note: Metrics scrapping can happen at any point after volume instance is created and registered with metrics farm;
 void VolumeMetrics::on_gather() {}
 
+volume_status volume::get_status() const {
+    volume_status s;
+    s.id = vol_info_->id;
+    s.name = vol_info_->name;
+    s.size_bytes = vol_info_->size_bytes;
+    s.page_size = vol_info_->page_size;
+    s.repl_mode = vol_info_->repl_mode;
+    s.state = m_state_.load();
+    if (rd_) {
+        uint64_t used_blks{0};
+        for (auto const& chunk : volume_chunk_selector_->get_chunks(ordinal())) {
+            used_blks += chunk->get_used_blks();
+        }
+        s.data_used_bytes = used_blks * rd_->get_blk_size();
+    }
+    if (!is_craft()) return s;
+    bool const group_running = rd_ && !is_going_away(*rd_);
+    if (rd_) {
+        raft_group_status r;
+        r.stage = enum_name(rd_->get_stage());
+        if (group_running) {
+            r.leader = rd_->get_leader_id();
+            r.is_leader = rd_->is_leader();
+            r.ready_for_traffic = rd_->is_ready_for_traffic();
+            r.commit_lsn = rd_->get_last_commit_lsn();
+            // HomeStore reads the RAFT server's log without checking it exists; leading, it does.
+            if (r.is_leader) r.last_log_idx = rd_->get_last_append_lsn();
+            r.members = rd_->get_replication_quorum();
+            for (auto const& p : rd_->get_replication_status()) {
+                raft_peer_status peer;
+                peer.id = p.id_;
+                peer.replication_idx = p.replication_idx_;
+                peer.last_resp_us = p.last_succ_resp_us_;
+                peer.priority = p.priority_;
+                peer.can_vote = p.can_vote;
+                r.peers.push_back(peer);
+            }
+        }
+        s.raft = std::move(r);
+    }
+    if (auto const dev = craft_dev_ref()) {
+        auto const m = dev->metrics_sample();
+        if (group_running) {
+            s.raft->member_lag = m.member_lag_raft_entries;
+            s.raft->log_compacted_through = m.log_compacted_through;
+        }
+        s.craft = dev->status_of(m);
+        s.craft->applied_raft_idx = dev->last_applied_raft_idx();
+    }
+    return s;
+}
+
 void volume::publish_craft_metrics() {
     auto const dev = craft_dev_ref();
     if (!dev || !craft_metrics_) return;

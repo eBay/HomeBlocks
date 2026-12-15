@@ -314,6 +314,39 @@ TEST_F(VolumeTest, ALegacyVolumeHasNoExposure) {
     ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}, std::chrono::seconds(60)));
 }
 
+TEST_F(VolumeTest, LegacyVolumeStatus) {
+    if (craft()) { GTEST_SKIP() << legacy_io; }
+    auto const hb = g_helper->inst();
+    auto vinfo = gen_vol_info(0);
+    auto const id = vinfo.id;
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb->create_volume(std::move(vinfo))));
+    auto const before = hb->get_status(id);
+    ASSERT_TRUE(before);
+    EXPECT_EQ(before->id, id);
+    EXPECT_EQ(before->state, volume_state::ONLINE);
+    EXPECT_EQ(before->repl_mode, replication_mode::DISABLED);
+    EXPECT_FALSE(before->raft);
+    EXPECT_FALSE(before->craft);
+
+    auto const io_size = hb->max_vol_io_size();
+    {
+        auto vol_ptr = hb->get_volume(id).value_or(nullptr);
+        ASSERT_TRUE(vol_ptr != nullptr);
+        auto data = sisl::make_byte_array(io_size, 512);
+        sisl::sg_list sgs{.size = io_size, .iovs = {iovec{data->bytes(), io_size}}};
+        ASSERT_TRUE(homeblocks::detail::sync_get(homeblocks::async_write(vol_ptr, 0, sgs)));
+    }
+    auto const after = hb->get_status(id);
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after->data_used_bytes, before->data_used_bytes + io_size);
+
+    ASSERT_TRUE(homeblocks::detail::sync_get(hb->remove_volume(id)));
+    ASSERT_TRUE(g_helper->wait_for_volumes_removed({id}));
+    auto const gone = hb->get_status(id);
+    ASSERT_FALSE(gone);
+    EXPECT_EQ(gone.error(), volume_error::UNKNOWN_VOLUME);
+}
+
 // This instance runs legacy volumes, which aren't partitions: partition_ids() and purge_volume() are CRAFT's and
 // refuse, and the volume is untouched.
 TEST_F(VolumeTest, PartitionCallsInLegacyMode) {

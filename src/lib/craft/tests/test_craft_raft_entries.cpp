@@ -2581,11 +2581,15 @@ TEST_F(CraftRaftEntriesTest, QueuedLoginFencesOldSessionWritesAtCommit) {
     auto old_swap = swap_at(/*term=*/0);
     ASSERT_FALSE(old_swap.has_value());
     EXPECT_EQ(old_swap.error(), stale);
+    auto const queued = dev_->status_of(dev_->metrics_sample()).session;
+    EXPECT_EQ(queued.term, 0u);
+    EXPECT_EQ(queued.login_fence_term, 5u);
 
     held.reset();
 
     EXPECT_TRUE(write_at(/*term=*/5, /*dlsn=*/6).has_value());
     EXPECT_TRUE(swap_at(/*term=*/5).has_value());
+    EXPECT_EQ(dev_->status_of(dev_->metrics_sample()).session.term, 5u);
 }
 
 // An old-session write already in flight when the login commits isn't acked either: its post-flight check sees the
@@ -3655,6 +3659,17 @@ TEST_F(CraftRaftEntriesTest, RestartRestoresTheSessionAndTheJournalRange) {
     EXPECT_EQ(dev_->overlay_lsn_for(7), 7);
     EXPECT_EQ(dev_->overlay_lsn_for(1), -1) << "at the frontier: in the index, not the overlay";
     EXPECT_EQ(dev_->durable_state(), sample_state());
+
+    auto const status = dev_->status_of(dev_->metrics_sample());
+    EXPECT_EQ(status.session.term, 3u);
+    EXPECT_EQ(status.session.client_token, 77u);
+    EXPECT_EQ(status.data.commit_lsn, 1);
+    EXPECT_EQ(status.data.last_append_lsn, 7);
+    EXPECT_EQ(status.data.durable_commit_lsn, 1);
+    EXPECT_EQ(status.data.sync_watermark, 6);
+    EXPECT_EQ(status.data.missing_slots, 2);
+    ASSERT_TRUE(keep_alive_with(*dev_, /*all_committed_lsn=*/0));
+    EXPECT_EQ(dev_->status_of(dev_->metrics_sample()).data.all_committed_lsn, 0);
 }
 
 // A restart commits the blocks of every live slot again, as the allocator's record of them may not have been persisted:
@@ -3678,6 +3693,9 @@ TEST_F(CraftRaftEntriesTest, RestartFaultsWhenItCantCommitALiveSlotsBlocks) {
     journal_->fail_commit = true;
     dev_->trigger_on_restart();
     EXPECT_TRUE(dev_->is_faulted());
+    auto const status = dev_->status_of(dev_->metrics_sample()).session;
+    EXPECT_TRUE(status.faulted);
+    EXPECT_TRUE(status.recovering) << "a failed recovery never ends";
 }
 
 // The verdicts at or below the durable frontier survive a restart too: a late write to a voided slot is still refused,

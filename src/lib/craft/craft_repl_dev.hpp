@@ -950,6 +950,12 @@ public:
         std::lock_guard lk{state_mu_};
         return std::max(state_.term, login_fence_term_);
     }
+    // `m` is this device's metrics_sample(): the status reports what the gauges do.
+    craft_status status_of(MetricsSample const& m) const;
+    int64_t last_applied_raft_idx() const {
+        std::lock_guard lk{state_mu_};
+        return durable_.last_applied_raft_idx;
+    }
     // The highest all_committed_lsn a client op carried -- floors journal reclaim.
     int64_t all_committed_lsn() const {
         std::lock_guard lk{state_mu_};

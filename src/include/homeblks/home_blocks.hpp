@@ -150,6 +150,79 @@ struct volume_stats {
     volume_state state;
 };
 
+// A RAFT group member's replication progress, as this member sees it.
+struct raft_peer_status {
+    peer_id_t id;
+    uint64_t replication_idx{0}; // the last RAFT index known to be in the member's log
+    uint64_t last_resp_us{0};    // time since its last successful response to the leader; 0 for this member
+    uint32_t priority{0};        // for leader election
+    bool can_vote{true};         // false for a learner, e.g. a replacement member still joining
+};
+
+// While the group is being destroyed (stage DESTROYING or DESTROYED) only `stage` is filled: its RAFT server may
+// already be freed.
+struct raft_group_status {
+    std::string stage; // HomeStore's repl_dev stage: INIT, ACTIVE, UNREADY, ...
+    peer_id_t leader;  // nil while the group has none
+    bool is_leader{false};
+    bool ready_for_traffic{false}; // a new leader isn't until it has committed what the previous one appended
+    int64_t commit_lsn{-1};
+    int64_t last_log_idx{-1};              // on the leader only
+    std::vector< peer_id_t > members;      // the group's configuration, learners included
+    std::vector< raft_peer_status > peers; // every member on the leader, only this one on a follower
+    // On a leader ready for traffic, the RAFT entries the member furthest behind lacks; 0 elsewhere.
+    int64_t member_lag{0};
+    int64_t log_compacted_through{-1}; // the index this member, leading, last compacted the log through
+};
+
+// A CRAFT partition's client session on this replica.
+struct craft_session_status {
+    uint64_t term{0};             // the session's term: a client op at another term fails STALE_TERM
+    uint64_t login_fence_term{0}; // the latest committed login's term, raised at its commit ahead of its apply
+    uint64_t client_token{0};     // of the login that opened the session
+    uint64_t aborted_upto{0};     // logins at or below this term were aborted
+    bool recovering{false};       // rebuilding after a restart: client ops fail OFFLINE until done
+    bool faulted{false};          // permanently: every client op fails
+};
+
+// A CRAFT partition's journal, in dLSNs.
+struct craft_data_status {
+    int64_t commit_lsn{-1};         // the committed prefix
+    int64_t last_append_lsn{-1};    // the highest appended, committed or not
+    int64_t all_committed_lsn{-1};  // the client's minimum commit_lsn over the replica set
+    int64_t durable_commit_lsn{-1}; // covered by the last checkpoint
+    int64_t sync_watermark{-1};     // the highest Sync applied
+    int64_t journal_floor{-1};      // reclaimed: the journal holds nothing at or below it
+    int64_t missing_slots{0};       // between commit_lsn and last_append_lsn, for catch-up to fetch
+    int64_t catch_up_target{-1};
+    // A peer in catch-up's current run had reclaimed the slots below this: those need a snapshot. -1: none had.
+    int64_t catch_up_reclaimed_below{-1};
+    bool snapshot_installing{false};
+    int64_t snapshot_regions_installed{0};
+    int64_t snapshot_regions{0};
+};
+
+struct craft_status {
+    craft_session_status session;
+    craft_data_status data;
+    // The RAFT index of the last CRAFT entry applied here. CreateVolume and exposure entries, which the volume layer
+    // applies, don't move it. Can lead raft_group_status::commit_lsn briefly: HomeStore raises that after the commit
+    // callback.
+    int64_t applied_raft_idx{-1};
+};
+
+struct volume_status {
+    volume_id_t id;
+    std::string name; // a CRAFT volume's partition ID
+    uint64_t size_bytes{0};
+    uint64_t page_size{0};
+    replication_mode repl_mode{replication_mode::DISABLED};
+    volume_state state;
+    uint64_t data_used_bytes{0};
+    std::optional< raft_group_status > raft; // CRAFT only
+    std::optional< craft_status > craft;     // CRAFT only, once its replica is wired
+};
+
 // The client a CRAFT partition is exposed to. In NuBlox the name is the client's IP.
 struct exposure_client {
     std::string name;
@@ -401,6 +474,9 @@ public:
     // volume_error::UNKNOWN_VOLUME.
     [[nodiscard]] virtual result< volume_handle > get_volume(volume_id_t const& id) const = 0;
     [[nodiscard]] virtual result< volume_stats > get_stats(volume_id_t id) const = 0;
+    // volume_error::UNKNOWN_VOLUME also for a volume being destroyed; std::errc::operation_not_supported once shutdown
+    // starts; std::errc::io_error if HomeStore threw.
+    [[nodiscard]] virtual result< volume_status > get_status(volume_id_t id) const = 0;
     virtual std::vector< volume_id_t > volume_ids() const = 0;
     // CRAFT: every partition this node holds, its RAFT groups without a replica here included (one whose local create
     // failed, say), but those whose delete or purge already applied here (one still in flight is listed): what to

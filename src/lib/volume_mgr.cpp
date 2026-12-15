@@ -2237,6 +2237,20 @@ result< volume_stats > HomeBlocksImpl::get_stats(volume_id_t id) const {
     return stats;
 }
 
+result< volume_status > HomeBlocksImpl::get_status(volume_id_t id) const {
+    auto vol = get_volume(id);
+    if (!vol) return std::unexpected(vol.error());
+    vol_io_guard const guard{*vol};
+    if (is_shutting_down()) return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+    if ((*vol)->is_destroying()) return std::unexpected(volume_error::UNKNOWN_VOLUME);
+    try {
+        return (*vol)->get_status();
+    } catch (std::exception const& e) {
+        LOGE("status of volume {} threw: {}", (*vol)->id_str(), e.what());
+        return std::unexpected(std::make_error_condition(std::errc::io_error));
+    }
+}
+
 std::vector< volume_id_t > HomeBlocksImpl::volume_ids() const {
     auto lg = std::shared_lock(vol_lock_);
     std::vector< volume_id_t > vol_ids;

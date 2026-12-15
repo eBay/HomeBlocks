@@ -303,6 +303,132 @@ TEST_F(CraftVolumeTest, LoginReturnsTheVolumesGeometry) {
     EXPECT_EQ((*vol)->craft_dev()->term(), 1u);
 }
 
+TEST_F(CraftVolumeTest, StatusReportsTheGroupAndTheSession) {
+    auto info = craft_vol_info("craft_vol_status");
+    auto const id = info.id;
+    auto const name = info.name;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol) << vol.error().message();
+    RemoveAtExit< CraftVolumeTest > const cleanup{id};
+
+    auto const before = hb()->get_status(id);
+    ASSERT_TRUE(before);
+    EXPECT_EQ(before->name, name);
+    EXPECT_EQ(before->size_bytes, 1024ull * 1024 * 1024);
+    EXPECT_EQ(before->page_size, k_page);
+    EXPECT_EQ(before->repl_mode, replication_mode::CRAFT);
+    ASSERT_TRUE(before->raft);
+    EXPECT_EQ(before->raft->stage, "ACTIVE");
+    EXPECT_EQ(before->raft->leader, g_helper->svc_id());
+    EXPECT_TRUE(before->raft->is_leader);
+    EXPECT_TRUE(before->raft->ready_for_traffic);
+    EXPECT_GE(before->raft->last_log_idx, before->raft->commit_lsn);
+    EXPECT_EQ(before->raft->members, std::vector< peer_id_t >{g_helper->svc_id()});
+    ASSERT_EQ(before->raft->peers.size(), 1u);
+    EXPECT_EQ(before->raft->peers[0].id, g_helper->svc_id());
+    EXPECT_TRUE(before->raft->peers[0].can_vote);
+    ASSERT_TRUE(before->craft);
+    EXPECT_EQ(before->craft->session.term, 0u);
+    EXPECT_FALSE(before->craft->session.recovering);
+    EXPECT_FALSE(before->craft->session.faulted);
+    EXPECT_EQ(before->craft->data.last_append_lsn, -1);
+
+    auto const login = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
+    ASSERT_TRUE(login) << login.error().message();
+    craft::client_hdr const hdr{.term = login->term, .commit_lsn = -1, .all_committed_lsn = -1};
+    ASSERT_TRUE(write_slot(*vol, hdr, 0));
+    ASSERT_TRUE(write_slot(*vol, hdr, 1));
+    auto const after = hb()->get_status(id);
+    ASSERT_TRUE(after);
+    ASSERT_TRUE(after->raft);
+    ASSERT_TRUE(after->craft);
+    EXPECT_GT(after->craft->applied_raft_idx, before->craft->applied_raft_idx) << "the login applied";
+    ASSERT_TRUE(wait_until([&] {
+        auto const s = hb()->get_status(id);
+        return s && s->raft && s->craft && s->raft->commit_lsn >= s->craft->applied_raft_idx;
+    }));
+    EXPECT_GT(after->data_used_bytes, before->data_used_bytes);
+    EXPECT_EQ(after->craft->session.term, 1u);
+    EXPECT_EQ(after->craft->session.login_fence_term, 1u);
+    EXPECT_EQ(after->craft->session.client_token, 42u);
+    EXPECT_EQ(after->craft->data.last_append_lsn, 1);
+    EXPECT_EQ(after->craft->data.missing_slots, 0);
+}
+
+// get_status() polled throughout a delete: the group's RAFT server is freed by HomeStore's reaper while the volume may
+// still be found.
+TEST_F(CraftVolumeTest, StatusIsSafeWhileThePartitionIsDeleted) {
+    auto info = craft_vol_info("craft_vol_status_delete");
+    auto const id = info.id;
+    ASSERT_TRUE(create(std::move(info)));
+
+    std::atomic< bool > stop{false};
+    std::atomic< uint64_t > polls{0};
+    std::thread poller([&] {
+        while (!stop.load()) {
+            (void)hb()->get_status(id);
+            polls.fetch_add(1);
+        }
+    });
+    remove(id);
+    // Past the reaper's interval (1 s here), which frees the RAFT server.
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    stop.store(true);
+    poller.join();
+    EXPECT_GT(polls.load(), 0u);
+    auto const gone = hb()->get_status(id);
+    ASSERT_FALSE(gone);
+    EXPECT_EQ(gone.error(), volume_error::UNKNOWN_VOLUME);
+}
+
+// get_status() polled throughout a session's life: logins, writes, a second client's login and a logout.
+TEST_F(CraftVolumeTest, StatusIsSafeThroughLoginsWritesAndLogout) {
+    auto info = craft_vol_info("craft_vol_status_io");
+    auto const id = info.id;
+    auto vol = create(std::move(info));
+    ASSERT_TRUE(vol) << vol.error().message();
+    RemoveAtExit< CraftVolumeTest > const cleanup{id};
+
+    std::atomic< bool > stop{false};
+    std::atomic< uint64_t > polls{0};
+    std::atomic< uint64_t > failed{0};
+    std::thread poller([&] {
+        while (!stop.load()) {
+            if (!hb()->get_status(id)) failed.fetch_add(1);
+            polls.fetch_add(1);
+        }
+    });
+    struct JoinAtExit {
+        std::atomic< bool >& stop;
+        std::thread& t;
+        ~JoinAtExit() {
+            stop.store(true);
+            if (t.joinable()) t.join();
+        }
+    } join_poller{stop, poller};
+
+    auto const first = homeblocks::detail::sync_get(homeblocks::login(*vol, 42 /* client_token */));
+    ASSERT_TRUE(first) << first.error().message();
+    craft::client_hdr const hdr1{.term = first->term, .commit_lsn = -1, .all_committed_lsn = -1};
+    for (int64_t dlsn = 0; dlsn < 8; ++dlsn) {
+        ASSERT_TRUE(write_slot(*vol, hdr1, dlsn));
+    }
+    ASSERT_TRUE(homeblocks::detail::sync_get(homeblocks::keep_alive(*vol, hdr1)));
+    auto const second = homeblocks::detail::sync_get(homeblocks::login(*vol, 43 /* client_token */));
+    ASSERT_TRUE(second) << second.error().message();
+    craft::client_hdr const hdr2{.term = second->term, .commit_lsn = -1, .all_committed_lsn = -1};
+    ASSERT_TRUE(write_slot(*vol, hdr2, second->dLSN + 1));
+    ASSERT_TRUE(homeblocks::detail::sync_get(homeblocks::logout(*vol, hdr2)));
+
+    stop.store(true);
+    poller.join();
+    EXPECT_GT(polls.load(), 0u);
+    EXPECT_EQ(failed.load(), 0u);
+    auto const after = hb()->get_status(id);
+    ASSERT_TRUE(after && after->craft);
+    EXPECT_EQ(after->craft->session.term, second->term);
+}
+
 // client_token 0 is the leader's stand-in's: the public login refuses it, and installs no session.
 TEST_F(CraftVolumeTest, LoginRefusesTheStandInsToken) {
     auto info = craft_vol_info("craft_vol_login_token_0");
@@ -1766,6 +1892,10 @@ TEST_F(CraftVolumeTest, RemoveVolumeDeletesThePartition) {
     ASSERT_TRUE(deleted) << deleted.error().message();
     EXPECT_EQ(g_helper->partitions_deleted(), deletes + 1);
     if (auto const rd = group(id)) { EXPECT_TRUE(is_going_away(*rd)) << "left before the reaper runs"; }
+    if (auto const st = hb()->get_status(id); st && st->raft) {
+        EXPECT_NE(st->raft->stage, "ACTIVE");
+        EXPECT_TRUE(st->raft->members.empty()) << "nothing read from the group's RAFT server";
+    }
     // A second DeleteVolume of the group (two deletes appended before the first committed) changes nothing.
     DeleteVolumePayload duplicate{DeleteVolumePayload::VERSION};
     std::dynamic_pointer_cast< HomeBlocksImpl >(hb())->on_delete_volume_commit(

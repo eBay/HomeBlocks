@@ -288,6 +288,7 @@ public:
     [[nodiscard]] result< volume_handle > get_volume(const volume_id_t& id) const final;
 
     [[nodiscard]] result< volume_stats > get_stats(volume_id_t id) const final;
+    [[nodiscard]] result< volume_status > get_status(volume_id_t id) const final;
     std::vector< volume_id_t > volume_ids() const final;
     [[nodiscard]] result< std::vector< volume_id_t > > partition_ids() const final;
     [[nodiscard]] async_status purge_volume(volume_id_t id) final;
