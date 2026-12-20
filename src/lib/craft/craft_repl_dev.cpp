@@ -3559,6 +3559,8 @@ void CraftReplDev::touch_watchdog() {
 
 void CraftReplDev::tick_watchdog() {
     if (watchdog_timeout_ns_ == 0) return;
+    if (last_contact_ns_.load(std::memory_order_relaxed) == 0)
+        return; // no client contact since this device was created
     auto const now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
     {
         std::lock_guard lk{watchdog_tick_mu_};
@@ -3585,7 +3587,6 @@ void CraftReplDev::stop_watchdog() {
 void CraftReplDev::on_watchdog_tick() {
     auto const now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
     auto const last_ns = last_contact_ns_.load(std::memory_order_relaxed);
-    if (last_ns == 0) return; // no client contact since this device was created
     if (now_ns - last_ns < static_cast< int64_t >(watchdog_timeout_ns_)) return; // recent activity -- not stale yet
 
 #ifdef _PRERELEASE
