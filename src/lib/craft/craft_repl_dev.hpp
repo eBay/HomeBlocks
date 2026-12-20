@@ -20,7 +20,6 @@
 #include "craft_snapshot_reader.hpp"
 #include "../volume/index_fixed_kv.hpp" // BlockInfo -- the shape commit()'s index write callback uses
 #include <homestore/replication/repl_dev.hpp>
-#include <iomgr/timer.hpp>                 // iomgr::timer_token -- RAII recurring timer used by the watchdog
 #include <sisl/async/shared_awaitable.hpp> // persist_state()'s callers wait for the round that covers them
 #include <sisl/async/value_awaitable.hpp>  // stop_apply() waits for the apply queue to go idle
 
@@ -716,9 +715,6 @@ public:
         return shared< CraftReplDev >(new CraftReplDev(vol_id, std::move(journal), lba_size, std::move(indx_tbl),
                                                        std::move(state_store), std::move(raft_proposer)));
     }
-    // Cancels the watchdog's recurring timer (iomgr::timer_token::cancel(wait=true)), blocking until
-    // any in-flight tick has finished, so on_watchdog_tick() (which captures `this`) can never fire
-    // against a destroyed object. No-op if the watchdog was never armed.
     ~CraftReplDev();
 
     // ── client-facing ──────────────────────────────────────────────────────
@@ -1112,11 +1108,13 @@ public:
     // checkpoint then persists. Otherwise, for a destroy, they fail as in stop_apply(). A second call finds nothing
     // more to stop.
     async_status stop(bool keep_queued);
-    // Cancels the watchdog and waits for any in-progress tick to finish (the same cancel stop() and the destructor
-    // do): a blocking round on every worker, which hangs if two workers run one at once. A shutdown cancels every
-    // device's first, one at a time, before it stops them together. A tick holds its own reference to the device, so
-    // tests call this before dropping theirs.
-    void stop_watchdog() { watchdog_token_.cancel(/* wait = */ true); }
+    // Once this returns no watchdog tick runs: one in progress has finished, and later ones find the watchdog stopped.
+    // A tick holds its own reference to the device, so tests call this before dropping theirs.
+    void stop_watchdog();
+    // Driven by HomeBlocks' CRAFT sweep, on its timer: every watchdog_timeout_ns_/2, runs on_watchdog_tick() on a
+    // worker reactor. Each device arming a timer of its own would arm and cancel it on every worker from a worker, a
+    // blocking round that hangs when two workers do it at once.
+    void tick_watchdog();
 
     // Restart recovery: restores the durable state (restore_state()), rebuilds the overlay, then queues again the
     // entries the image holds as committed but not applied. Client I/O is rejected (OFFLINE) until it completes; a
@@ -2084,20 +2082,13 @@ private:
         ~SlotWriteClaim() { dev->release_slot_write(lsn); }
     };
 
-    // Records write()/keep_alive() activity and, on the first call after login, arms the watchdog's
-    // recurring iomgr timer (iomgr::timer_token) that periodically checks for staleness -- see
-    // on_watchdog_tick()'s doc comment for the full design and why a RECURRING timer (as opposed to
-    // the old one-shot-that-reschedules-itself pattern) needs no generation counter, in-flight
-    // counter, or shutting-down flag. No-ops if the watchdog is disabled
+    // Records write()/keep_alive() activity for the watchdog. No-ops if the watchdog is disabled
     // (craft_watchdog_timeout_ms == 0 at construction) or before the first successful login (state_.term == 0).
     void touch_watchdog();
 
-    // Runs on every tick of the watchdog's recurring timer (once armed by touch_watchdog()): if
-    // last_contact_ns_ is older than watchdog_timeout_ns_, proposes a SyncRSCommitLSN entry via
-    // append(), fire-and-forget (detail::detach -- this runs in a plain timer-callback context, not a
-    // coroutine caller awaiting a result). See the .cpp for the full safety argument (iomgr's
-    // recurring-timer cancellation path, not the one-shot heap-erase path that caused a reproduced
-    // SEGFAULT under the previous design).
+    // If last_contact_ns_ is older than watchdog_timeout_ns_, proposes a SyncRSCommitLSN entry via append(),
+    // fire-and-forget (detail::detach: a tick is a plain callback, not a coroutine caller awaiting a result).
+    // Runs under watchdog_tick_mu_.
     void on_watchdog_tick();
 
     // ── detached operation (docs/craft/resync.md 4.10, Case 9) ──
@@ -2390,18 +2381,9 @@ private:
     // -- rather than std::atomic<steady_clock::time_point>, since int64_t is unambiguously lock-free
     // and trivially comparable, with no reliance on time_point's own atomicity properties.
     std::atomic< int64_t > last_contact_ns_{0};
-    // Guards the arm-once transition of watchdog_token_ only (touch_watchdog() takes this every call,
-    // but only ever WRITES watchdog_token_ the first time, under the double-checked active() test).
-    // watchdog_token_ is otherwise touched only by the destructor -- never concurrently with
-    // touch_watchdog(), by the same lifetime contract that already governs every other member
-    // (calling any method concurrently with the destructor is a caller lifetime violation regardless
-    // of the watchdog).
-    std::mutex watchdog_arm_mu_;
-    // RAII recurring timer: armed once by touch_watchdog(), cancelled (wait=true) by the destructor.
-    // Replaces the old watchdog_hdl_/watchdog_mu_/watchdog_generation_/watchdog_in_flight_/
-    // watchdog_shutting_down_ machinery entirely -- see touch_watchdog()/on_watchdog_tick()'s doc
-    // comments and the .cpp for why a RECURRING iomgr timer needs none of that.
-    iomgr::timer_token watchdog_token_;
+    std::mutex watchdog_tick_mu_;
+    bool watchdog_stopped_{false};     // under watchdog_tick_mu_
+    int64_t last_watchdog_tick_ns_{0}; // under watchdog_tick_mu_; steady_clock, as last_contact_ns_
 #ifdef _PRERELEASE
     std::atomic< int > watchdog_fire_count_{0}; // test-only; never present in production binaries
 #endif

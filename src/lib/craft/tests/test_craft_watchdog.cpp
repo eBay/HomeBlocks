@@ -15,11 +15,11 @@
 
 // Unit tests for CraftReplDev's client-liveness watchdog (S7).
 //
-// Scheduling a real iomgr timer needs a running reactor pool -- the only reason this is its own
+// A tick runs on an iomgr worker, which needs a running reactor pool -- the only reason this is its own
 // binary rather than living in test_craft_commit.cpp: every other light CRAFT test compiles
 // craft_repl_dev.cpp directly with a mock journal and NEVER starts iomgr (they set
 // craft_watchdog_timeout_ms=0 so none of them need to). This file starts a minimal, HomeStore-free iomgr
-// instance (see main()) so touch_watchdog()/on_watchdog_tick() can run for real, without pulling
+// instance (see main()) so touch_watchdog()/tick_watchdog() can run for real, without pulling
 // in the much heavier HomeStore bring-up test_craft_homestore_backend.cpp needs for its own real
 // home_log_store -- and, unlike that file, this one compiles craft_repl_dev.cpp directly with
 // _PRERELEASE (matching test_craft_write.cpp/test_craft_commit.cpp/test_craft_truncate.cpp/
@@ -123,9 +123,22 @@ protected:
             [](auto& s) { s.craft_watchdog_timeout_ms = k_test_watchdog_timeout_ms; });
         dev_ = CraftReplDev::create(volume_id_t{}, std::make_unique< MockCraftJournalBackend >(), k_page_size,
                                     /* indx_tbl = */ nullptr);
+        // Stands in for HomeBlocks' CRAFT sweep, which drives every device's watchdog in production.
+        ticker_ = std::thread([this] {
+            while (ticking_.load()) {
+                dev_->tick_watchdog();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        });
+    }
+
+    void stop_ticker() {
+        ticking_ = false;
+        if (ticker_.joinable()) ticker_.join();
     }
 
     void TearDown() override {
+        stop_ticker();
         if (dev_) {
             dev_->stop_watchdog(); // no tick runs during the check
             EXPECT_EQ(dev_->invariant_violations(), std::vector< std::string >{});
@@ -180,6 +193,7 @@ protected:
     // Stops the watchdog, then drops dev_. A tick in progress holds its own reference, so a bare reset()
     // can leave the device (and its pointers to fetcher_ and proposer_) alive after this fixture is gone.
     void destroy_dev() {
+        stop_ticker();
         if (!dev_) return;
         dev_->stop_watchdog();
         dev_.reset();
@@ -189,6 +203,8 @@ protected:
     MockCraftQuorumPoller fetcher_;
     MockCraftRaftProposer proposer_;
     std::shared_ptr< CraftReplDev > dev_;
+    std::atomic< bool > ticking_{true};
+    std::thread ticker_;
 };
 
 // ── tests ─────────────────────────────────────────────────────────────────────
@@ -200,10 +216,10 @@ TEST_F(CraftWatchdogTest, FiresAfterInactivity) {
 
     auto r = do_keep_alive(7);
     ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(dev_->watchdog_fire_count(), 0); // not yet -- keep_alive() itself just armed the timer
+    EXPECT_EQ(dev_->watchdog_fire_count(), 0); // not yet -- keep_alive() itself just touched it
 
     std::this_thread::sleep_for(std::chrono::milliseconds(600)); // > 300ms configured timeout
-    // A small extra wait immediately before the assertion: 600ms is comfortably past when the timer
+    // A small extra wait immediately before the assertion: 600ms is comfortably past when the watchdog
     // should have ticked, but doesn't guarantee the iomgr worker thread has actually finished running
     // that tick's callback by the moment THIS thread wakes from its own sleep -- those are two
     // independently scheduled threads. Without this, the check is a real (if narrow) flakiness risk on
@@ -490,17 +506,10 @@ TEST_F(CraftWatchdogTest, UntaggedReplyIsNotQuorum) {
     EXPECT_TRUE(proposer_.proposed.empty());
 }
 
-// Destroys a CraftReplDev at an unpredictable point relative to its own watchdog timer's firing --
-// sometimes well before the first tick, sometimes squarely inside the window where on_watchdog_tick()
-// is either about to run, actively running, or has just returned. An EARLIER, one-shot-timer-that-
-// reschedules-itself design produced a real, reproduced SEGFAULT here (heap corruption in iomgr's
-// timer heap from the self-reschedule cancelling its own already-fired, already-consumed handle) --
-// the current design uses a genuinely RECURRING iomgr::timer_token instead specifically to remove
-// that whole hazard class (see touch_watchdog()/on_watchdog_tick()'s doc comments), but this test
-// stays as a regression guard against any future variant of the same race, under either design. Many
-// short-lived instances with a very short timeout, each racing destruction against a real timer
-// firing, maximize the chance of hitting the narrow window; a single iteration would very likely pass
-// even with a reintroduced bug.
+// Drops a CraftReplDev's last outside reference at an unpredictable point relative to a tick on a
+// worker -- sometimes before it runs, sometimes while on_watchdog_tick() is running or has just
+// returned. Many short-lived instances with a very short timeout maximize the chance of hitting the
+// narrow window; a single iteration would very likely pass even with a lifetime bug.
 TEST_F(CraftWatchdogTest, DestructorRacesFiringManyIterations) {
     // Override to 2ms -- deliberately far shorter than SetUp()'s 300ms so firing is near-certain
     // before destruction. Restores SetUp()'s value on scope exit via TearDown (fixture resets it).
@@ -513,8 +522,9 @@ TEST_F(CraftWatchdogTest, DestructorRacesFiringManyIterations) {
         dev->seed_term(7);
         ASSERT_TRUE(homeblocks::detail::sync_get(dev->keep_alive(craft::client_hdr{7, -1, -1})).has_value())
             << "iteration " << i;
-        // No sleep here: destruction races the timer on purpose, rather than waiting it out first --
-        // that is the entire point of this test (see the doc comment above).
+        std::this_thread::sleep_for(std::chrono::milliseconds(3)); // past the 2ms timeout: the tick finds it stale
+        dev->tick_watchdog();
+        // No sleep here: destruction races the tick on purpose (see the doc comment above).
         dev.reset();
     }
     // Reaching here at all (no crash, no hang) across every iteration is this test's actual
@@ -538,8 +548,8 @@ int main(int argc, char** argv) {
     // and HB_SETTINGS_FACTORY().modifiable_settings() work without a live HomeBlks instance.
     HB_SETTINGS_FACTORY().load_json("{}");
 
-    // No HomeStore: just enough of a real iomgr reactor pool for iomgr::schedule_recurring/
-    // timer_token::cancel to work. Matches iomgr's own minimal test bring-up (src/test/test_timer.cpp).
+    // No HomeStore: just enough of a real iomgr reactor pool for a tick to run on a worker. Matches iomgr's own minimal
+    // test bring-up (src/test/test_timer.cpp).
     iomanager.start(iomgr::iomgr_params{.num_threads = 2});
     auto ret = RUN_ALL_TESTS();
     iomanager.stop();

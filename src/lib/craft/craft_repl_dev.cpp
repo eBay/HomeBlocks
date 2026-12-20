@@ -29,7 +29,6 @@
 #include <homestore/logstore/log_store.hpp> // home_log_store, logstore_seq_num_t, log_write_comp_cb_t
 #include <homestore/logstore_service.hpp>   // logstore_service().flush_reactor()
 #include <iomgr/iomgr.hpp>                  // iomanager singleton, reactor_regex
-#include <iomgr/timer.hpp>                  // iomgr::schedule_recurring -- the watchdog's RAII timer
 #include <sisl/async/value_awaitable.hpp>   // value_awaitable<T>: lock-free completion-before-suspend-safe bridge
 
 #include <optional>
@@ -958,22 +957,7 @@ CraftReplDev::CraftReplDev(volume_id_t vol_id, unique< CraftJournalBackend > jou
     }
 }
 
-CraftReplDev::~CraftReplDev() {
-    // iomgr::timer_token::cancel(wait=true) is a no-op if the watchdog was never armed (watchdog disabled
-    // via craft_watchdog_timeout_ms == 0, or no write()/keep_alive() ever succeeded). Otherwise it removes the
-    // recurring timer's underlying IODevice from its reactor via iomanager.run_on_wait(), which blocks THIS thread
-    // until that removal has actually run on the reactor thread that also runs on_watchdog_tick(). The precise
-    // mechanism that makes this race-free (verified against iomgr source, not assumed): the epoll
-    // reactor's listen() loop tracks removed-this-batch iodevs in m_removed_iodevs and skips any
-    // already-queued event for one (reactor_epoll.cpp's listen()/remove_iodev_impl) -- so even a timer
-    // event sitting in the SAME epoll batch as the removal is discarded rather than dispatched. Once
-    // cancel() returns, on_watchdog_tick() is guaranteed to never fire again against this (about to be
-    // destroyed) object. No generation counter, in-flight counter, or shutting-down flag needed: this
-    // single call is iomgr's own safety guarantee, not a hand-rolled one. (If iomgr ever ships a non-
-    // epoll reactor backend without an equivalent same-batch-removal mechanism, this guarantee would need
-    // re-verifying against that backend specifically.)
-    watchdog_token_.cancel(/* wait = */ true);
-}
+CraftReplDev::~CraftReplDev() = default;
 
 // ─── get_rs_commit_lsn ────────────────────────────────────────────
 // Snapshot the in-memory partition state under state_mu_ for consistency with
@@ -3566,84 +3550,40 @@ void CraftReplDev::touch_watchdog() {
     if (watchdog_timeout_ns_ == 0) return;
     {
         std::lock_guard lk{state_mu_};
-        // No session to watch before the first login or after a logout. The timer stays armed after a logout rather
-        // than being cancelled, because cancel(wait=true) from this reactor could wait on its own tick; the tick
-        // returns early instead (on_watchdog_tick()), and the next login's traffic touches it again.
+        // No session to watch before the first login or after a logout. A tick after a logout returns early
+        // (on_watchdog_tick()), and the next login's traffic touches it again.
         if (state_.term == 0 || logged_out_locked()) return;
     }
-    // Record activity unconditionally (cheap atomic store) before the arm-once check below, so even
-    // the very first call -- which also arms the recurring timer -- leaves a fresh timestamp for that
-    // timer's first tick to read.
     last_contact_ns_.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
-
-    // Arm the recurring timer at most once, lazily, on the first successful write()/keep_alive() after
-    // login (state_.term != 0, checked above) -- every call after that just updates last_contact_ns_
-    // above; there is nothing to cancel-and-reschedule anymore (see on_watchdog_tick()'s doc comment
-    // for why a RECURRING timer removes the need for that entirely). watchdog_token_ is only ever
-    // touched under watchdog_arm_mu_ here, or during single-object-owner destruction -- never both at
-    // once, by the same contract that already governs every other member (calling any method
-    // concurrently with the destructor is a lifetime violation regardless of the watchdog).
-    //
-    // reactor_regex::all_worker, not all_user: a RECURRING timer's underlying IODevice must actually
-    // attach to a reactor matching its scope (iomgr.cpp's schedule_global_timer dispatches all_worker
-    // to m_global_worker_timer, all_user to a SEPARATE m_global_user_timer) -- unlike a one-shot
-    // timer's reactor-agnostic heap entry. "User" reactors are optional (only exist if something
-    // explicitly calls iomanager.create_reactor()); the default worker pool iomanager.start() always
-    // creates is the only scope guaranteed to have at least one matching reactor to attach to.
-    //
-    // Ticks at HALF watchdog_timeout_ns_, not the full interval -- see on_watchdog_tick()'s doc comment
-    // for why: ticking at the same cadence as the staleness threshold doubles worst-case detection
-    // latency, which iomgr's own IOWatchDog avoids by keeping its tick interval and staleness threshold
-    // as two independently configured values (drive.io_watchdog_timer_sec vs drive.io_timeout_limit_sec
-    // in watchdog.cpp) -- this mirrors that separation with a single derived constant instead of a
-    // second constructor parameter, since nothing here needs the two independently tunable.
-    //
-    // Also unlike this codebase's OTHER recurring timers (homeblks_impl.cpp's shutdown/vol-gc timers,
-    // and HomeStore's CPManager/RaftReplService, which each first create a DEDICATED reactor via
-    // iomanager.create_reactor() for their timer rather than sharing the worker pool): this timer is
-    // per-CraftReplDev-instance (per partition), not a single process-wide background task, so it
-    // deliberately does NOT set up a dedicated reactor per instance. Known, accepted cost of that choice
-    // at high partition counts: each instance's recurring timerfd is registered on EVERY worker reactor
-    // (iomgr_timer.cpp's schedule() for recurring=true calls add_io_device with reactor_regex scope,
-    // which attaches to all matching reactors), so N active partitions across W worker reactors produce
-    // N*(W-1) redundant timerfd-read wakeups per tick (only the reactor whose timerfd read returns a
-    // nonzero count proceeds) and an O(N) iodev-registration cost whenever a new worker reactor starts
-    // (IOInterface::on_reactor_start's loop over every registered iodev, generic_interface.cpp). This is
-    // noise at the partition counts CRAFT runs at today; revisit (e.g. one shared dedicated reactor for
-    // all CraftReplDev watchdogs process-wide) if that ever changes.
-    std::lock_guard lk{watchdog_arm_mu_};
-    if (watchdog_token_.active()) return;
-    watchdog_token_ = iomgr::schedule_recurring(
-        std::chrono::nanoseconds{watchdog_timeout_ns_ / 2}, iomgr::reactor_regex::all_worker,
-        [this]() { on_watchdog_tick(); }, /* wait_to_schedule = */ true);
 }
 
-// Runs every watchdog_timeout_ns_/2 once armed (iomgr::timer_token's recurring timer, not a one-shot
-// that reschedules itself) -- checks whether last_contact_ns_ is stale (elapsed >= the FULL
-// watchdog_timeout_ns_, not the tick interval) and, if so and this member leads, detaches
-// watchdog_sync() (GetRSCommitLSN poll, then append()) -- this runs in a plain timer-callback context,
-// not a coroutine caller awaiting a result. Every stale tick tries again; watchdog_sync() skips once
-// the quorum's max last_append has already been proposed, so a silent client costs one RAFT entry.
-//
-// A recurring timer (vs the old one-shot-that-reschedules-itself) needs none of the generation
-// counter / in-flight counter / shutting-down flag the previous design required: iomgr's recurring
-// timer is backed by a real timerfd IODevice (iomgr_timer.cpp's timer_epoll::cancel dispatches a
-// recurring handle to remove_io_device, NOT the one-shot heap-erase path that caused a reproduced
-// SEGFAULT here earlier), and IOInterface::remove_io_device(wait=true) posts the removal to the same
-// reactor thread that runs this callback and blocks until it completes -- verified against iomgr's
-// actual epoll reactor source (reactor_epoll.cpp's listen()/remove_iodev_impl and their shared
-// m_removed_iodevs set, which discards any already-queued event for an iodev removed within the same
-// epoll batch) rather than assumed from "a reactor only does one thing at a time" reasoning alone. That
-// is exactly the mutual-exclusion guarantee the destructor's watchdog_token_.cancel(true) call relies
-// on -- see its own doc comment for the same detail.
-//
-// Trade-off, honestly noted: checking staleness once per tick (rather than the old design's precise
-// "fires exactly timeout_ns after the last reset") means worst-case detection latency is bounded by
-// timeout_ns + one tick interval -- with ticks at timeout_ns/2, that is ~1.5x timeout_ns in the worst
-// case (activity right after a tick, then silence), not the full 2x a same-cadence tick/threshold would
-// give. Not perfectly precise (that would need re-arming a one-shot on every reset, reintroducing the
-// exact hazard this redesign removed), but bounded and cheap to keep tight by adjusting the tick
-// divisor, not the threshold itself.
+void CraftReplDev::tick_watchdog() {
+    if (watchdog_timeout_ns_ == 0) return;
+    if (last_contact_ns_.load(std::memory_order_relaxed) == 0)
+        return; // no client contact since this device was created
+    auto const now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    {
+        std::lock_guard lk{watchdog_tick_mu_};
+        if (watchdog_stopped_ || now_ns - last_watchdog_tick_ns_ < static_cast< int64_t >(watchdog_timeout_ns_ / 2))
+            return;
+        last_watchdog_tick_ns_ = now_ns;
+    }
+    iomanager.run_on_forget(iomgr::reactor_regex::random_worker, [self = shared_from_this()]() {
+        std::lock_guard lk{self->watchdog_tick_mu_};
+        if (!self->watchdog_stopped_) self->on_watchdog_tick();
+    });
+}
+
+void CraftReplDev::stop_watchdog() {
+    std::lock_guard lk{watchdog_tick_mu_};
+    watchdog_stopped_ = true;
+}
+
+// Ticks every watchdog_timeout_ns_/2 and checks staleness against the FULL watchdog_timeout_ns_, so detection lags
+// the last contact by at most 1.5x the timeout (plus the sweep's period), not the 2x a same-cadence tick would give.
+// If stale and this member leads, detaches watchdog_sync() (GetRSCommitLSN poll, then append()). Every stale tick
+// tries again; watchdog_sync() skips once the quorum's max last_append has already been proposed, so a silent client
+// costs one RAFT entry.
 void CraftReplDev::on_watchdog_tick() {
     auto const now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
     auto const last_ns = last_contact_ns_.load(std::memory_order_relaxed);
@@ -3663,10 +3603,6 @@ void CraftReplDev::on_watchdog_tick() {
     // Only the leader proposes; followers' ticks just detect staleness.
     if (raft_proposer_ == nullptr || !leading_here()) return;
     if (watermark_mu_.locked() || watchdog_round_in_flight_.load(std::memory_order_acquire)) return;
-    // A tick can race the destructor's cancel(wait=true): the refcount may already be zero, where
-    // shared_from_this() would throw. Held across detach so watchdog_sync() can take its own reference.
-    auto self = weak_from_this().lock();
-    if (!self) return;
     detail::detach(watchdog_sync());
 }
 
@@ -5144,7 +5080,7 @@ async_status CraftReplDev::stop(bool keep_queued) {
         if (reclaim_running_) reclaimed = reclaim_idle_ = std::make_shared< sisl::async::value_awaitable< bool > >();
     }
     if (reclaimed) co_await *reclaimed;
-    watchdog_token_.cancel(/* wait = */ true);
+    stop_watchdog();
     if (raft_proposer_) raft_proposer_->stop(); // the pending proposals of its rounds end
     shared< sisl::async::value_awaitable< bool > > cleaned;
     shared< sisl::async::value_awaitable< bool > > stepped;

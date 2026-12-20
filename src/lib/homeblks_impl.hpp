@@ -523,6 +523,8 @@ public:
     // CRAFT, every second from start_reaper_thread()'s timer: fails each device's proposals and journal writes past
     // their deadline (CraftReplDev::expire_overdue()), those of a volume being destroyed too.
     void expire_overdue_craft_waits();
+    // CRAFT, every second from the same timer: each device's client-liveness watchdog (CraftReplDev::tick_watchdog()).
+    void tick_craft_watchdogs();
     // CRAFT, on a worker: hands the group's RAFT leadership off if this member leads it without a replica here that
     // serves, unless it did within craft_leadership_handoff_backoff_ms (it keeps leadership; retry_craft_handoffs()
     // tries again).
