@@ -801,6 +801,12 @@ void HomeBlocksImpl::expire_overdue_craft_waits() {
     }
 }
 
+void HomeBlocksImpl::tick_craft_watchdogs() {
+    for (auto const& vol : craft_volumes()) {
+        if (auto const dev = vol->craft_dev_ref()) { dev->tick_watchdog(); }
+    }
+}
+
 void HomeBlocksImpl::publish_craft_metrics() {
     for (auto const& vol : craft_volumes()) {
         // Counted in flight while its group is read, as in compact_craft_logs().
@@ -900,11 +906,6 @@ void HomeBlocksImpl::stop_craft_devices() {
     for (auto const& vol : craft_volumes()) {
         if (auto dev = vol->craft_dev_ref()) devs.push_back(std::move(dev));
     }
-    // The watchdogs first, one at a time on this thread: stops resumed on two workers could otherwise cancel two at
-    // once, and hang (see stop_watchdog()). Their stops then find them canceled.
-    for (auto const& dev : devs) {
-        dev->stop_watchdog();
-    }
     std::vector< async_status > stops;
     for (auto const& dev : devs) {
         stops.push_back(dev->stop(true /* keep_queued */));
@@ -938,13 +939,14 @@ void HomeBlocksImpl::start_reaper_thread() {
         nsecs * 1000 * 1000 * 1000, true /* recurring */, nullptr /* cookie */, iomgr::reactor_regex::all_user,
         [this](void*) { this->vol_gc(); }, true /* wait_to_schedule */);
     if (is_craft()) {
-        // One timer for every partition, armed off the reactors: a recurring timer per proposer is armed and canceled
-        // on every worker, a blocking round that hangs when two workers do it at once.
+        // One timer for every partition, armed off the reactors: a recurring timer per proposer or per watchdog is
+        // armed and canceled on every worker, a blocking round that hangs when two workers do it at once.
         craft_sweep_timer_hdl_ = iomanager.schedule_global_timer(
             1'000'000'000 /* 1s: a proposal times out up to this late */, true /* recurring */, nullptr /* cookie */,
             iomgr::reactor_regex::all_user,
             [this](void*) {
                 expire_overdue_craft_waits();
+                tick_craft_watchdogs();
                 retry_craft_handoffs();
                 retry_craft_reconciles();
                 settle_craft_joiners();
