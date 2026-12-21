@@ -348,6 +348,7 @@ homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< hom
     if (!life) co_return homestore::ok(); // the group is leaving: its record is being removed
     std::lock_guard lk{snapshot_mu_};
     if (auto const last = last_snapshot_locked(); last && lsn <= last->get_lsn()) { co_return homestore::ok(); }
+    if (manual) manual->attempted = true;
     // Captured now, while the local state is L's: nuraft is still on L's commit (see capture_snapshot_tuple()).
     std::vector< uint8_t > meta;
     if (!manual) {

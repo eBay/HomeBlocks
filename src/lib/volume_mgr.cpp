@@ -1841,10 +1841,17 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     // Every failure past a fresh start is one retryable answer: the move may be half done, and the caller resends.
     auto const retry_later = [] { return std::unexpected(craft::make_error_condition(craft::craft_error::INTERNAL)); };
 
+    // The move is over: a later one adding `in` again compacts again (CraftReplDev::forget_joiner()).
+    auto const done = [this, &id, &in] {
+        auto const vol = get_volume(id);
+        if (auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr) dev->forget_joiner(in);
+        return ok();
+    };
+
     bool fresh = false;
     switch (svc.get_replace_member_status(id, task_id, out_info, in_info, {})) {
     case homestore::ReplaceMemberStatus::COMPLETED: // `out` gone, `in` a member, no task left: a resend
-        co_return ok();
+        co_return done();
     case homestore::ReplaceMemberStatus::TASK_ID_MISMATCH:
         LOGW("vol={}: replace_member out={} in={}: another move of this partition is running", vol_str, out_str,
              in_str);
@@ -1946,7 +1953,7 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         }
     }
     LOGI("vol={}: member {} replaced with {}", vol_str, out_str, in_str);
-    co_return ok();
+    co_return done();
 }
 
 void HomeBlocksImpl::drop_craft_endpoint(volume_id_t const& group_id, peer_id_t const& member) {

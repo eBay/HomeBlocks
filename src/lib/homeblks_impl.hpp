@@ -548,6 +548,9 @@ public:
     // past it meanwhile, and records here that it did.
     struct manual_craft_snapshot {
         int64_t taken{-1}; // the RAFT index of the snapshot taken, with the CRAFT state at it; -1 if none
+        // Whether the listener was asked for a new one: not when HomeStore refused (one at the last commit already,
+        // or one being taken), nor when the listener holds one at or above the index.
+        bool attempted{false};
     };
     static inline thread_local manual_craft_snapshot* t_manual_craft_snapshot{nullptr};
     std::vector< volume_handle > craft_volumes() const;

@@ -1830,6 +1830,9 @@ void CraftReplDev::on_become_leader() {
         for (auto const& p : positions)
             elected_peer_idx_[p.id] = p.idx;
         needs_compaction_since_.clear();
+        // A compaction done for a joiner under an earlier leadership says nothing of this one's log.
+        trim_for_.reset();
+        trimmed_for_.reset();
     }
     try_unfinished_login_cleanup();
 }
@@ -6020,6 +6023,10 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         std::lock_guard lk{apply_mu_};
         restored_raft_idx_ = d.last_applied_raft_idx;
     }
+    {
+        std::lock_guard lk{state_mu_};
+        applied_before_restart_ = d.last_applied_raft_idx;
+    }
     LOGI("restore_state: term={} commit_lsn={} journal tail={} sync_watermark={} empties={} logins={} "
          "last_applied_raft_idx={} pending={}",
          d.term, d.durable_commit_lsn, *tail, d.sync_watermark, d.empty_lsns.size(), d.logins.size(),
@@ -6385,13 +6392,21 @@ bool CraftReplDev::log_ready_for_joiner(craft::peer_id_t const& joiner) {
     return false;
 }
 
+void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
+    std::lock_guard lk{state_mu_};
+    if (trimmed_for_ == joiner) trimmed_for_.reset();
+    if (trim_for_ == joiner) trim_for_.reset();
+}
+
 // Through the newest Sync, not the first at or above the reclaim: the reclaim goes on after the move adds its member
 // (it follows the client's all_committed_lsn, which each write raises), so a joiner replaying a Sync the journals hold
 // now may find its slots reclaimed by the time it asks for them. A move that found nothing reclaimed yet would race it
 // the same way. Through the newest, the joiner replays only the Syncs proposed after the snapshot.
+//
+// The marks are this process's: the entries applied before a restart aren't replayed, so their Syncs left no mark.
+// Those are at or below the last entry applied then (applied_before_restart_), which the compaction reaches too.
 std::optional< int64_t > CraftReplDev::joiner_trim_target_locked() {
-    if (sync_marks_.empty()) return std::nullopt;
-    auto through = sync_marks_.back().raft_idx;
+    auto through = std::max(sync_marks_.empty() ? int64_t{-1} : sync_marks_.back().raft_idx, applied_before_restart_);
     if (!retain_pins_.empty()) through = std::min(through, retain_pins_.begin()->first.first);
     if (through < 1 || through <= log_compacted_through_) return std::nullopt;
     return through;
@@ -6431,11 +6446,9 @@ std::optional< int64_t > CraftReplDev::claim_joiner_trim(CraftRaftProposer& prop
     }
     log_compaction_claimed_ = *through;
     trim_claimed_ = true;
-    LOGI("compacting the RAFT log through {} (the first Sync at or above the journals' reclaim, {}) for joining member "
-         "{}{}",
+    LOGI("compacting the RAFT log through {} (its newest Sync; journals reclaimed through {}) for joining member {}{}",
          *through, reclaimed_upto_, boost::uuids::to_string(*trim_for_),
-         passed.empty() ? std::string{}
-                        : fmt::format("; silent members {} behind it get a snapshot too", passed));
+         passed.empty() ? std::string{} : fmt::format("; silent members {} behind it get a snapshot too", passed));
     return through;
 }
 

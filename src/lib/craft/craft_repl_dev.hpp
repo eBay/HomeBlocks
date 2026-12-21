@@ -1210,6 +1210,9 @@ public:
     // covers only members the cap left behind, and nuraft compacts on its own only far past the size CRAFT's log of
     // control entries grows to.
     bool log_ready_for_joiner(craft::peer_id_t const& joiner);
+    // The move adding `joiner` is over (HomeBlocksImpl::replace_member() answered OK): a later move adding it again,
+    // after Syncs the compaction for this one didn't reach, compacts again. A new leadership forgets it too.
+    void forget_joiner(craft::peer_id_t const& joiner);
 
     // ── RetainFrom (resync.md 4.8) ──
     // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until unpin_retain(), or until
@@ -2576,8 +2579,12 @@ private:
     std::optional< craft::peer_id_t > trim_for_;
     bool trim_claimed_{false};
     std::optional< craft::peer_id_t > trimmed_for_;
-    // The index to compact through for a joiner: the newest Sync, kept below a pinned snapshot; nullopt if there is
-    // none or the log is compacted through it already. Under state_mu_.
+    // The last RAFT entry applied before this process started (the image's last_applied_raft_idx): its Syncs left no
+    // mark in sync_marks_. Under state_mu_; -1 = none.
+    int64_t applied_before_restart_{-1};
+    // The index to compact through for a joiner: the newest Sync (or the last entry applied before a restart, whose
+    // Syncs left no mark), kept below a pinned snapshot; nullopt if there is none or the log is compacted through it
+    // already. Under state_mu_.
     std::optional< int64_t > joiner_trim_target_locked();
     // claim_log_compaction()'s claim for log_ready_for_joiner(). A member behind the target that replied within the
     // interval is replaying the log and is waited for; one silent that long, once this member has led that long, isn't:

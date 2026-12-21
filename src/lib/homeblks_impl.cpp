@@ -877,6 +877,16 @@ void HomeBlocksImpl::compact_craft_logs() {
                          "already, one being taken, or committing went on): tried again later",
                          boost::uuids::to_string(id), through);
                 }
+                // No new snapshot asked: HomeStore takes none at an index that has one, and compacts only after one it
+                // takes. An idle partition's commit wouldn't move, and a move waiting for this compaction would wait
+                // for good: an entry that changes nothing (the release of a pin no member holds) gives the next try
+                // a new index.
+                if (!done && !snap.attempted) {
+                    if (auto const r = detail::sync_get(dev->propose_release_retain(0, 0)); !r) {
+                        LOGW("vol={}: proposing an entry for the next compaction's snapshot failed: {}",
+                             boost::uuids::to_string(id), r.error().message());
+                    }
+                }
                 dev->log_compaction_done(through, done);
                 craft_log_compacting_.store(false, std::memory_order_release); // before the hold ends: `this` lives
             }}.detach();
