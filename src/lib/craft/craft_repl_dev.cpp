@@ -6267,10 +6267,11 @@ craft_status CraftReplDev::status_of(MetricsSample const& m) const {
 
 std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_clock::time_point now) {
     auto const started = std::chrono::steady_clock::now(); // `now` may be a test's
-    if (HB_DYNAMIC_CONFIG(craft_journal_retention_slots) == 0) return std::nullopt;
     auto* const proposer = raft_proposer_;
     if (!proposer || !proposer->is_leader() || !proposer->is_ready_for_traffic()) return std::nullopt;
     if (faulted_.load(std::memory_order_acquire) || recovering_.load(std::memory_order_acquire)) return std::nullopt;
+    if (auto const trim = claim_joiner_trim(*proposer, now)) return trim;
+    if (HB_DYNAMIC_CONFIG(craft_journal_retention_slots) == 0) return std::nullopt;
     auto const interval = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
     // The first Sync a member must have, and the index to compact through for it. Only the cap reclaims past the
     // set-wide committed prefix: below it, every member the client counts has the slots. A member needs the compaction
@@ -6364,8 +6365,83 @@ std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_
     return through;
 }
 
+// The joiner's side of the reclaim (resync-plan step 1). Asked for by the move, not run every interval: each compaction
+// forces two checkpoints, and only a member a move adds replays the log from its start; a member that was in the group
+// holds the reclaim (all_committed_lsn) until it has the slots, unless the cap reclaims past it, and then the cap's own
+// compaction puts it behind the log.
+bool CraftReplDev::log_ready_for_joiner(craft::peer_id_t const& joiner) {
+    std::lock_guard lk{state_mu_};
+    if (trimmed_for_ == joiner) return true;
+    if (!joiner_trim_target_locked()) {
+        trim_for_.reset();
+        return true;
+    }
+    if (trim_for_ != joiner) {
+        trim_for_ = joiner;
+        LOGI("member {} joins: compacting the RAFT log through its newest Sync first (journals reclaimed through {}), "
+             "so that it gets a snapshot rather than the log",
+             boost::uuids::to_string(joiner), reclaimed_upto_);
+    }
+    return false;
+}
+
+// Through the newest Sync, not the first at or above the reclaim: the reclaim goes on after the move adds its member
+// (it follows the client's all_committed_lsn, which each write raises), so a joiner replaying a Sync the journals hold
+// now may find its slots reclaimed by the time it asks for them. A move that found nothing reclaimed yet would race it
+// the same way. Through the newest, the joiner replays only the Syncs proposed after the snapshot.
+std::optional< int64_t > CraftReplDev::joiner_trim_target_locked() {
+    if (sync_marks_.empty()) return std::nullopt;
+    auto through = sync_marks_.back().raft_idx;
+    if (!retain_pins_.empty()) through = std::min(through, retain_pins_.begin()->first.first);
+    if (through < 1 || through <= log_compacted_through_) return std::nullopt;
+    return through;
+}
+
+std::optional< int64_t > CraftReplDev::claim_joiner_trim(CraftRaftProposer& proposer,
+                                                         std::chrono::steady_clock::time_point now) {
+    auto const started = std::chrono::steady_clock::now(); // `now` may be a test's
+    auto const interval = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+    auto const due_locked = [this, now]() -> std::optional< int64_t > {
+        if (!trim_for_ || log_compaction_claimed_ >= 0 || now < next_log_compaction_) return std::nullopt;
+        return joiner_trim_target_locked();
+    };
+    {
+        std::lock_guard lk{state_mu_};
+        if (!due_locked()) return std::nullopt;
+    }
+    // Into HomeStore: outside the lock, as claim_log_compaction() reads them.
+    auto const log_idx = proposer.last_log_index();
+    auto const positions = proposer.peer_log_positions();
+    auto const read = now + (std::chrono::steady_clock::now() - started);
+    std::lock_guard lk{state_mu_};
+    auto const through = due_locked(); // again: a claim, or a snapshot pinned, meanwhile
+    if (!through) return std::nullopt;
+    if (led_since_ == std::chrono::steady_clock::time_point{}) {
+        led_since_ = now;
+        elected_log_idx_ = log_idx;
+    }
+    // In microseconds, as since_reply is (claim_log_compaction()).
+    auto const led_for = std::chrono::duration_cast< std::chrono::microseconds >(read - led_since_);
+    std::string passed;
+    for (auto const& p : positions) {
+        if (p.id == *trim_for_ || p.idx >= *through) continue;
+        if (p.since_reply <= interval) return std::nullopt; // replaying: waited for
+        if (led_for < interval) return std::nullopt;        // silent, or not heard from since the election only
+        passed += (passed.empty() ? "" : ", ") + boost::uuids::to_string(p.id);
+    }
+    log_compaction_claimed_ = *through;
+    trim_claimed_ = true;
+    LOGI("compacting the RAFT log through {} (the first Sync at or above the journals' reclaim, {}) for joining member "
+         "{}{}",
+         *through, reclaimed_upto_, boost::uuids::to_string(*trim_for_),
+         passed.empty() ? std::string{}
+                        : fmt::format("; silent members {} behind it get a snapshot too", passed));
+    return through;
+}
+
 void CraftReplDev::log_compaction_done(int64_t through, bool done, std::chrono::steady_clock::time_point now) {
     std::lock_guard lk{state_mu_};
+    if (std::exchange(trim_claimed_, false) && done && trim_for_) trimmed_for_ = std::exchange(trim_for_, std::nullopt);
     log_compaction_claimed_ = -1;
     next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
     log_compaction_ran_through_ = std::max(log_compaction_ran_through_, through);
@@ -6374,6 +6450,7 @@ void CraftReplDev::log_compaction_done(int64_t through, bool done, std::chrono::
 
 void CraftReplDev::drop_log_compaction(std::chrono::steady_clock::time_point now) {
     std::lock_guard lk{state_mu_};
+    trim_claimed_ = false;
     log_compaction_claimed_ = -1;
     next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
 }

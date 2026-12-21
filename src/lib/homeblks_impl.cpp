@@ -824,7 +824,7 @@ void HomeBlocksImpl::publish_craft_metrics() {
 // at a time gets through, a sweep from the first group on would leave the last ones waiting for good.
 void HomeBlocksImpl::compact_craft_logs() {
     // Either switch off stops it: with snapshots off, a member put behind the log would wait for a snapshot no leader
-    // serves. With the cap at 0 (its default), every claim is refused anyway.
+    // serves. With the cap at 0 (its default), only a move's joiner (CraftReplDev::log_ready_for_joiner()) claims.
     if (!HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) || !HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
     auto const vols = craft_volumes();
     auto const first = vols.empty() ? 0 : craft_compaction_next_.load(std::memory_order_relaxed) % vols.size();

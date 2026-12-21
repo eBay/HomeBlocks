@@ -1004,6 +1004,12 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             if (auto const rd = device(); rd && !is_going_away(*rd)) {
                 if (auto members = rd->get_replication_quorum(); !members.empty()) def->members = std::move(members);
             }
+            // A member a move is adding gets the snapshot before the configuration naming it commits: nuraft commits
+            // that only once this member caught up. Its group's configuration lacks it until then, so it's added here:
+            // this member receives the group's snapshot, so it is joining it.
+            if (std::find(def->members.begin(), def->members.end(), hb_->our_uuid()) == def->members.end()) {
+                def->members.push_back(hb_->our_uuid());
+            }
             // The install's intent, saved before the volume's first record: a restart that finds the volume finds this
             // too, and holds the empty replica behind the barrier before publishing it
             // (HomeBlocksImpl::hold_pending_snapshot_install()). begin_snapshot_install() below replaces it.
