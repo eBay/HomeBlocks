@@ -2343,6 +2343,20 @@ TEST_F(CraftPreResolutionTest, AJoinerReportsItselfReceivingUntilItReachesTheSwa
     EXPECT_FALSE(poll()) << "it holds every slot up to the swap point";
 }
 
+// Settled for a clientless session, a joiner still reports itself receiving: a client logging in later may route its
+// writes around it, and its transfer's pins must hold until it reaches that client's swap point.
+TEST_F(CraftPreResolutionTest, AJoinerSettledWithoutAClientStillReportsItselfReceiving) {
+    dev_->set_peer_fetcher(&fetcher_);
+    dev_->seed_lsns(4);
+    ASSERT_TRUE(dev_->mark_joiner());
+    fetcher_.poll_replies = {poll_reply(1, 0, 4), poll_reply(2, 0, 4)};
+    dev_->seed_commit_lsn(4);
+    ASSERT_FALSE(settle_leaves_pending()) << "settled for the clientless session";
+    auto const r = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(dev_->term(), /*is_login=*/false));
+    ASSERT_TRUE(r) << r.error().message();
+    EXPECT_TRUE(r->snapshot_receiving) << "still a joiner until a client's swap point";
+}
+
 // A joiner with no client to tell it the swap point settles on the members' word (settle_joiner_without_session()):
 // with no session ever, once it holds every other voter's last append.
 TEST_F(CraftPreResolutionTest, AJoinerWithNoSessionEverSettlesOnceItHoldsEveryVotersLastAppend) {

@@ -1022,12 +1022,16 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
         // The term counts a login committed but not yet applied: a leader that hasn't learned of that commit mustn't
         // pass a poll at the replaced session's term.
         // client_quiet_ms: a leader whose lease calls the client quiet asks before it ends the session
-        // (lease_logout()). snapshot_receiving: a joiner short of the client's swap point keeps its transfer's pins.
+        // (lease_logout()). snapshot_receiving: a joiner short of the client's swap point keeps its transfer's pins,
+        // one settled for a clientless session too: a client logging in later may route its writes around it again,
+        // and pending_joiner_locked() then says so, after the pin is gone. Only reaching a client's swap point (which
+        // pending_joiner_locked() records, clearing the flag) makes it an ordinary member.
+        (void)pending_joiner_locked();
         reply = {.lsns = {state_.commit_lsn, state_.last_append_lsn},
                  .term = std::max(state_.term, login_fence_term_),
                  .fence_term = fence_term_,
                  .client_quiet_ms = client_quiet_ms(),
-                 .snapshot_receiving = pending_joiner_locked()};
+                 .snapshot_receiving = durable_.joiner != 0};
     }
     // Durable before the reply: a restart must not lift the fence (resync.md §4.6, I8). The fence holds in memory
     // meanwhile; a persist that fails answers nothing, so this member doesn't count toward the login's quorum. A
