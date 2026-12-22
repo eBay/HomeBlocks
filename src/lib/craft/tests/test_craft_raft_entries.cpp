@@ -5978,6 +5978,39 @@ TEST_F(CraftRaftEntriesTest, AMovesFrontierCountsOnlyAnIndexOfThisLeadership) {
     dev_->set_raft_proposer(nullptr);
 }
 
+// The leadership notice may come after the members took nuraft's election entry: their indexes, recorded then, don't
+// move on an idle partition, and count only once they do. The claim asks for an entry that moves them, once an
+// interval at most.
+TEST_F(CraftRaftEntriesTest, AMoveOnAnIdlePartitionAsksForAnEntryToMoveTheMembersIndexes) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)}; // past the election entry already
+    proposer.last_log = 21;
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    dev_->on_become_leader();
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}).has_value()) << "indexes not moved yet";
+    EXPECT_TRUE(dev_->take_index_nudge());
+    EXPECT_FALSE(dev_->take_index_nudge()) << "taken";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{2}).has_value());
+    EXPECT_FALSE(dev_->take_index_nudge()) << "once an interval";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{62}).has_value());
+    EXPECT_TRUE(dev_->take_index_nudge()) << "an interval later, again";
+
+    proposer.positions = {replied_at(1, 22), replied_at(2, 22)}; // the entry moved them
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{63}), 20);
+    EXPECT_FALSE(dev_->take_index_nudge());
+    dev_->log_compaction_done(20, /*done=*/true, t0 + std::chrono::seconds{63});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
 // A member silent for the interval, once this member has led that long, isn't waited for: back, it is behind the log
 // and gets a snapshot, which it needs anyway.
 TEST_F(CraftRaftEntriesTest, AMoveDoesntWaitForASilentMemberPastTheInterval) {

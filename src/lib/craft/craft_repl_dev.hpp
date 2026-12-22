@@ -1197,6 +1197,10 @@ public:
                              std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     // Ends a claim HomeStore wasn't asked to compact for (shutting down, no thread): claimed again after the interval.
     void drop_log_compaction(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    // Whether a move's compaction waits on a replying member whose index hasn't moved since the election (a peer's
+    // index counts only once this leadership moved it): an idle partition appends nothing that would. True at most
+    // once an interval, and cleared by the call; the caller then proposes an entry that changes nothing.
+    bool take_index_nudge();
     // Whether the RAFT log may be compacted past `raft_idx`, by a compaction that ran or the one a claim runs: a
     // snapshot at that index would be installed and then find no entry after it in this member's log, so the listener
     // serves none (read_snapshot_obj()). A claim keeps the log for a snapshot pinned before it; one pinned after it
@@ -2580,6 +2584,9 @@ private:
     // The target when trim_for_ was set: the index the members claim_joiner_trim() waits for must reach. Fixed for the
     // move, so that a member one Sync behind under steady writes isn't waited for forever as the target moves.
     int64_t trim_frontier_{-1};
+    // take_index_nudge()'s: due, and not again before.
+    bool index_nudge_due_{false};
+    std::chrono::steady_clock::time_point next_index_nudge_{};
     // The joiner a running compaction was claimed for, and the leadership (counted by on_become_leader()) that claimed
     // it: log_compaction_done() credits only that joiner, only under that leadership.
     std::optional< craft::peer_id_t > trim_claimed_for_;

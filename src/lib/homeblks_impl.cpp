@@ -842,6 +842,16 @@ void HomeBlocksImpl::compact_craft_logs() {
         auto const through = dev->claim_log_compaction();
         if (!through) {
             craft_log_compacting_.store(false, std::memory_order_release);
+            // A move waiting on a member whose index this leadership hasn't moved: an entry that changes nothing (the
+            // release of a pin no member holds) moves it. Not waited on, as below.
+            if (dev->take_index_nudge() && !is_going_away(*rd)) {
+                detail::detach([](shared< CraftReplDev > dev, volume_id_t id) -> sisl::async::task< void > {
+                    if (auto r = co_await dev->propose_release_retain(0, 0); !r) {
+                        LOGW("vol={}: proposing an entry to move the members' indexes failed: {}",
+                             boost::uuids::to_string(id), r.error().message());
+                    }
+                }(dev, vol->id()));
+            }
             continue;
         }
         // ponytail: the check below and the thread's calls into the group aren't atomic (docs/craft/api.md,

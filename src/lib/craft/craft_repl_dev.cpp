@@ -6460,17 +6460,36 @@ std::optional< int64_t > CraftReplDev::claim_joiner_trim(CraftRaftProposer& prop
     auto const led_for = std::chrono::duration_cast< std::chrono::microseconds >(read - led_since_);
     auto through = *target;
     std::string passed;
+    bool wait = false;
+    bool unmoved = false; // a member waited for only because this leadership hasn't moved its index
     for (auto const& p : positions) {
         if (p.id == *trim_for_) continue;
         // Only an index of this leadership counts as past the frontier (claim_log_compaction()): one of an earlier
         // leadership, a late vote reply making it look fresh, may be of entries since lost.
-        if (peer_index_current_locked(p, led_for) && p.idx >= frontier) {
+        bool const current = peer_index_current_locked(p, led_for);
+        if (current && p.idx >= frontier) {
             through = std::min(through, p.idx); // the joiner replays a few more entries; the member needs no snapshot
             continue;
         }
-        if (p.since_reply <= interval) return std::nullopt; // replaying: waited for
-        if (led_for < interval) return std::nullopt;        // silent, or not heard from since the election only
+        if (p.since_reply <= interval) { // replaying, or not appended to since the election: waited for
+            wait = true;
+            unmoved |= !current;
+            continue;
+        }
+        if (led_for < interval) { // silent, or not heard from since the election only
+            wait = true;
+            continue;
+        }
         passed += (passed.empty() ? "" : ", ") + boost::uuids::to_string(p.id);
+    }
+    if (wait) {
+        // The leadership notice may come after the members took nuraft's election entry: on an idle partition no
+        // append would move their indexes again. An entry that changes nothing does, once an interval at most.
+        if (unmoved && now >= next_index_nudge_) {
+            index_nudge_due_ = true;
+            next_index_nudge_ = now + interval;
+        }
+        return std::nullopt;
     }
     log_compaction_claimed_ = through;
     trim_claimed_for_ = *trim_for_;
@@ -6494,6 +6513,11 @@ void CraftReplDev::log_compaction_done(int64_t through, bool done, std::chrono::
     next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
     log_compaction_ran_through_ = std::max(log_compaction_ran_through_, through);
     if (done) log_compacted_through_ = std::max(log_compacted_through_, through);
+}
+
+bool CraftReplDev::take_index_nudge() {
+    std::lock_guard lk{state_mu_};
+    return std::exchange(index_nudge_due_, false);
 }
 
 void CraftReplDev::drop_log_compaction(std::chrono::steady_clock::time_point now) {
