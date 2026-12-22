@@ -125,6 +125,11 @@ struct RsCommitLsnReply {
     // ends a session its own lease calls quiet (lease_logout()): the client writes to and reads from every member, so
     // one cut off from the leader alone still reaches the others.
     int64_t client_quiet_ms{-1};
+    // The member is still finishing a snapshot transfer, so the transfer's pins hold for it (listener.cpp,
+    // run_pin_round()): a move's joiner until it reaches the client's swap point (pending_joiner()). Until then the
+    // client's all_committed_lsn counts only the members it writes to, so the other members would reclaim slots the
+    // joiner hasn't fetched yet. On the wire as poll_reply::snapshot_receiving; false from a member that predates it.
+    bool snapshot_receiving{false};
 };
 
 // One member's reply to a GetRSCommitLSN broadcast (poll_quorum_lsns), tagged the same way.

@@ -787,10 +787,15 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
     LOGI("group={}: W={} pinned on every journal source for the snapshot at raft lsn {} ({} receiver(s))", group, w,
          lsn, receivers.size());
 
-    // 4. Release once every receiver installed the snapshot and committed past its W_hi; or at the pin's timeout. A
-    // member that stops leading leaves it: every member's pin expires on its own.
+    // 4. Release once every receiver installed the snapshot, committed past its W_hi and no longer reports itself
+    // receiving; or at the pin's timeout. A move's joiner reports itself receiving until it reaches the client's swap
+    // point: the client's all_committed_lsn counts only the members it writes to until then, so without the pin the
+    // other members reclaim slots the joiner's catch-up hasn't fetched yet, and those come back only with a snapshot
+    // (C2). A receiver that left the group needs nothing more. A member that stops leading leaves the round: every
+    // member's pin expires on its own.
     auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
     auto const until = std::chrono::steady_clock::now() + timeout;
+    bool held_logged = false;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (hb_->is_shutting_down() || leaving() || !rd->is_leader() || !hb_->get_volume(group_id_)) return forget();
@@ -805,25 +810,41 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         if (w_hi == pin_round::k_unsent) continue; // the transfer hasn't ended yet
         bool installed = true;
         if (leaving()) return forget();
+        std::vector< homestore::replica_id_t > in_group;
         for (auto const& p : rd->get_replication_status()) {
-            if (std::find(receivers.begin(), receivers.end(), p.id_) != receivers.end() &&
-                static_cast< int64_t >(p.replication_idx_) < lsn)
-                installed = false;
+            if (std::find(receivers.begin(), receivers.end(), p.id_) == receivers.end()) continue;
+            in_group.push_back(p.id_);
+            if (static_cast< int64_t >(p.replication_idx_) < lsn) installed = false;
         }
         if (!installed) continue;
         auto const polled = detail::sync_get(dev->poll_members(5000));
         // Without a peer plane nothing reports the receivers' progress: the pin is held to its timeout.
         if (!polled || polled->empty()) continue;
-        // Every receiver must answer, committed past W_hi: the poll returns after a majority, and a receiver missing
-        // from it gives no evidence, so the pin stays.
-        auto const caught_up = std::all_of(receivers.begin(), receivers.end(), [&](auto const& id) {
-            return std::any_of(polled->begin(), polled->end(), [&](auto const& resp) {
-                return resp.member == id && resp.reply.lsns.commit_lsn >= w_hi;
-            });
+        // Every receiver still in the group must answer, committed past W_hi: the poll returns after a majority, and a
+        // receiver missing from it gives no evidence, so the pin stays.
+        auto const reply_of = [&](auto const& id) -> QuorumLsnResponse const* {
+            auto const it = std::find_if(polled->begin(), polled->end(), [&](auto const& r) { return r.member == id; });
+            return it == polled->end() ? nullptr : &*it;
+        };
+        auto const caught_up = std::all_of(in_group.begin(), in_group.end(), [&](auto const& id) {
+            auto const r = reply_of(id);
+            return r != nullptr && r->reply.lsns.commit_lsn >= w_hi;
         });
+        if (!caught_up) continue;
+        auto const receiving = std::find_if(in_group.begin(), in_group.end(),
+                                            [&](auto const& id) { return reply_of(id)->reply.snapshot_receiving; });
+        if (receiving != in_group.end()) {
+            if (!held_logged) {
+                held_logged = true;
+                LOGI("group={}: W={} of the snapshot at raft lsn {} held: receiver {} committed past W_hi={} but is "
+                     "still receiving (a joiner short of the client's swap point)",
+                     group, w, lsn, boost::uuids::to_string(*receiving), w_hi);
+            }
+            continue;
+        }
         // A second transfer may have raised the round's W_hi during the poll: the replies are checked against it at
         // the next turn, not released at the bound they were polled for.
-        if (caught_up && round->w_hi.load() == w_hi) return release();
+        if (round->w_hi.load() == w_hi) return release();
     }
 }
 
