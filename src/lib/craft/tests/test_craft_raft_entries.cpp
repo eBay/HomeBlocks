@@ -819,7 +819,8 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithUnrequestedLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size}, JournalSlot{.lsn = 2, .is_empty = true},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size},
+        JournalSlot{.lsn = 2, .is_empty = true},
         JournalSlot{.lsn = 99, .is_empty = true}, // never requested -- only 1 and 2 were
     };
 
@@ -5861,6 +5862,32 @@ TEST_F(CraftRaftEntriesTest, AMoveAfterARestartCompactsThroughTheEntriesAppliedB
     auto const joiner = test_member_id(4);
     EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
     EXPECT_EQ(dev_->claim_log_compaction(t0), 21);
+    dev_->log_compaction_done(21, /*done=*/true, t0);
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A Sync the image held pending is queued again at the restart, and the log replay skips it, so it leaves no mark
+// either: a move before the next Sync compacts through it too.
+TEST_F(CraftRaftEntriesTest, AMoveAfterARestartCompactsThroughASyncTheImageHeldPending) {
+    with_store();
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    auto image = dev_->durable_state();
+    ASSERT_EQ(image.last_applied_raft_idx, 20);
+    image.pending = {pending_sync(21, 3)};
+
+    restart(image, {});
+    ASSERT_FALSE(dev_->is_faulted());
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_EQ(dev_->claim_log_compaction(t0), 21) << "through the pending Sync, not only the last entry applied";
     dev_->log_compaction_done(21, /*done=*/true, t0);
     EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
     dev_->set_raft_proposer(nullptr);

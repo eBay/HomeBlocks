@@ -2583,8 +2583,9 @@ private:
     uint64_t trim_claimed_gen_{0};
     uint64_t leadership_gen_{0};
     std::optional< craft::peer_id_t > trimmed_for_;
-    // The last RAFT entry applied before this process started (the image's last_applied_raft_idx): its Syncs left no
-    // mark in sync_marks_. Under state_mu_; -1 = none.
+    // The last RAFT entry decided before this process started (the image's last_applied_raft_idx, or the last entry it
+    // held pending, which requeue_pending() queues again): their Syncs left no mark in sync_marks_, as the log replay
+    // skips them. Under state_mu_; -1 = none.
     int64_t applied_before_restart_{-1};
     // The index to compact through for a joiner: the newest Sync (or the last entry applied before a restart, whose
     // Syncs left no mark), kept below a pinned snapshot; nullopt if there is none or the log is compacted through it

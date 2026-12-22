@@ -5374,6 +5374,12 @@ void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
                                                 .empty_slots = p.empty_slots});
             restored_raft_idx_ = p.raft_idx; // the log replay delivers it too
         }
+        {
+            // The entries queued or held again here are decided before the restart too: the log replay skips them, so
+            // their Syncs leave no mark either, and a move's compaction reaches them through applied_before_restart_.
+            std::lock_guard sl{state_mu_};
+            applied_before_restart_ = std::max(applied_before_restart_, restored_raft_idx_);
+        }
         start = !apply_queue_.empty() && !apply_paused_ && !std::exchange(apply_running_, true);
     }
     if (start) detail::detach(drain_apply());
@@ -6406,7 +6412,8 @@ void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
 // the same way. Through the newest, the joiner replays only the Syncs proposed after the snapshot.
 //
 // The marks are this process's: the entries applied before a restart aren't replayed, so their Syncs left no mark.
-// Those are at or below the last entry applied then (applied_before_restart_), which the compaction reaches too.
+// Those are at or below the last entry applied then, or the last one the image held pending (applied_before_restart_),
+// which the compaction reaches too.
 //
 // A pinned snapshot holds the compaction at the pin, and the joiner isn't held for the rest: the pin keeps every
 // journal's slots above its W, which the Syncs past the pin name, and a pin left by a former leader's transfer goes
