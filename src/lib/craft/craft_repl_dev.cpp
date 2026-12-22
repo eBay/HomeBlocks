@@ -852,6 +852,10 @@ public:
             if (!p.can_vote) std::erase(ids, p.id_);
         return ids;
     }
+    std::vector< craft::peer_id_t > config_members() const override {
+        if (is_going_away(*rd_)) return {};
+        return rd_->get_replication_quorum();
+    }
     bool is_ready_for_traffic() const override { return !is_going_away(*rd_) && rd_->is_ready_for_traffic(); }
     craft::peer_id_t leader_id() const override {
         return is_going_away(*rd_) ? craft::peer_id_t{} : rd_->get_leader_id();
@@ -7976,7 +7980,15 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
             apply_paused_ = false;
         }
         note_install_progress(0, 0);
-        installing_.store(false);
+        {
+            // The releases and departures recorded behind this barrier, which no completion will merge against: one
+            // kept would refuse an owner's pin a later install's donor serves (a departed owner may rejoin). Each is
+            // applied to the owner pins already. The barrier wasn't saved, so no image needs them.
+            std::lock_guard lk{state_mu_};
+            installing_.store(false);
+            install_released_.clear();
+            durable_.install_released.clear();
+        }
         release_install_held_commits(); // decided on the state the barrier kept
         resume_apply_if_queued();
         release_catch_up_hold(false);
@@ -8616,17 +8628,20 @@ void CraftReplDev::save_state_detached(char const* what) {
 }
 
 namespace {
-bool is_voter(CraftRaftProposer* proposer, boost::uuids::uuid const& owner) {
+// In the configuration as this member's log has it, learners included (a joiner pins as a learner), on a follower as
+// on the leader: voters() is complete only on the leader. Members may differ only on a RetainOwner committing between
+// its owner's removal being appended and committed, and that removal's commit drops the pin on every member.
+bool is_member(CraftRaftProposer* proposer, boost::uuids::uuid const& owner) {
     if (!proposer) return true;
-    auto const voters = proposer->voters();
-    return std::find(voters.begin(), voters.end(), owner) != voters.end();
+    auto const members = proposer->config_members();
+    return std::find(members.begin(), members.end(), owner) != members.end();
 }
 } // namespace
 
 void CraftReplDev::pin_owner(boost::uuids::uuid const& owner, int64_t w, int64_t entry) {
     // Only a member's: a RetainOwner its owner proposed as it was leaving, ordered after its removal, would pin for a
     // member that can no longer release it (the removal dropped what it held).
-    if (!is_voter(raft_proposer_, owner)) return;
+    if (!is_member(raft_proposer_, owner)) return;
     std::lock_guard lk{state_mu_};
     auto const [it, added] = owner_pins_.try_emplace(owner, OwnerPinState{.since = std::chrono::steady_clock::now()});
     if (it->second.committed && it->second.committed->second == entry) return; // committed already (a replay)
@@ -8634,7 +8649,7 @@ void CraftReplDev::pin_owner(boost::uuids::uuid const& owner, int64_t w, int64_t
 }
 
 void CraftReplDev::commit_owner_pin(boost::uuids::uuid const& owner, int64_t w, int64_t entry) {
-    if (!is_voter(raft_proposer_, owner)) {
+    if (!is_member(raft_proposer_, owner)) {
         LOGW("owner pin: a RetainOwner at {} for {}, not a member: ignored", entry, boost::uuids::to_string(owner));
         std::lock_guard lk{state_mu_};
         if (auto const it = owner_pins_.find(owner); it != owner_pins_.end()) {
@@ -8790,6 +8805,11 @@ void CraftReplDev::tend_own_pin() {
         return;
     }
     detail::detach([](shared< CraftReplDev > self, CraftEntryHeader hdr, std::vector< uint8_t > key) -> async_status {
+        // Cleared however the proposal ends, a throw included (detach() swallows it): the next sweep tries again.
+        struct clear_in_flight {
+            CraftReplDev* dev;
+            ~clear_in_flight() { dev->own_pin_in_flight_.store(false); }
+        } const guard{self.get()};
         auto const r =
             co_await self->raft_proposer_->propose(sisl::blob{reinterpret_cast< uint8_t* >(&hdr), sizeof(hdr)},
                                                    sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
@@ -8797,7 +8817,6 @@ void CraftReplDev::tend_own_pin() {
             LOGW("owner pin: proposing this member's {} failed: {}; tried again",
                  hdr.type == CraftEntryType::RetainOwner ? "pin" : "release", r.error().message());
         }
-        self->own_pin_in_flight_.store(false);
         co_return ok();
     }(shared_from_this(), hdr, std::move(key)));
 }

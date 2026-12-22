@@ -322,6 +322,9 @@ public:
     // Voting members, this one included; learners excluded. The denominator of every quorum decision here.
     // Only the leader's view is complete, and quorum decisions are leader-only.
     virtual std::vector< craft::peer_id_t > voters() const = 0;
+    // Every member of the configuration this member's log has applied, learners included: the same on every member
+    // that has appended the same entries (nuraft applies a configuration as it appends it), leader or not.
+    virtual std::vector< craft::peer_id_t > config_members() const { return voters(); }
     // True once this group can serve: after an election, its leader has committed an entry of its own term, so its
     // committed state is current (HomeStore's repl_dev::is_ready_for_traffic()). login() waits for it.
     virtual bool is_ready_for_traffic() const { return true; }

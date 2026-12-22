@@ -61,6 +61,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
 
@@ -4169,6 +4170,30 @@ TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedWhenItsInstallBegins) {
     ASSERT_TRUE(store->saved);
     EXPECT_EQ(store->saved->read_gate, CraftReplDev::k_install_in_progress);
     EXPECT_TRUE(store->saved->install_voided.empty());
+}
+
+// An owner that left while a barrier waited out a drain that never came: the barrier is lowered, and with it the record
+// that would refuse that owner's pins in a later install (it may have rejoined since).
+TEST_F(CraftRaftEntriesTest, AnAbandonedBarrierKeepsNoDepartures) {
+    auto const a = boost::uuids::string_generator()("a0010203-0405-0607-0809-0a0b0c0d0e0f");
+    dev_->add_active_ops_for_test(1);
+    auto departs = std::async(std::launch::async, [&] {
+        while (!dev_->snapshot_installing())
+            std::this_thread::yield();
+        dev_->drop_owner_pin(a);
+    });
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{200}, 100)) << "never drained";
+    departs.get();
+    dev_->add_active_ops_for_test(-1);
+    EXPECT_FALSE(dev_->snapshot_installing());
+    EXPECT_TRUE(dev_->durable_state().install_released.empty());
+
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    std::vector< craft_snapshot::snapshot_pin > const donor{{.owner = a, .w = 2, .entry = 40}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true, donor));
+    EXPECT_EQ(dev_->owner_pin(a), (CraftOwnerPin{.owner = a, .w = 2, .entry = 40})) << "rejoined: its pin is taken";
 }
 
 // Held at a restart, a new replica may have applies running that recover() started: the install's begin waits them out
