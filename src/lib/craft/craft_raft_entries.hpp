@@ -88,9 +88,10 @@ namespace homeblocks {
 // RetainFrom takes 4, the value kept for the snapshot retention entries since the exposure entries took 5 to 7 (their
 // first draft had RetainFrom 3 and ReleaseRetain 4; LoginAborted took 3). ReleaseRetain comes after the newest type,
 // DeleteVolume (9).
+// RetainOwner and ReleaseOwner (11, 12) are a receiver's own pin (CraftReplDev::tend_own_pin()).
 ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN = 0, InternalLogin = 1, CreateVolume = 2, LoginAborted = 3,
      RetainFrom = 4, AddExposure = 5, AddEndpoint = 6, RemExposure = 7, InternalLogout = 8, DeleteVolume = 9,
-     ReleaseRetain = 10);
+     ReleaseRetain = 10, RetainOwner = 11, ReleaseOwner = 12);
 static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogin) == 1 &&
                   static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2 &&
@@ -101,7 +102,9 @@ static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::RemExposure) == 7 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogout) == 8 &&
                   static_cast< uint8_t >(CraftEntryType::DeleteVolume) == 9 &&
-                  static_cast< uint8_t >(CraftEntryType::ReleaseRetain) == 10,
+                  static_cast< uint8_t >(CraftEntryType::ReleaseRetain) == 10 &&
+                  static_cast< uint8_t >(CraftEntryType::RetainOwner) == 11 &&
+                  static_cast< uint8_t >(CraftEntryType::ReleaseOwner) == 12,
               "CraftEntryType values are persisted in the RAFT log: append new types, never reorder them");
 
 // ─── header blob ─────────────────────────────────────────────────────────────
@@ -228,6 +231,21 @@ struct ReleaseRetainPayload {
     int64_t raft_idx;
     uint32_t digest;
 };
+// A member's own pin: nothing above W is reclaimed on any member until its owner releases it or leaves the group. The
+// owner is a member id's raw bytes, as CreateVolumeHeader holds its members.
+struct RetainOwnerPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint8_t owner[16];
+    int64_t w;
+};
+// Ends the owner's pin taken by the RetainOwner at log index `entry`, not one a later RetainOwner took.
+struct ReleaseOwnerPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint8_t owner[16];
+    int64_t entry;
+};
 
 // ─── key blob: CreateVolume ───────────────────────────────────────────────────
 
@@ -271,6 +289,12 @@ static_assert(sizeof(ReleaseRetainPayload) == 1 + sizeof(int64_t) + sizeof(uint3
                   offsetof(ReleaseRetainPayload, version) == 0 && offsetof(ReleaseRetainPayload, raft_idx) == 1 &&
                   offsetof(ReleaseRetainPayload, digest) == 9,
               "ReleaseRetainPayload's fields are persisted in this order: reordering them is a format change");
+static_assert(sizeof(RetainOwnerPayload) == 1 + 16 + sizeof(int64_t) && offsetof(RetainOwnerPayload, owner) == 1 &&
+                  offsetof(RetainOwnerPayload, w) == 17,
+              "RetainOwnerPayload's fields are persisted in this order: reordering them is a format change");
+static_assert(sizeof(ReleaseOwnerPayload) == 1 + 16 + sizeof(int64_t) && offsetof(ReleaseOwnerPayload, owner) == 1 &&
+                  offsetof(ReleaseOwnerPayload, entry) == 17,
+              "ReleaseOwnerPayload's fields are persisted in this order: reordering them is a format change");
 static_assert(offsetof(LoginAbortedPayload, version) == 0 && offsetof(LoginAbortedPayload, client_token) == 1 &&
                   offsetof(LoginAbortedPayload, term) == 9,
               "LoginAbortedPayload's fields are persisted in this order: reordering them is a format change");
@@ -440,6 +464,30 @@ inline std::vector< uint8_t > serialize_release_retain(int64_t raft_idx, uint32_
     return key;
 }
 
+inline std::vector< uint8_t > serialize_retain_owner(boost::uuids::uuid const& owner, int64_t w) {
+    RetainOwnerPayload p{.version = RetainOwnerPayload::VERSION, .owner = {}, .w = w};
+    std::copy(owner.begin(), owner.end(), p.owner);
+    std::vector< uint8_t > key(sizeof(p));
+    std::memcpy(key.data(), &p, sizeof(p));
+    return key;
+}
+inline std::vector< uint8_t > serialize_release_owner(boost::uuids::uuid const& owner, int64_t entry) {
+    ReleaseOwnerPayload p{.version = ReleaseOwnerPayload::VERSION, .owner = {}, .entry = entry};
+    std::copy(owner.begin(), owner.end(), p.owner);
+    std::vector< uint8_t > key(sizeof(p));
+    std::memcpy(key.data(), &p, sizeof(p));
+    return key;
+}
+
+struct RetainOwnerEntry {
+    boost::uuids::uuid owner;
+    int64_t w;
+};
+struct ReleaseOwnerEntry {
+    boost::uuids::uuid owner;
+    int64_t entry;
+};
+
 struct RetainFromEntry {
     int64_t raft_idx;
     uint32_t digest;
@@ -467,6 +515,30 @@ inline std::optional< ReleaseRetainEntry > parse_release_retain(sisl::blob const
     std::memcpy(&p, key.cbytes(), sizeof(p));
     if (p.version != ReleaseRetainPayload::VERSION) { return std::nullopt; }
     return ReleaseRetainEntry{p.raft_idx, p.digest};
+}
+
+inline std::optional< RetainOwnerEntry > parse_retain_owner(sisl::blob const& key) {
+    if (key.size() != sizeof(RetainOwnerPayload)) { return std::nullopt; }
+    RetainOwnerPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    // As RetainFrom's W: a watermark, INT64_MAX reserved.
+    if (p.version != RetainOwnerPayload::VERSION || p.w < -1 || p.w == std::numeric_limits< int64_t >::max()) {
+        return std::nullopt;
+    }
+    RetainOwnerEntry e{.owner = {}, .w = p.w};
+    std::copy(std::begin(p.owner), std::end(p.owner), e.owner.begin());
+    if (e.owner.is_nil()) return std::nullopt;
+    return e;
+}
+inline std::optional< ReleaseOwnerEntry > parse_release_owner(sisl::blob const& key) {
+    if (key.size() != sizeof(ReleaseOwnerPayload)) { return std::nullopt; }
+    ReleaseOwnerPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    if (p.version != ReleaseOwnerPayload::VERSION || p.entry < 1) { return std::nullopt; }
+    ReleaseOwnerEntry e{.owner = {}, .entry = p.entry};
+    std::copy(std::begin(p.owner), std::end(p.owner), e.owner.begin());
+    if (e.owner.is_nil()) return std::nullopt;
+    return e;
 }
 
 inline size_t create_volume_key_size(size_t num_members, size_t name_len) {

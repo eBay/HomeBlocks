@@ -519,6 +519,20 @@ struct CraftPendingEntry {
 
 // A RetainFrom pin (resync.md 4.8): the journal keeps every slot above w while it holds. Named by its snapshot
 // transfer's identity.
+// A member's own pin (RetainOwner): nothing above `w` is reclaimed until its owner releases it or leaves the group.
+struct CraftOwnerPin {
+    boost::uuids::uuid owner{};
+    int64_t w{-1};
+    int64_t entry{-1}; // the RetainOwner's log index; a ReleaseOwner names it
+    bool operator==(CraftOwnerPin const&) const = default;
+};
+// A ReleaseOwner applied while an install's barrier was up: the owner and the release's log index.
+struct CraftReleasedOwner {
+    boost::uuids::uuid owner{};
+    int64_t at{-1};
+    bool operator==(CraftReleasedOwner const&) const = default;
+};
+
 struct CraftRetainPin {
     int64_t raft_idx{-1};
     uint32_t digest{0};
@@ -602,6 +616,11 @@ struct CraftDurableState {
     // Cleared once it does.
     uint8_t joiner{0};
     int64_t first_target{-1}; // J + 1, J the client's swap point (swap_point()); -1: not known yet
+    // Members' own pins (version 11; none in older images), and the ReleaseOwners applied behind an install barrier
+    // (kept until the completion is durable, so a restart or a retried completion doesn't bring one of those pins back
+    // from the donor's image).
+    std::vector< CraftOwnerPin > owner_pins{};
+    std::vector< CraftReleasedOwner > install_released{};
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -979,6 +998,11 @@ public:
     // pending again under a client's session until that client's swap point.
     bool pending_joiner();
     bool pending_joiner_locked();
+    // Whether this member still needs the slots its peers hold above its commit (RsCommitLsnReply::snapshot_receiving):
+    // installing a snapshot, its commit_lsn short of the read gate an install left (at least the transfer's W_hi), or
+    // a pending joiner. Its own pin holds them meanwhile (tend_own_pin()).
+    bool snapshot_receiving();
+    bool snapshot_receiving_locked();
     // The client's swap point for this member (craft_client's swap point op), saved before the answer. STALE_TERM
     // outside the session.
     async_status swap_point(craft::client_hdr hdr, int64_t j);
@@ -1251,6 +1275,29 @@ public:
     // A ReleaseRetain committed at log index `at`: drops the pin only if a RetainFrom before it took it.
     void release_retain(int64_t raft_idx, uint32_t digest, int64_t at);
     std::vector< CraftRetainPin > retain_pins() const;
+
+    // ── owner pins (RetainOwner / ReleaseOwner) ──
+    // A member that still needs slots its peers hold (snapshot_receiving()) pins them itself, at its commit_lsn: every
+    // member reclaims nothing above an owner pin's W. The pin goes when its owner releases it, once it no longer needs
+    // them, or when its owner leaves the group (drop_owner_pin(), from the membership changes every member applies in
+    // log order). Never on a timer: past craft_retain_timeout_s it is only reported. Owner pins outlive leader changes,
+    // so the leader's transfer round releases its own pin once each receiver holds one.
+    // An owner's RetainOwner at log index `entry` (pre-commit, again at commit): taken, or folded into the pin it has
+    // (the lower W, the later entry, so its release names that entry).
+    void pin_owner(boost::uuids::uuid const& owner, int64_t w, int64_t entry);
+    // That RetainOwner rolled back: the pin goes back to the entry before it, or goes if none.
+    void unpin_owner(boost::uuids::uuid const& owner, int64_t entry);
+    // A ReleaseOwner of the pin taken at `entry`, committed at `at`: dropped only if no later RetainOwner took it
+    // since.
+    void release_owner(boost::uuids::uuid const& owner, int64_t entry, int64_t at);
+    // The owner left the group: its pin goes.
+    void drop_owner_pin(boost::uuids::uuid const& owner);
+    std::vector< CraftOwnerPin > owner_pins() const;
+    std::optional< CraftOwnerPin > owner_pin(boost::uuids::uuid const& owner) const;
+    // This member's side, run every second (HomeBlocksImpl's CRAFT sweep): pins its own slots while it still needs
+    // them and has no pin, releases its pin once it doesn't. One proposal at a time; a failed one is tried again at the
+    // next sweep. Not while installing: the log is the snapshot's until then.
+    void tend_own_pin();
     // Whether the pin of the snapshot {raft_idx, digest} still holds, after dropping the pins past their age or slot
     // cap: a donor serves the snapshot only while it does.
     bool holds_retain_pin(int64_t raft_idx, uint32_t digest);
@@ -1309,8 +1356,12 @@ public:
     // Completes the install (requirement 7). Drops the whole journal, rebases the watermarks on the snapshot's (or, for
     // a control-only install, keeps this member's certified prefix), merges the control state, flushes a checkpoint,
     // persists the state with the read gate G (max(W_hi, P), or P for a control-only install), and lifts the barrier.
-    status complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p,
-                                     bool control_only);
+    // `donor_pins`: the donor's owner pins at or below the snapshot's L (craft_snapshot::snapshot_meta::pins), which
+    // replace this member's own there, less those released behind the barrier; nullopt (a donor on an older version)
+    // keeps them.
+    status
+    complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p, bool control_only,
+                              std::optional< std::vector< craft_snapshot::snapshot_pin > > const& donor_pins = {});
     // Whether the install barrier is up (also after a restart that found one in progress).
     // Lifts catch_up_held_; after a completed install (`installed`), with a fresh budget and the new tail as target.
     void release_catch_up_hold(bool installed);
@@ -2541,6 +2592,20 @@ private:
         int64_t entry{-1}; // CraftRetainPin::entry
     };
     std::map< std::pair< int64_t, uint32_t >, RetainPinState > retain_pins_;
+    struct OwnerPinState {
+        int64_t w{-1};
+        int64_t entry{-1};
+        int64_t prev_entry{-1}; // the entry before the latest fold, for that one's rollback (in memory)
+        std::chrono::steady_clock::time_point since{};
+        bool overdue_reported{false};
+    };
+    std::map< boost::uuids::uuid, OwnerPinState > owner_pins_;
+    // ReleaseOwners applied while an install's barrier is up: owner, release log index (durable_.install_released).
+    std::map< boost::uuids::uuid, int64_t > install_released_;
+    std::atomic< bool > own_pin_in_flight_{false};
+    void sync_durable_owner_pins_locked();
+    void note_overdue_owner_pins_locked();
+    void save_state_detached(char const* what);
     // Drops the pins past their age or slot cap; refreshes durable_.retain_pins. Under state_mu_.
     void prune_retain_pins_locked();
     void sync_durable_pins_locked();

@@ -86,6 +86,15 @@ struct control_tuple {
 // two leaders can hold different tuples at the same L.
 uint32_t tuple_digest(control_tuple const& t);
 
+// A member's own pin the donor holds (CraftReplDev's owner pins), as served with the meta.
+struct snapshot_pin {
+    boost::uuids::uuid owner{};
+    int64_t w{-1};
+    int64_t entry{-1}; // the RetainOwner's log index: at or below the meta's L
+
+    bool operator==(snapshot_pin const&) const = default;
+};
+
 // Object 0 | 0.
 struct snapshot_meta {
     int64_t raft_idx{-1}; // L
@@ -108,6 +117,13 @@ struct snapshot_meta {
     // exposure entries the snapshot covers (a joiner, or one behind the compaction) gets its auth and publishes its
     // endpoint. Like the donor, never in a record. Empty in a version-1 or version-2 object.
     std::vector< uint8_t > exposure{};
+    // The donor's owner pins whose RetainOwner is at or below L, as it serves the meta (nullopt in a version 1 to 3
+    // object). A pin among them goes only by a committed ReleaseOwner, or with its owner leaving: one released after L
+    // is gone from the donor's set, and its release is in the log the receiver applies after L. The receiver replaces
+    // its own owner pins at or below L with these at install (CraftReplDev::complete_snapshot_install()): one that
+    // missed a release the snapshot covers would otherwise hold its journal for good, since no timer drops an owner
+    // pin. Like the donor, never in a record.
+    std::optional< std::vector< snapshot_pin > > pins{};
 
     bool operator==(snapshot_meta const&) const = default;
 };
@@ -153,6 +169,9 @@ inline constexpr uint16_t k_version_meta_donor = 2;
 // A meta with a donor and an exposure (6.0.59 and later), on the wire only, as version 2. A receiver on an older
 // version asks for it again.
 inline constexpr uint16_t k_version_meta_exposure = 3;
+// A meta with a donor, its exposure (possibly empty) and its owner pins (6.0.65 and later), on the wire only, as
+// version 2. Every served meta is this version. A receiver on an older version asks for it again.
+inline constexpr uint16_t k_version_meta_pins = 4;
 
 enum class msg_type : uint8_t { meta = 1, region_batch = 2, trailer = 3 };
 

@@ -445,6 +445,10 @@ public:
     struct craft_snapshot_receive {
         craft_snapshot::snapshot_receive_sb_t hdr{};
         std::vector< uint8_t > meta{};
+        // The donor's owner pins as it served the meta (craft_snapshot::snapshot_meta::pins), after the meta in the
+        // record, so a restart's completion takes them as the listener's would. nullopt: a donor on an older version,
+        // or a record from before they were saved; the completion then keeps the member's own pins.
+        std::optional< std::vector< craft_snapshot::snapshot_pin > > pins{};
     };
     void save_craft_snapshot_receive(craft_snapshot_receive const& rec);
     // One attempt of the above for a group: false to try again later.
@@ -523,6 +527,8 @@ public:
     // CRAFT, every second from start_reaper_thread()'s timer: fails each device's proposals and journal writes past
     // their deadline (CraftReplDev::expire_overdue()), those of a volume being destroyed too.
     void expire_overdue_craft_waits();
+    // Every CRAFT device keeps its own pin while it needs one (CraftReplDev::tend_own_pin()).
+    void tend_craft_own_pins();
     // CRAFT, every second from the same timer: each device's client-liveness watchdog (CraftReplDev::tick_watchdog()).
     void tick_craft_watchdogs();
     // CRAFT, on a worker: hands the group's RAFT leadership off if this member leads it without a replica here that

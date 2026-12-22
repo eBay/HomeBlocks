@@ -523,16 +523,65 @@ void HomeBlocksImpl::on_craft_snapshot_receive_meta_blk_found(sisl::byte_view co
     RELEASE_ASSERT(added, "two CRAFT snapshot receive records for group {}", boost::uuids::to_string(id));
 }
 
+namespace {
+// The donor's owner pins after the meta in a receive record: this tag, their count, then each pin (owner, W, entry).
+// The record's version stays: an older record has none (or the meta blk's zero padding), which reads as no pins.
+constexpr uint32_t k_recv_pins_tag = 0x534e4950; // "PINS" little-endian
+constexpr size_t k_recv_pin_bytes = 16 + 2 * sizeof(int64_t);
+
+std::vector< uint8_t > encode_recv_pins(std::optional< std::vector< craft_snapshot::snapshot_pin > > const& pins) {
+    if (!pins) return {};
+    std::vector< uint8_t > out(2 * sizeof(uint32_t) + pins->size() * k_recv_pin_bytes);
+    size_t off = 0;
+    auto const put = [&out, &off](auto v) {
+        std::memcpy(out.data() + off, &v, sizeof(v));
+        off += sizeof(v);
+    };
+    put(k_recv_pins_tag);
+    put(static_cast< uint32_t >(pins->size()));
+    for (auto const& p : *pins) {
+        std::copy(p.owner.begin(), p.owner.end(), out.begin() + static_cast< std::ptrdiff_t >(off));
+        off += 16;
+        put(p.w);
+        put(p.entry);
+    }
+    return out;
+}
+
+std::optional< std::vector< craft_snapshot::snapshot_pin > > decode_recv_pins(uint8_t const* buf, size_t len) {
+    uint32_t tag{0};
+    uint32_t count{0};
+    if (len < 2 * sizeof(uint32_t)) return std::nullopt;
+    std::memcpy(&tag, buf, sizeof(tag));
+    std::memcpy(&count, buf + sizeof(tag), sizeof(count));
+    if (tag != k_recv_pins_tag || (len - 2 * sizeof(uint32_t)) / k_recv_pin_bytes < count) return std::nullopt;
+    std::vector< craft_snapshot::snapshot_pin > pins(count);
+    size_t off = 2 * sizeof(uint32_t);
+    for (auto& p : pins) {
+        std::copy(buf + off, buf + off + 16, p.owner.begin());
+        off += 16;
+        std::memcpy(&p.w, buf + off, sizeof(p.w));
+        off += sizeof(p.w);
+        std::memcpy(&p.entry, buf + off, sizeof(p.entry));
+        off += sizeof(p.entry);
+    }
+    return pins;
+}
+} // namespace
+
 void HomeBlocksImpl::save_craft_snapshot_receive(craft_snapshot_receive const& rec) {
     using craft_snapshot::snapshot_receive_sb_t;
+    auto const pins = encode_recv_pins(rec.pins);
     std::lock_guard lk{craft_snapshot_mu_};
     auto [it, added] = craft_snapshot_recv_sbs_.try_emplace(
         rec.hdr.group_id, superblk< snapshot_receive_sb_t >{craft_snapshot::snapshot_receive_meta_name});
     auto& sb = it->second;
-    sb.create(static_cast< uint32_t >(sizeof(snapshot_receive_sb_t) + rec.meta.size()));
+    sb.create(static_cast< uint32_t >(sizeof(snapshot_receive_sb_t) + rec.meta.size() + pins.size()));
     *sb.get() = rec.hdr;
     sb->meta_len = static_cast< uint32_t >(rec.meta.size());
-    std::memcpy(sb.raw_buf()->bytes() + sizeof(snapshot_receive_sb_t), rec.meta.data(), rec.meta.size());
+    auto* const tail = sb.raw_buf()->bytes() + sizeof(snapshot_receive_sb_t);
+    std::memcpy(tail, rec.meta.data(), rec.meta.size());
+    if (!pins.empty()) std::memcpy(tail + rec.meta.size(), pins.data(), pins.size());
     sb.write();
 }
 
@@ -542,8 +591,12 @@ HomeBlocksImpl::craft_snapshot_receive_record(volume_id_t const& group) {
     auto const it = craft_snapshot_recv_sbs_.find(group);
     if (it == craft_snapshot_recv_sbs_.end()) { return std::nullopt; }
     auto& sb = it->second;
-    auto const* const tail = sb.raw_buf()->cbytes() + sizeof(craft_snapshot::snapshot_receive_sb_t);
-    return craft_snapshot_receive{.hdr = *sb.get(), .meta = std::vector< uint8_t >(tail, tail + sb->meta_len)};
+    auto const buf = sb.raw_buf(); // may be longer than the record: rounded up to the meta blk alignment
+    auto const* const tail = buf->cbytes() + sizeof(craft_snapshot::snapshot_receive_sb_t);
+    size_t const rest = buf->size() - sizeof(craft_snapshot::snapshot_receive_sb_t);
+    craft_snapshot_receive rec{.hdr = *sb.get(), .meta = std::vector< uint8_t >(tail, tail + sb->meta_len)};
+    if (rest > sb->meta_len) rec.pins = decode_recv_pins(tail + sb->meta_len, rest - sb->meta_len);
+    return rec;
 }
 
 void HomeBlocksImpl::hold_pending_snapshot_install(volume_id_t const& group, CraftReplDev& dev) {
@@ -683,7 +736,8 @@ bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, 
             remove_craft_snapshot_receive(group);
             return true;
         }
-        if (auto r = dev->complete_snapshot_install(meta, rec.hdr.w_hi, rec.hdr.p, rec.hdr.control_only != 0); !r) {
+        if (auto r = dev->complete_snapshot_install(meta, rec.hdr.w_hi, rec.hdr.p, rec.hdr.control_only != 0, rec.pins);
+            !r) {
             LOGW("group={}: completing the snapshot at raft lsn {} after the restart failed ({}): tried again", id,
                  rec.hdr.raft_idx, r.error().message());
             return false;

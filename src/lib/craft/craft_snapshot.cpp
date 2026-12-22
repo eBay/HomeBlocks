@@ -149,10 +149,31 @@ std::optional< snapshot_object > decode_meta(reader& r, uint16_t version) {
     if (version >= k_version_meta_exposure) {
         uint32_t exposure_len{0};
         if (!(r.get(exposure_len) && r.get_bytes(m.exposure, exposure_len))) return std::nullopt;
-        if (m.exposure.empty()) return std::nullopt; // version 3 only carries one
+        if (version == k_version_meta_exposure && m.exposure.empty()) return std::nullopt; // version 3 carries one
+    }
+    if (version >= k_version_meta_pins) {
+        uint32_t count{0};
+        if (!r.get(count)) return std::nullopt;
+        auto& pins = m.pins.emplace();
+        for (uint32_t i = 0; i < count; ++i) {
+            snapshot_pin p;
+            std::vector< uint8_t > owner;
+            if (!(r.get_bytes(owner, 16) && r.get(p.w) && r.get(p.entry))) return std::nullopt;
+            std::copy(owner.begin(), owner.end(), p.owner.begin());
+            pins.push_back(p);
+        }
     }
     if (!r.done()) return std::nullopt;
     if (m.raft_idx < 0 || !valid_tuple(m.tuple) || tuple_digest(m.tuple) != m.digest) return std::nullopt;
+    // An owner pin's RetainOwner is at or below this meta's L, each owner's once.
+    if (m.pins) {
+        for (size_t i = 0; i < m.pins->size(); ++i) {
+            auto const& p = (*m.pins)[i];
+            if (p.owner.is_nil() || p.entry < 1 || p.entry > m.raft_idx || !valid_watermark(p.w)) return std::nullopt;
+            for (size_t j = 0; j < i; ++j)
+                if ((*m.pins)[j].owner == p.owner) return std::nullopt;
+        }
+    }
     // A volume with blocks needs a region size: region_count() is 0 for region_lbas == 0, so the count check alone
     // would accept a meta whose regions the receiver can never ask for.
     if (m.lba_size == 0 || (m.total_lbas > 0 && m.region_lbas == 0) ||
@@ -240,17 +261,29 @@ std::vector< uint8_t > encode(snapshot_meta const& m) {
     w.put(static_cast< uint32_t >(m.volume_def.size()));
     w.put_bytes(m.volume_def.data(), m.volume_def.size());
     if (m.donor.is_nil()) {
-        // An exposure is stamped with the donor, as the meta is served: never alone.
-        RELEASE_ASSERT(m.exposure.empty(), "a snapshot meta with an exposure of {} bytes and no donor",
-                       m.exposure.size());
+        // An exposure and pins are stamped with the donor, as the meta is served: never alone.
+        RELEASE_ASSERT(m.exposure.empty() && !m.pins,
+                       "a snapshot meta with an exposure of {} bytes or pins and no donor", m.exposure.size());
         return seal(msg_type::meta, w.take());
     }
     std::vector< uint8_t > const donor(m.donor.begin(), m.donor.end()); // uuid's layout differs across Boost versions
     w.put_bytes(donor.data(), donor.size());
-    if (m.exposure.empty()) return seal(msg_type::meta, w.take(), k_version_meta_donor);
+    if (!m.pins) {
+        if (m.exposure.empty()) return seal(msg_type::meta, w.take(), k_version_meta_donor);
+        w.put(static_cast< uint32_t >(m.exposure.size()));
+        w.put_bytes(m.exposure.data(), m.exposure.size());
+        return seal(msg_type::meta, w.take(), k_version_meta_exposure);
+    }
     w.put(static_cast< uint32_t >(m.exposure.size()));
     w.put_bytes(m.exposure.data(), m.exposure.size());
-    return seal(msg_type::meta, w.take(), k_version_meta_exposure);
+    w.put(static_cast< uint32_t >(m.pins->size()));
+    for (auto const& p : *m.pins) {
+        std::vector< uint8_t > const owner(p.owner.begin(), p.owner.end());
+        w.put_bytes(owner.data(), owner.size());
+        w.put(p.w);
+        w.put(p.entry);
+    }
+    return seal(msg_type::meta, w.take(), k_version_meta_pins);
 }
 
 std::vector< uint8_t > encode(region_batch const& b) {
@@ -288,7 +321,9 @@ std::optional< snapshot_object > decode(uint8_t const* buf, size_t len) {
         return std::nullopt;
     bool const is_meta = static_cast< msg_type >(h.type) == msg_type::meta;
     bool const known_version = h.version == k_version ||
-        (is_meta && (h.version == k_version_meta_donor || h.version == k_version_meta_exposure));
+        (is_meta &&
+         (h.version == k_version_meta_donor || h.version == k_version_meta_exposure ||
+          h.version == k_version_meta_pins));
     if (h.magic != k_magic || !known_version || len - sizeof(h) != h.payload_size) return std::nullopt;
     auto const* payload = buf + sizeof(h);
     if (crc32_ieee(k_crc32_seed, payload, h.payload_size) != h.payload_crc) return std::nullopt;
