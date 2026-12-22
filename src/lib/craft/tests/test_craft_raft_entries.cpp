@@ -4891,11 +4891,12 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
     constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);                    // hold_superseded_from
     constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t);                   // the held blocks' count
     constexpr size_t k_v10_header = k_v9_header + sizeof(uint8_t) + sizeof(int64_t); // the joiner and its first target
+    constexpr size_t k_v11_header = k_v10_header + sizeof(uint32_t);                 // the install's releases' count
     constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
     std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);
     uint32_t const five = 5;
     std::memcpy(v5.data() + 8, &five, sizeof(five));
-    size_t off = k_v10_header;
+    size_t off = k_v11_header;
     size_t const lists = s.empty_lsns.size() * sizeof(int64_t) + s.logins.size() * 2 * sizeof(int64_t);
     v5.insert(v5.end(), v6.begin() + off, v6.begin() + off + lists);
     off += lists;
