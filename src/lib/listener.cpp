@@ -671,7 +671,10 @@ shared< CraftGroupListener::pin_round > CraftGroupListener::start_pin_round(shar
         return e.first.first < lsn && e.second->st.load() == pin_round::state::failed;
     });
     auto& slot = pins_->rounds[{lsn, digest}];
-    if (slot) { return slot; } // in progress, pinned, or failed (refused until nuraft serves a newer snapshot)
+    if (slot) { // in progress, pinned, or failed (refused until nuraft serves a newer snapshot)
+        ++slot->admissions;
+        return slot;
+    }
     slot = std::make_shared< pin_round >();
     // The thread holds off shutdown until it ends, because it uses HomeBlocks and the group's replica. It checks for
     // shutdown at every wait and ends then, so shutdown's wait for it is short.
@@ -808,6 +811,13 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         }
         auto const w_hi = round->w_hi.load();
         if (w_hi == pin_round::k_unsent) continue; // the transfer hasn't ended yet
+        // Taken before the membership below: a transfer admitted until then serves a member of the configuration read
+        // after it (nuraft sends a snapshot only to one), so its receiver is checked at this turn; one admitted since
+        // stops the release (below).
+        auto const admitted = [&] {
+            std::lock_guard lk{pins->mu};
+            return round->admissions;
+        }();
         bool installed = true;
         if (leaving()) return forget();
         // Membership from the group's configuration, progress from the leader's replication status: a leadership lost
@@ -867,7 +877,28 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         }
         // A second transfer may have raised the round's W_hi during the poll: the replies are checked against it at
         // the next turn, not released at the bound they were polled for.
-        if (round->w_hi.load() == w_hi) return release();
+        if (round->w_hi.load() != w_hi) continue;
+        // Nor while the poll ran past a membership change: a member added since (a second move's joiner) is neither
+        // among the receivers checked nor among the members whose replies count, and its transfer of this snapshot
+        // may have ended there without raising W_hi.
+        auto sorted = [](std::vector< homestore::replica_id_t > v) {
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        if (leaving() || sorted(rd->get_replication_quorum()) != sorted(members)) continue;
+        // And only if no transfer was admitted since this turn's checks began, decided under the registry's lock with
+        // the round's removal from it: a transfer asking after that starts a round of its own, which pins W again.
+        bool const unchanged = [&] {
+            std::lock_guard lk{pins->mu};
+            if (round->admissions != admitted) return false;
+            if (auto it = pins->rounds.find({lsn, digest}); it != pins->rounds.end() && it->second == round) {
+                pins->rounds.erase(it);
+            }
+            return true;
+        }();
+        if (!unchanged) continue;
+        propose_release();
+        return;
     }
 }
 
