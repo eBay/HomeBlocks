@@ -625,6 +625,10 @@ struct CraftDurableState {
     // from the donor's image).
     std::vector< CraftOwnerPin > owner_pins{};
     std::vector< CraftReleasedOwner > install_released{};
+    // The last RetainOwner or ReleaseOwner the owner pins above reflect (version 11; -1 in older images): the log
+    // replay after a restart, which starts at HomeStore's checkpoint and may be below it, applies none at or below it
+    // again.
+    int64_t owner_applied_upto{-1};
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -1287,11 +1291,12 @@ public:
     // log order). Never on a timer: past craft_retain_timeout_s it is only reported. Owner pins outlive leader changes,
     // so the leader's transfer round releases its own pin once each receiver holds one.
     // An owner's RetainOwner appended at log index `entry` (pre-commit): its W holds until the entry commits or rolls
-    // back; it decides nothing, since appends may interleave with commits differently on each member. Ignored for an
-    // owner that isn't a member.
+    // back; it decides nothing, since appends may interleave with commits differently on each member. Ignored at or
+    // below the last owner entry the pins reflect (a replay).
     void pin_owner(boost::uuids::uuid const& owner, int64_t w, int64_t entry);
     // That RetainOwner committed, in log order on every member: it becomes the owner's pin if it has none, else adds
-    // nothing (the pin's release names the entry that took it).
+    // nothing (the pin's release names the entry that took it). Whatever the membership; an owner outside the
+    // configuration loses it to the orphan sweep (tend_own_pin()).
     void commit_owner_pin(boost::uuids::uuid const& owner, int64_t w, int64_t entry);
     // That RetainOwner rolled back before committing: its W no longer holds.
     void unpin_owner(boost::uuids::uuid const& owner, int64_t entry);
@@ -1305,8 +1310,9 @@ public:
     // Only as its committed RetainOwner decided it: an appended one may still roll back.
     std::optional< CraftOwnerPin > committed_owner_pin(boost::uuids::uuid const& owner) const;
     // This member's side, run every second (HomeBlocksImpl's CRAFT sweep): pins its own slots while it still needs
-    // them and has no pin, releases its pin once it doesn't. One proposal at a time; a failed one is tried again at the
-    // next sweep. Not while installing: the log is the snapshot's until then.
+    // them and has no pin, releases its pin once it doesn't; otherwise releases an orphan, a pin whose owner is outside
+    // the configuration. One proposal at a time; a failed one is tried again at the next sweep. Not while installing:
+    // the log is the snapshot's until then.
     void tend_own_pin();
     // Whether the pin of the snapshot {raft_idx, digest} still holds, after dropping the pins past their age or slot
     // cap: a donor serves the snapshot only while it does.
@@ -2621,6 +2627,7 @@ private:
     // ReleaseOwners applied while an install's barrier is up: owner, the entry released (its removal: the last entry
     // committed before it).
     std::map< boost::uuids::uuid, int64_t > install_released_;
+    int64_t owner_applied_upto_{-1}; // CraftDurableState::owner_applied_upto
     std::atomic< bool > own_pin_in_flight_{false};
     void sync_durable_owner_pins_locked();
     void note_overdue_owner_pins_locked();

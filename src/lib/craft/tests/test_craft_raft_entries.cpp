@@ -3130,7 +3130,8 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);  // where superseded blocks started being held
     constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t); // the held blocks' count
     constexpr size_t k_v10_header = k_v9_header + sizeof(uint8_t) + sizeof(int64_t); // the joiner and its first target
-    constexpr size_t k_v11_header = k_v10_header + 2 * sizeof(uint32_t); // the owner pins' and releases' counts
+    constexpr size_t k_v11_header = k_v10_header + 2 * sizeof(uint32_t) +
+        sizeof(int64_t); // the owner pins' and releases' counts, the owner entries' frontier
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
     auto const older = [&cur](size_t header, uint32_t version) {
         std::vector< uint8_t > img(cur.begin(), cur.begin() + header);
@@ -3304,8 +3305,8 @@ TEST(CraftDurableStateCodec, OwnerPinsRoundTrip) {
     auto s = sample_state();
     s.retain_pins = {CraftRetainPin{.raft_idx = 40, .digest = 0xabcd, .w = 3, .entry = 41}};
     s.owner_pins = {CraftOwnerPin{.owner = a, .w = 7, .entry = 60}, CraftOwnerPin{.owner = b, .w = -1, .entry = 61}};
-    s.install_released = {CraftReleasedOwner{.owner = a, .entry = 60},
-                          CraftReleasedOwner{.owner = b, .entry = std::numeric_limits< int64_t >::max()}};
+    s.install_released = {CraftReleasedOwner{.owner = a, .entry = 60}, CraftReleasedOwner{.owner = b, .entry = 61}};
+    s.owner_applied_upto = 61;
     auto const bytes = encode_durable_state(s);
     auto const d = decode_durable_state(bytes.data(), bytes.size());
     ASSERT_TRUE(d.has_value());
@@ -3849,18 +3850,15 @@ TEST_F(CraftRaftEntriesTest, AnInstallTakesTheDonorsOwnerPins) {
     dev_->pin_owner(b, 5, 150);       // past L, appended: the donor's earlier pin of b is the one committed
     dev_->pin_owner(f, 6, 160);       // past L, appended: the donor has none of f's
     EXPECT_FALSE(dev_->snapshot_receiving());
-    commit(90, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(f, 1)); // committed before e left
     auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     EXPECT_TRUE(dev_->snapshot_receiving()) << "installing";
     dev_->release_owner(d, 40, 105); // behind the barrier: releases d's pin of entry 40
     EXPECT_EQ(dev_->durable_state().install_released, (std::vector< CraftReleasedOwner >{{.owner = d, .entry = 40}}));
-    dev_->drop_owner_pin(e); // e left behind the barrier, after 90: none of its pins up to 90 is taken
     craft_snapshot::snapshot_meta meta{
         .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
     std::vector< craft_snapshot::snapshot_pin > const donor{{.owner = b, .w = 4, .entry = 25},
                                                             {.owner = c, .w = 2, .entry = 30},
-                                                            {.owner = e, .w = 3, .entry = 35},
                                                             {.owner = d, .w = 2, .entry = 40},
                                                             {.owner = a, .w = 1, .entry = 120}};
     ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/10, *p, /*control_only=*/false, donor));
@@ -3875,28 +3873,52 @@ TEST_F(CraftRaftEntriesTest, AnInstallTakesTheDonorsOwnerPins) {
     EXPECT_EQ(dev_->snapshot_receiving(), dev_->commit_lsn() < 10) << "receiving until the commit reaches the gate";
 }
 
-// An owner that left behind the barrier and rejoined: the donor's pin from its RetainOwner after the removal is the
-// rejoined owner's, and is taken; one from before it isn't (OwnerPins: a departure names the last entry before it).
-TEST_F(CraftRaftEntriesTest, ARejoinedOwnersPinIsTakenFromTheDonor) {
-    auto const e = boost::uuids::string_generator()("e0010203-0405-0607-0809-0a0b0c0d0e0f");
-    commit(90, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(e, 1));
-    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
-    ASSERT_TRUE(p) << p.error().message();
-    dev_->drop_owner_pin(e); // its removal commits after 90
-    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
-    ASSERT_TRUE(dev_->complete_snapshot_install(
-        meta, /*w_hi=*/-1, *p, /*control_only=*/true,
-        std::vector< craft_snapshot::snapshot_pin >{{.owner = e, .w = 8, .entry = 95}}));
-    EXPECT_EQ(dev_->owner_pin(e), (CraftOwnerPin{.owner = e, .w = 8, .entry = 95}));
+// A RetainOwner for an owner outside the configuration (ordered after its removal) pins on every member alike; any
+// member's sweep releases it, by its entry. A member's own pin, while it is in the configuration, isn't touched.
+TEST_F(CraftRaftEntriesTest, AnOrphanOwnerPinIsReleasedByTheSweep) {
+    MockCraftRaftProposer proposer;
+    proposer.members = 3;
+    dev_->set_raft_proposer(&proposer);
+    auto const gone = boost::uuids::string_generator()("e0010203-0405-0607-0809-0a0b0c0d0e0f");
+    auto const member = test_member_id(1);
+    commit(60, retain_header(CraftEntryType::RetainOwner), serialize_retain_owner(member, 4));
+    commit(61, retain_header(CraftEntryType::RetainOwner), serialize_retain_owner(gone, 5));
+    ASSERT_EQ(dev_->owner_pin(gone), (CraftOwnerPin{.owner = gone, .w = 5, .entry = 61})) << "taken: decided alike";
+    dev_->tend_own_pin();
+    ASSERT_EQ(proposer.proposed.size(), 1u);
+    auto const& [hdr, key] = proposer.proposed.front();
+    EXPECT_EQ(craft_entry_type(sisl::blob{hdr.data(), static_cast< uint32_t >(hdr.size())}),
+              CraftEntryType::ReleaseOwner);
+    auto const r = parse_release_owner(sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
+    ASSERT_TRUE(r);
+    EXPECT_EQ(r->owner, gone);
+    EXPECT_EQ(r->entry, 61);
+    commit(62, hdr, key);
+    EXPECT_FALSE(dev_->owner_pin(gone));
+    EXPECT_TRUE(dev_->owner_pin(member)) << "a member's pin stays";
+    proposer.proposed.clear();
+    dev_->tend_own_pin();
+    EXPECT_TRUE(proposer.proposed.empty()) << "nothing more to release";
+    dev_->set_raft_proposer(nullptr);
+}
 
-    auto const q = dev_->begin_snapshot_install(std::chrono::seconds{1}, 200);
-    ASSERT_TRUE(q) << q.error().message();
-    dev_->drop_owner_pin(e); // left again after 100 (the install's L)
-    meta.raft_idx = 200;
-    ASSERT_TRUE(dev_->complete_snapshot_install(
-        meta, /*w_hi=*/-1, *q, /*control_only=*/true,
-        std::vector< craft_snapshot::snapshot_pin >{{.owner = e, .w = 8, .entry = 95}}));
-    EXPECT_FALSE(dev_->owner_pin(e)) << "taken before it left again";
+// The log replay after a restart starts at HomeStore's checkpoint, which may be below the owner entries the saved pins
+// reflect: those are applied again as no-ops, so a pin a release since dropped isn't brought back by a RetainOwner the
+// pin's first holder made redundant.
+TEST_F(CraftRaftEntriesTest, AReplayedOwnerEntryChangesNothing) {
+    auto const a = boost::uuids::string_generator()("a0010203-0405-0607-0809-0a0b0c0d0e0f");
+    auto const h = retain_header(CraftEntryType::RetainOwner);
+    commit(60, h, serialize_retain_owner(a, 7));
+    commit(61, h, serialize_retain_owner(a, 8)); // adds nothing while 60 holds
+    commit(63, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(a, 60));
+    ASSERT_FALSE(dev_->owner_pin(a));
+    EXPECT_EQ(dev_->durable_state().owner_applied_upto, 63);
+    dev_->pin_owner(a, 8, 61); // the replay's pre-commit and commit
+    commit(61, h, serialize_retain_owner(a, 8));
+    commit(63, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(a, 60));
+    EXPECT_FALSE(dev_->owner_pin(a)) << "no orphan from the replay";
+    commit(64, h, serialize_retain_owner(a, 9));
+    EXPECT_EQ(dev_->owner_pin(a), (CraftOwnerPin{.owner = a, .w = 9, .entry = 64})) << "past the frontier: pins";
 }
 
 // The barrier names its snapshot durably: saved with it, saved again before a barrier already up returns for another
@@ -4197,8 +4219,8 @@ TEST_F(CraftRaftEntriesTest, ANewReplicasBarrierIsSavedWhenItsInstallBegins) {
     EXPECT_TRUE(store->saved->install_voided.empty());
 }
 
-// An owner that left while a barrier waited out a drain that never came: the barrier is lowered, and with it the record
-// that would refuse that owner's pins in a later install (it may have rejoined since).
+// A release applied while a barrier waited out a drain that never came: the barrier is lowered, and with it the record,
+// which no completion will merge against.
 TEST_F(CraftRaftEntriesTest, AnAbandonedBarrierKeepsNoDepartures) {
     auto const a = boost::uuids::string_generator()("a0010203-0405-0607-0809-0a0b0c0d0e0f");
     dev_->add_active_ops_for_test(1);
@@ -4208,7 +4230,7 @@ TEST_F(CraftRaftEntriesTest, AnAbandonedBarrierKeepsNoDepartures) {
             if (std::chrono::steady_clock::now() > deadline) return false; // missed the barrier
             std::this_thread::yield();
         }
-        dev_->drop_owner_pin(a);
+        dev_->release_owner(a, 30, 105); // recorded behind the barrier
         return true;
     });
     EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::seconds{2}, 100)) << "never drained";
@@ -4222,7 +4244,7 @@ TEST_F(CraftRaftEntriesTest, AnAbandonedBarrierKeepsNoDepartures) {
     craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
     std::vector< craft_snapshot::snapshot_pin > const donor{{.owner = a, .w = 2, .entry = 40}};
     ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true, donor));
-    EXPECT_EQ(dev_->owner_pin(a), (CraftOwnerPin{.owner = a, .w = 2, .entry = 40})) << "rejoined: its pin is taken";
+    EXPECT_EQ(dev_->owner_pin(a), (CraftOwnerPin{.owner = a, .w = 2, .entry = 40})) << "no record refuses it";
 }
 
 // Held at a restart, a new replica may have applies running that recover() started: the install's begin waits them out
@@ -4957,7 +4979,8 @@ TEST(CraftDurableStateCodec, DecodesAV5ImageWithPendingEntries) {
     constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);                    // hold_superseded_from
     constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t);                   // the held blocks' count
     constexpr size_t k_v10_header = k_v9_header + sizeof(uint8_t) + sizeof(int64_t); // the joiner and its first target
-    constexpr size_t k_v11_header = k_v10_header + 2 * sizeof(uint32_t); // the owner pins' and releases' counts
+    constexpr size_t k_v11_header = k_v10_header + 2 * sizeof(uint32_t) +
+        sizeof(int64_t);               // the owner pins' and releases' counts, the owner entries' frontier
     constexpr size_t k_v5_record = 37; // raft_idx, type, rs_commit_lsn, client_token, term, n_free
     std::vector< uint8_t > v5(v6.begin(), v6.begin() + k_v5_header);
     uint32_t const five = 5;
@@ -6333,7 +6356,7 @@ TEST_F(CraftRaftEntriesTest, OwnerPinsTakeReleaseRollBackAndDrop) {
                                       sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
     EXPECT_FALSE(dev_->owner_pin(a)) << "never committed: holds nothing";
 
-    dev_->pin_owner(b, 4, 80);
+    dev_->commit_owner_pin(b, 4, 80);
     dev_->drop_owner_pin(b);
     EXPECT_TRUE(dev_->owner_pins().empty()) << "its owner left the group";
 }
@@ -6344,19 +6367,21 @@ TEST_F(CraftRaftEntriesTest, OwnerPinsTakeReleaseRollBackAndDrop) {
 TEST_F(CraftRaftEntriesTest, OwnerPinsAreDecidedInLogOrder) {
     auto const a = boost::uuids::string_generator()("a0010203-0405-0607-0809-0a0b0c0d0e0f");
     auto const h = retain_header(CraftEntryType::RetainOwner);
+    int64_t base = 0; // each run's entries above the last's: a replay of one changes nothing
     auto const run = [&](std::vector< int64_t > const& appended) {
+        base += 10;
         for (auto const e : appended)
-            dev_->pin_owner(a, e - 65, e); // W 5 at 70, W 6 at 71
+            dev_->pin_owner(a, e - 65, base + e); // W 5 at 70, W 6 at 71
         if (!appended.empty()) {
             EXPECT_TRUE(dev_->owner_pin(a));
             EXPECT_FALSE(dev_->committed_owner_pin(a)) << "appended only: may still roll back";
             EXPECT_TRUE(dev_->durable_state().owner_pins.empty()) << "appended only: not in the image";
         }
-        commit(70, h, serialize_retain_owner(a, 5));
-        commit(71, h, serialize_retain_owner(a, 6));
-        EXPECT_EQ(dev_->owner_pin(a), (CraftOwnerPin{.owner = a, .w = 5, .entry = 70}));
+        commit(base + 70, h, serialize_retain_owner(a, 5));
+        commit(base + 71, h, serialize_retain_owner(a, 6));
+        EXPECT_EQ(dev_->owner_pin(a), (CraftOwnerPin{.owner = a, .w = 5, .entry = base + 70}));
         EXPECT_EQ(dev_->durable_state().owner_pins, dev_->owner_pins());
-        commit(72, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(a, 70));
+        commit(base + 72, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(a, base + 70));
         EXPECT_FALSE(dev_->owner_pin(a)) << "the release names the pin every member holds";
     };
     run({70, 71});
