@@ -1931,10 +1931,11 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
             if (fresh && started.error() == homestore::ReplServiceError::NOT_LEADER) {
                 co_return refused(craft::make_error_condition(craft::craft_error::NOT_LEADER));
             }
-            // Safe to answer only while nothing was done: HomeStore checks the quorum before it changes anything. A
-            // leader elected by this call hasn't heard from its peers yet: HomeStore counts a peer active once its
-            // log is known to reach the leader's start index, which a compacted log has raised past 0. The resend,
-            // a heartbeat later, gets the real answer.
+            // Safe to answer only while nothing was done: HomeStore checks the quorum before it changes anything.
+            // It counts a voter other than `out` live only if it answered the leader lately and its log is known to
+            // reach the leader's start index (8.4.3), so a peer that is down refuses the move here, rather than
+            // leaving the group without a live majority once `out` is demoted. A leader elected by this call hasn't
+            // heard from its peers yet: the resend, a heartbeat later, gets the real answer.
             if (fresh && started.error() == homestore::ReplServiceError::QUORUM_NOT_MET) {
                 if (took_leadership) {
                     co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
