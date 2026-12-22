@@ -125,6 +125,11 @@ struct RsCommitLsnReply {
     // ends a session its own lease calls quiet (lease_logout()): the client writes to and reads from every member, so
     // one cut off from the leader alone still reaches the others.
     int64_t client_quiet_ms{-1};
+    // The member is still finishing a snapshot transfer, so the transfer's pins hold for it (listener.cpp,
+    // run_pin_round()): a move's joiner until it reaches the client's swap point (pending_joiner()). Until then the
+    // client's all_committed_lsn counts only the members it writes to, so the other members would reclaim slots the
+    // joiner hasn't fetched yet. On the wire as poll_reply::snapshot_receiving; false from a member that predates it.
+    bool snapshot_receiving{false};
 };
 
 // One member's reply to a GetRSCommitLSN broadcast (poll_quorum_lsns), tagged the same way.
@@ -1016,6 +1021,11 @@ public:
     // cleared while one can run: a round checks it once, before its waits, and calls it after them. A volume's device
     // runs rounds from HomeBlocks' timer until the volume's removal stops it.
     void set_peer_fetcher(CraftPeerFetcher* f) { peer_fetcher_ = f; }
+#ifdef _PRERELEASE
+    // Tests only: while set, no catch-up starts (request_catch_up() returns at once), as if every peer fetch failed;
+    // the first Sync applied after it's cleared starts one.
+    std::atomic< bool > test_hold_catch_up{false};
+#endif
     // As set_peer_fetcher(), owning `f` for the device's lifetime.
     void adopt_peer_fetcher(unique< CraftPeerFetcher > f) {
         owned_peer_fetcher_ = std::move(f);
@@ -1217,6 +1227,18 @@ public:
     // A move adding or removing `joiner` is over (HomeBlocksImpl::replace_member() answered OK): a later move adding it
     // again, after Syncs the compaction for this one didn't reach, compacts again. A new leadership forgets it too.
     void forget_joiner(craft::peer_id_t const& joiner);
+    // A move this leader runs is adding `joiner` (HomeBlocksImpl::replace_member(), before it asks HomeStore to add
+    // it). nuraft sends a joiner its snapshot before the configuration naming it is in the log: until then it is in
+    // neither the replication status nor the configuration, so a pin round can't see or poll it, and holds its pin
+    // while one is outside the configuration (joining_outside()). Forgotten with forget_joiner(), once the member is in
+    // the configuration (its join is done; the round polls it then), or once older than craft_retain_timeout_s, past
+    // which no round holds a pin anyway. Not at a new leadership: HomeBlocks learns of one on a worker, after a move
+    // of that leadership may have noted its joiner already, and clearing that would release the joiner's pin.
+    void note_joining(craft::peer_id_t const& joiner);
+    // `members` as read from `observed`: a member in it is forgotten only if noted before then, so a list read before
+    // a remove and re-add (a pin round's, across its poll) doesn't drop the new move's mark.
+    std::optional< craft::peer_id_t > joining_outside(std::vector< craft::peer_id_t > const& members,
+                                                      std::chrono::steady_clock::time_point observed);
 
     // ── RetainFrom (resync.md 4.8) ──
     // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until unpin_retain(), or until
@@ -2581,6 +2603,7 @@ private:
     // A compaction a move asked for (log_ready_for_joiner()): for which member, whether the claim running is it, and
     // the member the last one done was for.
     std::optional< craft::peer_id_t > trim_for_;
+    std::map< craft::peer_id_t, std::chrono::steady_clock::time_point > joining_; // note_joining(): when noted
     // The target when trim_for_ was set: the index the members claim_joiner_trim() waits for must reach. Fixed for the
     // move, so that a member one Sync behind under steady writes isn't waited for forever as the target moves.
     int64_t trim_frontier_{-1};

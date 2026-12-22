@@ -5700,6 +5700,36 @@ TEST_F(CraftRaftEntriesTest, NoLogCompactionWithoutTheCapOrOffTheLeader) {
 // before the move adds its member, which then gets a snapshot. Not only past the reclaim: the reclaim goes on after
 // the add, and a Sync the joiner would replay may name slots reclaimed by the time it asks. Once done the move goes
 // on; a later move asks again, for the Syncs committed since.
+// A member a move is adding gets its snapshot before the configuration naming it is in the log, so a pin round can't
+// see it: the leader names it until the move is over or the member is in the configuration, and a round holds while
+// one is outside the configuration it read. A new leadership keeps it: its move may have noted it already.
+TEST_F(CraftRaftEntriesTest, AMembersJoiningIsNamedUntilItIsInTheConfigurationOrTheMoveIsOver) {
+    auto const a = test_member_id(1);
+    auto const b = test_member_id(2);
+    auto const joiner = test_member_id(4);
+    std::vector< craft::peer_id_t > const old_set{a, b};
+    auto const now = [] { return std::chrono::steady_clock::now(); };
+
+    EXPECT_FALSE(dev_->joining_outside(old_set, now()).has_value()) << "no move";
+    dev_->note_joining(joiner);
+    EXPECT_EQ(dev_->joining_outside(old_set, now()), joiner) << "added, not yet in the configuration";
+    EXPECT_FALSE(dev_->joining_outside({a, b, joiner}, now()).has_value()) << "in the configuration: polled as one";
+    EXPECT_FALSE(dev_->joining_outside(old_set, now()).has_value()) << "its join is done: no longer named";
+
+    dev_->note_joining(joiner);
+    dev_->on_become_leader();
+    EXPECT_EQ(dev_->joining_outside(old_set, now()), joiner) << "noted before the leadership notice";
+    dev_->forget_joiner(joiner);
+    EXPECT_FALSE(dev_->joining_outside(old_set, now()).has_value()) << "the move is over";
+
+    // Removed and added again while a pin round polled: the list it read before names the member, but the new move's
+    // mark is newer than that read, so it isn't dropped, and the next read without the member still holds.
+    auto const read_before = now();
+    dev_->note_joining(joiner);
+    EXPECT_FALSE(dev_->joining_outside({a, b, joiner}, read_before).has_value()) << "named by the older read";
+    EXPECT_EQ(dev_->joining_outside(old_set, now()), joiner) << "the re-add's mark survived it";
+}
+
 TEST_F(CraftRaftEntriesTest, AMoveCompactsTheLogThroughItsNewestSyncBeforeItAddsItsMember) {
     with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));

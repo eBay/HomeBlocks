@@ -98,7 +98,32 @@ bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header
                 it->second->entry_idx.store(lsn);
         }
     }
+    // A round's ReleaseRetain is in this member's log: a RetainFrom this leader proposes from now on follows it, so a
+    // transfer of the same snapshot may start a round of its own.
+    if (craft_entry_type(header) == CraftEntryType::ReleaseRetain && !replaying_.load()) {
+        if (auto const r = parse_release_retain(key)) {
+            std::lock_guard lk{pins_->mu};
+            if (auto it = pins_->rounds.find({r->raft_idx, r->digest});
+                it != pins_->rounds.end() && it->second->st.load() == pin_round::state::releasing)
+                pins_->rounds.erase(it);
+        }
+    }
     return true;
+}
+
+// A release whose proposal ended with its outcome unknown keeps its round registered (run_pin_round()): a new
+// leadership ends it, its entry in this log by now if it was ever appended, so ahead of any RetainFrom this leadership
+// proposes.
+// Not a round whose release isn't proposed yet or is still in flight: it could append in this leadership, after a
+// replacement round's RetainFrom, and drop that round's pin. Its proposal's end or its entry ends it.
+void CraftGroupListener::on_become_leader(homestore::group_id_t const&) {
+    {
+        std::lock_guard lk{pins_->mu};
+        std::erase_if(pins_->rounds, [](auto const& e) {
+            return e.second->st.load() == pin_round::state::releasing && e.second->release_unknown.load();
+        });
+    }
+    hb_->on_craft_group_leader(group_id_);
 }
 
 // Only a published device has anything to roll back or fail: committed entries are all it is ever handed.
@@ -466,7 +491,7 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
                 ask_newer_snapshot(lsn, meta.digest);
                 return refuse_snapshot(lsn, "a journal source reclaimed past its W; a newer snapshot is coming");
             }
-            return -1; // still pinning
+            return -1; // still pinning, or its previous round still releasing
         }
         auto source = CraftReplDev::make_snapshot_source(dev, meta.total_lbas);
         auto& src = *source;
@@ -671,7 +696,10 @@ shared< CraftGroupListener::pin_round > CraftGroupListener::start_pin_round(shar
         return e.first.first < lsn && e.second->st.load() == pin_round::state::failed;
     });
     auto& slot = pins_->rounds[{lsn, digest}];
-    if (slot) { return slot; } // in progress, pinned, or failed (refused until nuraft serves a newer snapshot)
+    if (slot) { // in progress, pinned, or failed (refused until nuraft serves a newer snapshot)
+        ++slot->admissions;
+        return slot;
+    }
     slot = std::make_shared< pin_round >();
     // The thread holds off shutdown until it ends, because it uses HomeBlocks and the group's replica. It checks for
     // shutdown at every wait and ends then, so shutdown's wait for it is short.
@@ -719,9 +747,33 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             }
         }(dev, lsn, digest, group));
     };
+    // The round stays registered, releasing, until its ReleaseRetain is in this member's log (on_pre_commit()) or the
+    // proposal ends without it: a round started for the same snapshot before then could have its RetainFrom precede
+    // the release in the log, and the release would drop the new round's pin with the old one's.
+    // Proposed outside the registry's lock: the append calls on_pre_commit(), which takes it.
+    auto const propose_releasing = [&] {
+        detail::detach([](shared< CraftReplDev > dev, shared< pin_registry > pins, shared< pin_round > round,
+                          int64_t lsn, uint32_t digest, std::string group) -> sisl::async::task< void > {
+            auto const r = co_await dev->propose_release_retain(lsn, digest);
+            if (!r) {
+                LOGW("group={}: releasing the pin of the snapshot at raft lsn {} failed ({}): it expires on its own",
+                     group, lsn, r.error().message());
+            }
+            // A proposal that timed out or was cancelled may still append its entry: the guard stays until
+            // on_pre_commit() sees it, or until a new leadership of this member, which serves no snapshot before then
+            // and whose log orders this one's entries before its own (CraftGroupListener::on_become_leader()).
+            if (!r && (r.error() == std::errc::timed_out || r.error() == std::errc::operation_canceled)) {
+                round->release_unknown.store(true);
+                co_return;
+            }
+            std::lock_guard lk{pins->mu};
+            if (auto it = pins->rounds.find({lsn, digest}); it != pins->rounds.end() && it->second == round)
+                pins->rounds.erase(it);
+        }(dev, pins, round, lsn, digest, group));
+    };
     auto const release = [&] {
-        propose_release();
-        forget();
+        round->st.store(pin_round::state::releasing);
+        propose_releasing();
     };
     // A round can outlive its group's deletion, and HomeStore's reaper tears down the RAFT server while the replica
     // may still exist: every access to it is checked first, as the proposer's are (craft_repl_dev.cpp), and the round
@@ -787,10 +839,15 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
     LOGI("group={}: W={} pinned on every journal source for the snapshot at raft lsn {} ({} receiver(s))", group, w,
          lsn, receivers.size());
 
-    // 4. Release once every receiver installed the snapshot and committed past its W_hi; or at the pin's timeout. A
-    // member that stops leading leaves it: every member's pin expires on its own.
+    // 4. Release once every receiver installed the snapshot, committed past its W_hi and no member reports itself
+    // receiving; or at the pin's timeout. A move's joiner reports itself receiving until it reaches the client's swap
+    // point: the client's all_committed_lsn counts only the members it writes to until then, so without the pin the
+    // other members reclaim slots the joiner's catch-up hasn't fetched yet, and those come back only with a snapshot
+    // (C2). A receiver that left the group needs nothing more. A member that stops leading leaves the round: every
+    // member's pin expires on its own.
     auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
     auto const until = std::chrono::steady_clock::now() + timeout;
+    bool held_logged = false;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (hb_->is_shutting_down() || leaving() || !rd->is_leader() || !hb_->get_volume(group_id_)) return forget();
@@ -803,27 +860,106 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         }
         auto const w_hi = round->w_hi.load();
         if (w_hi == pin_round::k_unsent) continue; // the transfer hasn't ended yet
+        // Taken before the membership below: a transfer admitted until then serves a member of the configuration read
+        // after it (nuraft sends a snapshot only to one), so its receiver is checked at this turn; one admitted since
+        // stops the release (below).
+        auto const admitted = [&] {
+            std::lock_guard lk{pins->mu};
+            return round->admissions;
+        }();
         bool installed = true;
         if (leaving()) return forget();
-        for (auto const& p : rd->get_replication_status()) {
-            if (std::find(receivers.begin(), receivers.end(), p.id_) != receivers.end() &&
-                static_cast< int64_t >(p.replication_idx_) < lsn)
-                installed = false;
+        // Membership from the group's configuration, progress from the leader's replication status: a leadership lost
+        // since the check above leaves the status incomplete, and a receiver missing from it is unconfirmed, not gone.
+        // A member behind L now is a receiver too: a later transfer of this snapshot (a second move's joiner) shares
+        // this round, and its receiver must hold the pin as the first does.
+        auto const observed = std::chrono::steady_clock::now(); // before the read: a mark noted since outlives it
+        auto const members = rd->get_replication_quorum();
+        auto const status = rd->get_replication_status();
+        for (auto const& p : status) {
+            if (p.id_ == me || static_cast< int64_t >(p.replication_idx_) >= lsn) continue;
+            if (std::find(receivers.begin(), receivers.end(), p.id_) != receivers.end()) continue;
+            receivers.push_back(p.id_);
+            LOGI("group={}: member {} receives the snapshot at raft lsn {} too: W={} holds for it as well", group,
+                 boost::uuids::to_string(p.id_), lsn, w);
+        }
+        std::vector< homestore::replica_id_t > in_group;
+        for (auto const& id : receivers) {
+            if (std::find(members.begin(), members.end(), id) == members.end()) continue; // left: needs nothing more
+            in_group.push_back(id);
+            auto const it = std::find_if(status.begin(), status.end(), [&id](auto const& p) { return p.id_ == id; });
+            if (it == status.end() || static_cast< int64_t >(it->replication_idx_) < lsn) installed = false;
         }
         if (!installed) continue;
         auto const polled = detail::sync_get(dev->poll_members(5000));
         // Without a peer plane nothing reports the receivers' progress: the pin is held to its timeout.
         if (!polled || polled->empty()) continue;
-        // Every receiver must answer, committed past W_hi: the poll returns after a majority, and a receiver missing
-        // from it gives no evidence, so the pin stays.
-        auto const caught_up = std::all_of(receivers.begin(), receivers.end(), [&](auto const& id) {
-            return std::any_of(polled->begin(), polled->end(), [&](auto const& resp) {
-                return resp.member == id && resp.reply.lsns.commit_lsn >= w_hi;
-            });
+        // Every receiver still in the group must answer, committed past W_hi: the poll returns after a majority, and a
+        // receiver missing from it gives no evidence, so the pin stays.
+        auto const reply_of = [&](auto const& id) -> QuorumLsnResponse const* {
+            auto const it = std::find_if(polled->begin(), polled->end(), [&](auto const& r) { return r.member == id; });
+            return it == polled->end() ? nullptr : &*it;
+        };
+        auto const caught_up = std::all_of(in_group.begin(), in_group.end(), [&](auto const& id) {
+            auto const r = reply_of(id);
+            return r != nullptr && r->reply.lsns.commit_lsn >= w_hi;
         });
+        if (!caught_up) continue;
+        // Nor while a move this member leads is adding a member the configuration doesn't name yet: nuraft serves a
+        // joiner its snapshot before then, and it is in neither the status nor the configuration, so no check above
+        // sees it, and it isn't polled. Its turn comes once it is in the configuration, receiving until its swap point.
+        if (auto const joining = dev->joining_outside(members, observed)) {
+            if (!held_logged) {
+                held_logged = true;
+                LOGI("group={}: W={} of the snapshot at raft lsn {} held: member {} is joining, not yet in the "
+                     "configuration",
+                     group, w, lsn, boost::uuids::to_string(*joining));
+            }
+            continue;
+        }
+        // Any member reporting itself receiving holds it, a receiver this round didn't see among them: one whose
+        // transfer of this snapshot began and ended between two of its turns. So every member that wasn't a source when
+        // the round began must answer: one silent may be such a receiver. A source can't be one without leaving the
+        // group and joining again, and one down would hold the pin to its timeout for nothing.
+        auto const unheard = std::find_if(members.begin(), members.end(), [&](auto const& id) {
+            return id != me && std::find(sources.begin(), sources.end(), id) == sources.end() && !reply_of(id);
+        });
+        if (unheard != members.end()) continue;
+        auto const receiving = std::find_if(polled->begin(), polled->end(), [&](auto const& r) {
+            return r.reply.snapshot_receiving && std::find(members.begin(), members.end(), r.member) != members.end();
+        });
+        if (receiving != polled->end()) {
+            if (!held_logged) {
+                held_logged = true;
+                LOGI("group={}: W={} of the snapshot at raft lsn {} held: member {} is still receiving (a joiner short "
+                     "of the client's swap point), the receivers committed past W_hi={}",
+                     group, w, lsn, boost::uuids::to_string(receiving->member), w_hi);
+            }
+            continue;
+        }
         // A second transfer may have raised the round's W_hi during the poll: the replies are checked against it at
         // the next turn, not released at the bound they were polled for.
-        if (caught_up && round->w_hi.load() == w_hi) return release();
+        if (round->w_hi.load() != w_hi) continue;
+        // Nor while the poll ran past a membership change: a member added since (a second move's joiner) is neither
+        // among the receivers checked nor among the members whose replies count, and its transfer of this snapshot
+        // may have ended there without raising W_hi.
+        auto sorted = [](std::vector< homestore::replica_id_t > v) {
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        if (leaving() || sorted(rd->get_replication_quorum()) != sorted(members)) continue;
+        // And only if no transfer was admitted since this turn's checks began, decided under the registry's lock as the
+        // round turns releasing: a transfer asking after that waits for the release to reach the log, then starts a
+        // round of its own, which pins W again.
+        bool const unchanged = [&] {
+            std::lock_guard lk{pins->mu};
+            if (round->admissions != admitted) return false;
+            round->st.store(pin_round::state::releasing);
+            return true;
+        }();
+        if (!unchanged) continue;
+        propose_releasing();
+        return;
     }
 }
 

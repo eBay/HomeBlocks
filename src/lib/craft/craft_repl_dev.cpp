@@ -1022,11 +1022,16 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
         // The term counts a login committed but not yet applied: a leader that hasn't learned of that commit mustn't
         // pass a poll at the replaced session's term.
         // client_quiet_ms: a leader whose lease calls the client quiet asks before it ends the session
-        // (lease_logout()).
+        // (lease_logout()). snapshot_receiving: a joiner short of the client's swap point keeps its transfer's pins,
+        // one settled for a clientless session too: a client logging in later may route its writes around it again,
+        // and pending_joiner_locked() then says so, after the pin is gone. Only reaching a client's swap point (which
+        // pending_joiner_locked() records, clearing the flag) makes it an ordinary member.
+        (void)pending_joiner_locked();
         reply = {.lsns = {state_.commit_lsn, state_.last_append_lsn},
                  .term = std::max(state_.term, login_fence_term_),
                  .fence_term = fence_term_,
-                 .client_quiet_ms = client_quiet_ms()};
+                 .client_quiet_ms = client_quiet_ms(),
+                 .snapshot_receiving = durable_.joiner != 0};
     }
     // Durable before the reply: a restart must not lift the fence (resync.md §4.6, I8). The fence holds in memory
     // meanwhile; a persist that fails answers nothing, so this member doesn't count toward the login's quorum. A
@@ -6405,6 +6410,34 @@ void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
     std::lock_guard lk{state_mu_};
     if (trimmed_for_ == joiner) trimmed_for_.reset();
     if (trim_for_ == joiner) trim_for_.reset();
+    joining_.erase(joiner);
+}
+
+void CraftReplDev::note_joining(craft::peer_id_t const& joiner) {
+    std::lock_guard lk{state_mu_};
+    joining_.insert_or_assign(joiner, std::chrono::steady_clock::now());
+}
+
+std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< craft::peer_id_t > const& members,
+                                                                std::chrono::steady_clock::time_point observed) {
+    auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
+    auto const now = std::chrono::steady_clock::now();
+    std::lock_guard lk{state_mu_};
+    std::optional< craft::peer_id_t > outside;
+    for (auto it = joining_.begin(); it != joining_.end();) {
+        bool const in_config = std::find(members.begin(), members.end(), it->first) != members.end();
+        if ((in_config && it->second < observed) || (timeout.count() > 0 && now - it->second > timeout)) {
+            it = joining_.erase(it);
+            continue;
+        }
+        if (in_config) { // noted after the list was read: kept, and not counted against it
+            ++it;
+            continue;
+        }
+        if (!outside) outside = it->first;
+        ++it;
+    }
+    return outside;
 }
 
 // Through the newest Sync, not the first at or above the reclaim: the reclaim goes on after the move adds its member
@@ -6997,6 +7030,12 @@ async_status CraftReplDev::apply_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint6
 // ─── follower catch-up (docs/craft/resync.md §4.3) ───────────────────────────
 
 void CraftReplDev::request_catch_up(int64_t target) {
+#ifdef _PRERELEASE
+    if (test_hold_catch_up.load(std::memory_order_acquire)) {
+        LOGI("catch-up: held by the test (target {})", target);
+        return;
+    }
+#endif
     {
         std::lock_guard lk{state_mu_};
         // A target raised during a backoff gets a fresh failed-pass budget, as one raised during a pass does

@@ -2744,6 +2744,308 @@ TEST_F(CraftVolumeMultiTest, AJoinerAfterTheReclaimGetsASnapshot) {
 }
 
 #ifdef _PRERELEASE
+// C2 (docs/craft/resync-plan.md): a member current on the RAFT log but behind on data gets no snapshot, so its
+// transfer's pin must hold every donor's journal until it has every slot. A move's joiner is such a member from the
+// end of its transfer until the client swaps it in: the client's all_committed_lsn counts only the members it writes
+// to, so without the pin the donors reclaim slots the joiner hasn't fetched, and a joiner whose catch-up lags past a
+// checkpoint is left holding Syncs that name slots no journal has. The joiner reports itself receiving until it
+// reaches the client's swap point (RsCommitLsnReply::snapshot_receiving), and the pin round holds the pin until then.
+TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn) {
+    if (num_members() != 4) { GTEST_SKIP() << "needs a fourth member, as CraftVolumeMultiReplaceTest runs it"; }
+    // On, on every member, and back as they were on every way out. Batches of 1 MiB in regions of 2 MiB, as above.
+    struct restore_settings {
+        bool snapshots{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        uint32_t batch_mb{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)};
+        uint32_t region_mb{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)};
+        bool compaction{HB_DYNAMIC_CONFIG(craft_log_compaction_enabled)};
+        uint32_t interval_s{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+        ~restore_settings() {
+            HB_SETTINGS_FACTORY().modifiable_settings([this](auto& s) {
+                s.craft_snapshot_enabled = snapshots;
+                s.craft_snapshot_batch_mb = batch_mb;
+                s.craft_snapshot_region_mb = region_mb;
+                s.craft_log_compaction_enabled = compaction;
+                s.craft_log_compaction_interval_s = interval_s;
+            });
+        }
+    } const restore;
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.craft_snapshot_enabled = true;
+        s.craft_snapshot_batch_mb = 1;
+        s.craft_snapshot_region_mb = 2;
+        s.craft_log_compaction_enabled = true;
+        s.craft_log_compaction_interval_s = 1;
+    });
+    auto handler = std::make_shared< test_common::FakeExposureHandler >();
+    hb()->set_craft_handler(handler);
+    struct restore {
+        ~restore() { hb()->set_craft_handler(nullptr); }
+    } const restore_handler;
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(53);
+    auto const out = member_id(0);
+    auto const in = member_id(3);
+    bool const holder = me() <= 2; // holds the partition before the move
+    bool const after = me() >= 1;  // holds it after
+    if (me() == 0) {
+        auto info = vol_info(53);
+        info.members.pop_back(); // members 0, 1 and 2
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(std::move(info)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    if (holder) {
+        ASSERT_TRUE(wait_until([&id] {
+            auto vol = hb()->get_volume(id);
+            auto rd = group(id);
+            return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+        }));
+    }
+    ASSERT_TRUE(sync());
+
+    // A session and slots the client wrote to all three, committed set-wide, then reclaimed.
+    constexpr int64_t k_w = 199;
+    auto const page_of = [](int64_t k) -> uint64_t { return static_cast< uint64_t >(k) * 1000; }; // regions apart
+    craft::client_hdr const hdr{9 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    exposure_client const client{.name = "10.9.8.6", .addr = "10.9.8.6"};
+    if (me() == 0) {
+        auto const rd = group(id);
+        ASSERT_TRUE(rd->is_leader());
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(53 /* client_token */, 9 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            make_homestore_raft_proposer(rd, member_id(0))
+                ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+        ASSERT_TRUE(homeblocks::detail::sync_get(hb()->expose_volume(id, client)));
+    }
+    if (holder) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 9; }));
+        for (int64_t k = 0; k <= k_w; ++k) {
+            auto const w = write_slot(*vol, hdr, k, page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_w));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_w);
+    }
+    ASSERT_TRUE(sync());
+    // The client's next write tells each member that every member committed them (all_committed_lsn, the reclaim's
+    // floor without the cap); the commit crosses the checkpoint interval, so each member reclaims them.
+    constexpr int64_t k_j = k_w + 1; // the client's last write to the old set
+    craft::client_hdr const committed_hdr{9 /* term */, k_w /* commit_lsn */, k_w /* all_committed_lsn */};
+    if (holder) {
+        auto vol = hb()->get_volume(id);
+        auto const w = write_slot(*vol, committed_hdr, k_j, page_of(k_j));
+        ASSERT_TRUE(w) << w.error().message();
+        auto const dev = (*vol)->craft_dev();
+        EXPECT_TRUE(wait_until([dev] { return dev->reclaimed_upto() >= 0; }))
+            << "every member committed the slots: the journals reclaim them";
+        LOGINFO("member {} reclaimed through {}", me(), dev->reclaimed_upto());
+    }
+    ASSERT_TRUE(sync());
+
+    // The move, asked of member 1 until it answers OK.
+    if (me() == 1) {
+        auto const asked = wait_until([&] {
+            auto const st = homeblocks::detail::sync_get(hb()->replace_member(id, out, in));
+            if (!st) LOGINFO("replace_member: {}", st.error().message());
+            return st.has_value();
+        });
+        ASSERT_TRUE(asked) << "the move never completed";
+        auto const members = group(id)->get_replication_quorum();
+        EXPECT_EQ(std::ranges::find(members, out), members.end()) << "member 0 left";
+        EXPECT_NE(std::ranges::find(members, in), members.end()) << "member 3 joined";
+    }
+    if (me() == 0) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }))
+            << "the member that left keeps its replica";
+    }
+    if (me() == 3) {
+        ASSERT_TRUE(wait_until([&id] {
+            auto vol = hb()->get_volume(id);
+            return vol && (*vol)->craft_dev() != nullptr && !(*vol)->craft_dev()->snapshot_installing();
+        }));
+        auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
+        using namespace sisl; // the metric's name literal
+        EXPECT_GT(COUNTER_VALUE(impl->metrics(), craft_snapshot_installs), 0) << "it came through a snapshot";
+        EXPECT_TRUE(wait_until([&id] { return (*hb()->get_volume(id))->craft_dev()->term() == 9; })) << "the session";
+    }
+    ASSERT_TRUE(sync());
+    if (after) {
+        EXPECT_TRUE(wait_until([&id, &out, &in, &client] {
+            auto const s = hb()->get_exposure(id);
+            return s && s->client == client && s->endpoints.size() == 3 && !s->endpoints.contains(out) &&
+                s->endpoints.contains(in);
+        }));
+    }
+    ASSERT_TRUE(sync());
+
+    // Member 3 holds a snapshot through the Sync at k_w, and the client hasn't swapped it in: its all_committed_lsn
+    // counts members 1 and 2 only. Member 3 first catches up past its snapshot; then it starts no catch-up
+    // (test_hold_catch_up, as if its fetches failed) while the client writes slots to members 1 and 2, the leader
+    // commits a Sync naming them (member 3 applies it), and the next write tells 1 and 2 every member committed them.
+    // The transfer's pin keeps them all the same. Nothing here is read back: the slots wrap within the volume.
+    auto const probe_page_of = [](int64_t k) -> uint64_t { return static_cast< uint64_t >(k % 250) * 1000; };
+    // Whether a donor still holds the transfer's pin, and how far it reclaimed: never past W.
+    auto const held = [](CraftReplDev& dev) {
+        auto const pins = dev.retain_pins();
+        return !pins.empty() &&
+            std::ranges::all_of(pins, [&dev](auto const& p) { return dev.reclaimed_upto() <= p.w; });
+    };
+    constexpr int64_t k_mid = k_j + 150; // past the checkpoint interval (128), so the reclaim would move
+    if (me() == 1 || me() == 2) {
+        auto vol = hb()->get_volume(id);
+        for (int64_t k = k_j + 1; k <= k_mid; ++k) {
+            auto const w = write_slot(*vol, hdr, k, probe_page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (after && group(id)->is_leader()) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_mid));
+        ASSERT_TRUE(res) << res.error().message();
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() >= k_mid; }))
+            << "member 3 caught up past its snapshot";
+        EXPECT_TRUE((*vol)->craft_dev()->pending_joiner()) << "not swapped in yet";
+        LOGINFO("C2: member 3 caught up to {}", (*vol)->craft_dev()->commit_lsn());
+    }
+    ASSERT_TRUE(sync());
+    // Before the fix the leader released the pin here, once it saw member 3 past W_hi (checked every 2 s), and this
+    // write let members 1 and 2 reclaim past W.
+    craft::client_hdr const committed_mid{9 /* term */, k_mid /* commit_lsn */, k_mid /* all_committed_lsn */};
+    if (me() == 1 || me() == 2) {
+        auto vol = hb()->get_volume(id);
+        auto const w = write_slot(*vol, committed_mid, k_mid + 1, probe_page_of(k_mid + 1));
+        ASSERT_TRUE(w) << w.error().message();
+        std::this_thread::sleep_for(std::chrono::seconds(6)); // three turns of the pin round
+        auto const dev = (*vol)->craft_dev();
+        EXPECT_TRUE(held(*dev)) << "the pin holds for the joiner: reclaimed through " << dev->reclaimed_upto();
+        LOGINFO("C2: member {} reclaimed through {} (pin held)", me(), dev->reclaimed_upto());
+    }
+    ASSERT_TRUE(sync());
+
+    constexpr int64_t k_hi = k_mid + 150;
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        (*vol)->craft_dev()->test_hold_catch_up.store(true);
+        LOGINFO("C2: member 3 holds its catch-up at commit {}", (*vol)->craft_dev()->commit_lsn());
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 1 || me() == 2) {
+        auto vol = hb()->get_volume(id);
+        for (int64_t k = k_mid + 2; k <= k_hi; ++k) {
+            auto const w = write_slot(*vol, hdr, k, probe_page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (after && group(id)->is_leader()) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_hi));
+        ASSERT_TRUE(res) << res.error().message();
+        LOGINFO("C2: resolved through {}", res->resolved_upto);
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->durable_state().sync_watermark >= k_hi; }))
+            << "member 3 applied the Sync";
+        LOGINFO("C2: member 3 commit {} sync watermark {}", (*vol)->craft_dev()->commit_lsn(),
+                (*vol)->craft_dev()->durable_state().sync_watermark);
+    }
+    craft::client_hdr const committed_hi{9 /* term */, k_hi /* commit_lsn */, k_hi /* all_committed_lsn */};
+    if (me() == 1 || me() == 2) {
+        auto vol = hb()->get_volume(id);
+        auto const w = write_slot(*vol, committed_hi, k_hi + 1, probe_page_of(k_hi + 1));
+        ASSERT_TRUE(w) << w.error().message();
+        std::this_thread::sleep_for(std::chrono::seconds(6));
+        auto const dev = (*vol)->craft_dev();
+        EXPECT_TRUE(held(*dev)) << "members 1 and 2 keep what member 3 lacks: reclaimed through "
+                                << dev->reclaimed_upto();
+        LOGINFO("C2: member {} reclaimed through {} (pin held)", me(), dev->reclaimed_upto());
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        (*vol)->craft_dev()->test_hold_catch_up.store(false);
+        LOGINFO("C2: member 3 catches up again");
+    }
+    ASSERT_TRUE(sync());
+    // Another Sync starts member 3's catch-up, and the donors still hold every slot it lacks.
+    if (after && group(id)->is_leader()) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, committed_hi, k_hi + 1));
+        ASSERT_TRUE(res) << res.error().message();
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        auto const caught_up = wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() >= k_hi + 1; });
+        auto const m = (*vol)->craft_dev()->metrics_sample();
+        LOGINFO("C2 RESULT: caught_up={} commit={} sync_watermark={} missing={} catch_up_reclaimed_below={} "
+                "pending_joiner={}",
+                caught_up, m.commit_lsn, (*vol)->craft_dev()->durable_state().sync_watermark, m.missing_slots,
+                m.catch_up_reclaimed_below, (*vol)->craft_dev()->pending_joiner());
+        EXPECT_TRUE(caught_up) << "member 3 is left behind on data";
+        EXPECT_EQ(m.catch_up_reclaimed_below, -1) << "no slot it needed was reclaimed";
+    }
+    ASSERT_TRUE(sync());
+
+    // The client swaps member 3 in at J = k_hi + 1 and writes to the new set: member 3 is no longer receiving, so the
+    // leader releases the pin, and the donors reclaim past W.
+    constexpr int64_t k_next = k_hi + 2;
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        auto const swapped = homeblocks::detail::sync_get(homeblocks::swap_point(*vol, hdr, k_hi + 1));
+        ASSERT_TRUE(swapped) << swapped.error().message();
+        EXPECT_FALSE((*vol)->craft_dev()->pending_joiner()) << "member 3 holds every slot through the swap point";
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 1 || me() == 2) {
+        auto vol = hb()->get_volume(id);
+        auto const dev = (*vol)->craft_dev();
+        EXPECT_TRUE(wait_until([dev] { return dev->retain_pins().empty(); })) << "the pin is released";
+    }
+    ASSERT_TRUE(sync());
+    craft::client_hdr const committed_next{9 /* term */, k_hi + 1 /* commit_lsn */, k_hi + 1 /* all_committed_lsn */};
+    if (after) {
+        auto vol = hb()->get_volume(id);
+        auto const w = write_slot(*vol, committed_next, k_next, probe_page_of(k_next));
+        ASSERT_TRUE(w) << w.error().message();
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 1 || me() == 2) {
+        auto vol = hb()->get_volume(id);
+        auto const dev = (*vol)->craft_dev();
+        // Past W at least: the slots that reused a page (k % 250) wait for their superseded blocks to be freed, which
+        // takes a persist and another write.
+        EXPECT_TRUE(wait_until([dev] { return dev->reclaimed_upto() > k_w; }))
+            << "the donors reclaim past W once the joiner is swapped in";
+        LOGINFO("C2: member {} reclaimed through {} (pin released)", me(), dev->reclaimed_upto());
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == 1) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    if (after) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
+    ASSERT_TRUE(sync());
+}
+
 // A move whose new member can't be added (HomeStore's replace_member_add_member_failure flip, once) is rolled back:
 // the answer is INTERNAL, the task is gone, `out` votes again and `in` isn't a member, so the group runs on its three
 // voters rather than two. The resend, as OM sends it, starts the move afresh and completes it.
