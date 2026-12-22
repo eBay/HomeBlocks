@@ -2324,6 +2324,25 @@ TEST_F(CraftPreResolutionTest, AJoinerIsMarkedDurablyAndPendingUntilItHoldsTheSl
     EXPECT_EQ(store->saved->first_target, 6);
 }
 
+// A joiner tells a leader's poll it's still receiving until it holds every slot up to the client's swap point: the
+// leader keeps its transfer's pin until then (run_pin_round()), so the other members keep the slots it lacks.
+TEST_F(CraftPreResolutionTest, AJoinerReportsItselfReceivingUntilItReachesTheSwapPoint) {
+    with_store(); // mark_joiner() and swap_point() save the image
+    auto const poll = [this] {
+        auto const r = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(dev_->term(), /*is_login=*/false));
+        EXPECT_TRUE(r) << r.error().message();
+        return r && r->snapshot_receiving;
+    };
+    EXPECT_FALSE(poll()) << "an original member";
+    ASSERT_TRUE(dev_->mark_joiner());
+    EXPECT_TRUE(poll()) << "the client hasn't said where it swapped it in";
+    ASSERT_TRUE(homeblocks::detail::sync_get(dev_->swap_point(craft::client_hdr{dev_->term(), -1, -1}, 5)));
+    dev_->seed_commit_lsn(4);
+    EXPECT_TRUE(poll()) << "short of the swap point";
+    dev_->seed_commit_lsn(5);
+    EXPECT_FALSE(poll()) << "it holds every slot up to the swap point";
+}
+
 // A joiner with no client to tell it the swap point settles on the members' word (settle_joiner_without_session()):
 // with no session ever, once it holds every other voter's last append.
 TEST_F(CraftPreResolutionTest, AJoinerWithNoSessionEverSettlesOnceItHoldsEveryVotersLastAppend) {

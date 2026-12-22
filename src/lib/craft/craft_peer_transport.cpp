@@ -334,7 +334,8 @@ private:
                                     .reply = {.lsns = r->lsns,
                                               .term = r->session_term,
                                               .fence_term = r->fence_term,
-                                              .client_quiet_ms = r->client_quiet_ms}};
+                                              .client_quiet_ms = r->client_quiet_ms,
+                                              .snapshot_receiving = r->snapshot_receiving}};
     }
 
     // One FetchData round trip to `member` for `asked` (at most k_fetch_max_ranges ranges). A reply that doesn't
@@ -493,6 +494,7 @@ async_result< std::vector< uint8_t > > serve_get_rs_commit_lsn(CraftReplDev& dev
                                                                           .session_term = r->term,
                                                                           .fence_term = r->fence_term,
                                                                           .journal_floor = dev.reclaimed_upto(),
+                                                                          .snapshot_receiving = r->snapshot_receiving,
                                                                           .client_quiet_ms = r->client_quiet_ms});
 }
 

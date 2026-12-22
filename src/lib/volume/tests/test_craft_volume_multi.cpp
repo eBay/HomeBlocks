@@ -2744,12 +2744,13 @@ TEST_F(CraftVolumeMultiTest, AJoinerAfterTheReclaimGetsASnapshot) {
 }
 
 #ifdef _PRERELEASE
-// C2 (docs/craft/resync-plan.md): a member current on the RAFT log but behind on data gets a snapshot. A move's joiner
-// is that member once its transfer's pin is gone and before the client swaps it in: the client's all_committed_lsn
-// counts only the members it writes to, so the donors reclaim slots the joiner hasn't fetched. A joiner whose catch-up
-// lags past a checkpoint then holds Syncs naming slots no journal has.
-// Not in a ctest filter: it fails until C2 is fixed (the joiner stays behind, "baseline recovery needed").
-TEST_F(CraftVolumeMultiTest, AJoinerBehindOnDataPastTheReclaimGetsASnapshot) {
+// C2 (docs/craft/resync-plan.md): a member current on the RAFT log but behind on data gets no snapshot, so its
+// transfer's pin must hold every donor's journal until it has every slot. A move's joiner is such a member from the
+// end of its transfer until the client swaps it in: the client's all_committed_lsn counts only the members it writes
+// to, so without the pin the donors reclaim slots the joiner hasn't fetched, and a joiner whose catch-up lags past a
+// checkpoint is left holding Syncs that name slots no journal has. The joiner reports itself receiving until it
+// reaches the client's swap point (RsCommitLsnReply::snapshot_receiving), and the pin round holds the pin until then.
+TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn) {
     if (num_members() != 4) { GTEST_SKIP() << "needs a fourth member, as CraftVolumeMultiReplaceTest runs it"; }
     // On, on every member, and back as they were on every way out. Batches of 1 MiB in regions of 2 MiB, as above.
     struct restore_settings {
@@ -2886,14 +2887,18 @@ TEST_F(CraftVolumeMultiTest, AJoinerBehindOnDataPastTheReclaimGetsASnapshot) {
     ASSERT_TRUE(sync());
 
     // Member 3 holds a snapshot through the Sync at k_w, and the client hasn't swapped it in: its all_committed_lsn
-    // counts members 1 and 2 only. Member 3 starts no catch-up (test_hold_catch_up, as if its fetches failed) while
-    // the client writes slots to members 1 and 2, the leader commits a Sync naming them (member 3 applies it), and the
-    // next write tells 1 and 2 every member committed them, so they reclaim them. Then member 3 catches up again.
-    // Nothing here is read back: the slots wrap within the volume.
+    // counts members 1 and 2 only. Member 3 first catches up past its snapshot; then it starts no catch-up
+    // (test_hold_catch_up, as if its fetches failed) while the client writes slots to members 1 and 2, the leader
+    // commits a Sync naming them (member 3 applies it), and the next write tells 1 and 2 every member committed them.
+    // The transfer's pin keeps them all the same. Nothing here is read back: the slots wrap within the volume.
     auto const probe_page_of = [](int64_t k) -> uint64_t { return static_cast< uint64_t >(k % 250) * 1000; };
-    // First member 3 catches up past its snapshot, as a joiner does: the leader then releases the transfer's pin on W,
-    // which otherwise holds every donor's reclaim.
-    constexpr int64_t k_mid = k_j + 150; // past the checkpoint interval (128), so the reclaim moves
+    // Whether a donor still holds the transfer's pin, and how far it reclaimed: never past W.
+    auto const held = [](CraftReplDev& dev) {
+        auto const pins = dev.retain_pins();
+        return !pins.empty() &&
+            std::ranges::all_of(pins, [&dev](auto const& p) { return dev.reclaimed_upto() <= p.w; });
+    };
+    constexpr int64_t k_mid = k_j + 150; // past the checkpoint interval (128), so the reclaim would move
     if (me() == 1 || me() == 2) {
         auto vol = hb()->get_volume(id);
         for (int64_t k = k_j + 1; k <= k_mid; ++k) {
@@ -2912,18 +2917,21 @@ TEST_F(CraftVolumeMultiTest, AJoinerBehindOnDataPastTheReclaimGetsASnapshot) {
         auto vol = hb()->get_volume(id);
         EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() >= k_mid; }))
             << "member 3 caught up past its snapshot";
+        EXPECT_TRUE((*vol)->craft_dev()->pending_joiner()) << "not swapped in yet";
         LOGINFO("C2: member 3 caught up to {}", (*vol)->craft_dev()->commit_lsn());
     }
     ASSERT_TRUE(sync());
-    // The pin goes once the leader sees member 3 past it (checked every 2 s).
+    // Before the fix the leader released the pin here, once it saw member 3 past W_hi (checked every 2 s), and this
+    // write let members 1 and 2 reclaim past W.
     craft::client_hdr const committed_mid{9 /* term */, k_mid /* commit_lsn */, k_mid /* all_committed_lsn */};
     if (me() == 1 || me() == 2) {
         auto vol = hb()->get_volume(id);
         auto const w = write_slot(*vol, committed_mid, k_mid + 1, probe_page_of(k_mid + 1));
         ASSERT_TRUE(w) << w.error().message();
+        std::this_thread::sleep_for(std::chrono::seconds(6)); // three turns of the pin round
         auto const dev = (*vol)->craft_dev();
-        EXPECT_TRUE(wait_until([dev] { return dev->reclaimed_upto() >= k_j; })) << "the pin is released";
-        LOGINFO("C2: member {} reclaimed through {} (pin released)", me(), dev->reclaimed_upto());
+        EXPECT_TRUE(held(*dev)) << "the pin holds for the joiner: reclaimed through " << dev->reclaimed_upto();
+        LOGINFO("C2: member {} reclaimed through {} (pin held)", me(), dev->reclaimed_upto());
     }
     ASSERT_TRUE(sync());
 
@@ -2961,10 +2969,11 @@ TEST_F(CraftVolumeMultiTest, AJoinerBehindOnDataPastTheReclaimGetsASnapshot) {
         auto vol = hb()->get_volume(id);
         auto const w = write_slot(*vol, committed_hi, k_hi + 1, probe_page_of(k_hi + 1));
         ASSERT_TRUE(w) << w.error().message();
+        std::this_thread::sleep_for(std::chrono::seconds(6));
         auto const dev = (*vol)->craft_dev();
-        EXPECT_TRUE(wait_until([dev] { return dev->reclaimed_upto() >= k_mid + 2; }))
-            << "members 1 and 2 reclaim past what member 3 holds";
-        LOGINFO("C2: member {} reclaimed through {}", me(), dev->reclaimed_upto());
+        EXPECT_TRUE(held(*dev)) << "members 1 and 2 keep what member 3 lacks: reclaimed through "
+                                << dev->reclaimed_upto();
+        LOGINFO("C2: member {} reclaimed through {} (pin held)", me(), dev->reclaimed_upto());
     }
     ASSERT_TRUE(sync());
     if (me() == 3) {
@@ -2973,7 +2982,7 @@ TEST_F(CraftVolumeMultiTest, AJoinerBehindOnDataPastTheReclaimGetsASnapshot) {
         LOGINFO("C2: member 3 catches up again");
     }
     ASSERT_TRUE(sync());
-    // Another Sync starts member 3's catch-up.
+    // Another Sync starts member 3's catch-up, and the donors still hold every slot it lacks.
     if (after && group(id)->is_leader()) {
         auto vol = hb()->get_volume(id);
         auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, committed_hi, k_hi + 1));
@@ -2988,7 +2997,42 @@ TEST_F(CraftVolumeMultiTest, AJoinerBehindOnDataPastTheReclaimGetsASnapshot) {
                 "pending_joiner={}",
                 caught_up, m.commit_lsn, (*vol)->craft_dev()->durable_state().sync_watermark, m.missing_slots,
                 m.catch_up_reclaimed_below, (*vol)->craft_dev()->pending_joiner());
-        EXPECT_TRUE(caught_up) << "member 3 is left behind on data, with no snapshot";
+        EXPECT_TRUE(caught_up) << "member 3 is left behind on data";
+        EXPECT_EQ(m.catch_up_reclaimed_below, -1) << "no slot it needed was reclaimed";
+    }
+    ASSERT_TRUE(sync());
+
+    // The client swaps member 3 in at J = k_hi + 1 and writes to the new set: member 3 is no longer receiving, so the
+    // leader releases the pin, and the donors reclaim past W.
+    constexpr int64_t k_next = k_hi + 2;
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        auto const swapped = homeblocks::detail::sync_get(homeblocks::swap_point(*vol, hdr, k_hi + 1));
+        ASSERT_TRUE(swapped) << swapped.error().message();
+        EXPECT_FALSE((*vol)->craft_dev()->pending_joiner()) << "member 3 holds every slot through the swap point";
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 1 || me() == 2) {
+        auto vol = hb()->get_volume(id);
+        auto const dev = (*vol)->craft_dev();
+        EXPECT_TRUE(wait_until([dev] { return dev->retain_pins().empty(); })) << "the pin is released";
+    }
+    ASSERT_TRUE(sync());
+    craft::client_hdr const committed_next{9 /* term */, k_hi + 1 /* commit_lsn */, k_hi + 1 /* all_committed_lsn */};
+    if (after) {
+        auto vol = hb()->get_volume(id);
+        auto const w = write_slot(*vol, committed_next, k_next, probe_page_of(k_next));
+        ASSERT_TRUE(w) << w.error().message();
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 1 || me() == 2) {
+        auto vol = hb()->get_volume(id);
+        auto const dev = (*vol)->craft_dev();
+        // Past W at least: the slots that reused a page (k % 250) wait for their superseded blocks to be freed, which
+        // takes a persist and another write.
+        EXPECT_TRUE(wait_until([dev] { return dev->reclaimed_upto() > k_w; }))
+            << "the donors reclaim past W once the joiner is swapped in";
+        LOGINFO("C2: member {} reclaimed through {} (pin released)", me(), dev->reclaimed_upto());
     }
     ASSERT_TRUE(sync());
 
