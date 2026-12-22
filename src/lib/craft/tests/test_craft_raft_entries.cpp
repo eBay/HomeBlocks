@@ -819,7 +819,8 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithUnrequestedLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size}, JournalSlot{.lsn = 2, .is_empty = true},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size},
+        JournalSlot{.lsn = 2, .is_empty = true},
         JournalSlot{.lsn = 99, .is_empty = true}, // never requested -- only 1 and 2 were
     };
 
@@ -5330,6 +5331,84 @@ TEST_F(CraftRaftEntriesTest, TheLeaderCompactsItsLogPastAMemberTheCapLeftBehind)
     dev_->set_raft_proposer(nullptr);
 }
 
+namespace {
+std::vector< QuorumLsnResponse > waiting_for_a_snapshot(std::vector< uint32_t > const& members) {
+    std::vector< QuorumLsnResponse > polled;
+    for (auto const m : members)
+        polled.push_back(QuorumLsnResponse{.member = test_member_id(m), .reply = {.snapshot_receiving = true}});
+    return polled;
+}
+} // namespace
+
+// C2: a member that asked for a snapshot (its catch-up found slots no journal holds) denies appends, so it stays behind
+// the leader's log. Once a poll confirms it waits for one, the leader claims a snapshot for it, which must be above its
+// index. A member that keeps up isn't one, though it reports waiting (a move's joiner short of the client's swap
+// point), nor one merely slow, nor one behind the log's compaction (nuraft sends it a snapshot on its own).
+TEST_F(CraftRaftEntriesTest, TheLeaderTakesASnapshotForAMemberThatWaitsForOne) {
+    RetentionSettings const settings{/*slots=*/0, /*interval_s=*/0};
+    MockCraftRaftProposer proposer;
+    proposer.last_log = 30;
+    dev_->set_raft_proposer(&proposer);
+    proposer.positions = {replied_at(1, 30), replied_at(2, 25)};
+
+    EXPECT_FALSE(dev_->claim_snapshot_request().has_value()) << "not polled yet";
+    dev_->note_snapshot_receiving(waiting_for_a_snapshot({1}), std::chrono::steady_clock::now());
+    EXPECT_FALSE(dev_->claim_snapshot_request().has_value()) << "member 2 is merely slow; member 1 keeps up";
+
+    dev_->note_snapshot_receiving(waiting_for_a_snapshot({1, 2}), std::chrono::steady_clock::now());
+    EXPECT_EQ(dev_->claim_snapshot_request(), 25);
+    EXPECT_FALSE(dev_->claim_snapshot_request().has_value()) << "one claim at a time";
+
+    // None taken above 25: claimed again, once a new poll says it still waits.
+    dev_->snapshot_request_done(/*done=*/false);
+    EXPECT_FALSE(dev_->claim_snapshot_request().has_value()) << "confirmed again first";
+    dev_->note_snapshot_receiving(waiting_for_a_snapshot({2}), std::chrono::steady_clock::now());
+    EXPECT_EQ(dev_->claim_snapshot_request(), 25);
+    dev_->snapshot_request_done(/*done=*/true);
+
+    // Behind the log's compaction: nuraft sends it one.
+    dev_->log_compaction_done(/*through=*/25, /*done=*/true);
+    dev_->note_snapshot_receiving(waiting_for_a_snapshot({2}), std::chrono::steady_clock::now());
+    EXPECT_FALSE(dev_->claim_snapshot_request().has_value());
+
+    proposer.leader = false;
+    proposer.positions = {replied_at(1, 30), replied_at(2, 27)};
+    dev_->note_snapshot_receiving(waiting_for_a_snapshot({2}), std::chrono::steady_clock::now());
+    EXPECT_FALSE(dev_->claim_snapshot_request().has_value()) << "off the leader";
+    dev_->set_raft_proposer(nullptr);
+}
+
+// The member must stay behind for craft_log_compaction_interval_s, at one index, and be confirmed by a poll since: and
+// a claim comes at most once an interval.
+TEST_F(CraftRaftEntriesTest, ASnapshotForAMemberThatWaitsIsTakenAtMostOnceAnInterval) {
+    RetentionSettings const settings{/*slots=*/0, /*interval_s=*/10};
+    MockCraftRaftProposer proposer;
+    proposer.last_log = 30;
+    dev_->set_raft_proposer(&proposer);
+    proposer.positions = {replied_at(1, 30), replied_at(2, 25)};
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const at = [t0](int s) { return t0 + std::chrono::seconds{s}; };
+
+    EXPECT_FALSE(dev_->claim_snapshot_request(at(0)).has_value());
+    dev_->note_snapshot_receiving(waiting_for_a_snapshot({2}), at(5));
+    EXPECT_FALSE(dev_->claim_snapshot_request(at(5)).has_value()) << "behind for 5 s only";
+    EXPECT_EQ(dev_->claim_snapshot_request(at(11)), 25);
+    dev_->snapshot_request_done(/*done=*/false, at(11));
+    dev_->note_snapshot_receiving(waiting_for_a_snapshot({2}), at(15));
+    EXPECT_FALSE(dev_->claim_snapshot_request(at(15)).has_value()) << "an interval after the last";
+    EXPECT_EQ(dev_->claim_snapshot_request(at(21)), 25);
+    dev_->snapshot_request_done(/*done=*/true, at(21));
+
+    // It moved: behind again from then on.
+    proposer.positions = {replied_at(1, 30), replied_at(2, 27)};
+    EXPECT_FALSE(dev_->claim_snapshot_request(at(31)).has_value());
+    dev_->note_snapshot_receiving(waiting_for_a_snapshot({2}), at(31));
+    EXPECT_FALSE(dev_->claim_snapshot_request(at(35)).has_value()) << "at 27 for 4 s only";
+    EXPECT_EQ(dev_->claim_snapshot_request(at(41)), 27);
+    dev_->snapshot_request_done(/*done=*/true, at(41));
+    dev_->set_raft_proposer(nullptr);
+}
+
 // The client's commits move the durable frontier too, checkpointed past the newest Sync, and its keep_alives prompt no
 // new one. Past all_committed_lsn the reclaim stops at the newest Sync all the same: that Sync stays the one a member
 // must have, so a member without it is still compacted past once writes stop. A newer Sync lets the reclaim go on.
@@ -6782,6 +6861,54 @@ TEST_F(CraftRaftEntriesTest, CatchUpLeavesReclaimedSlotsForBaseline) {
     EXPECT_TRUE(dev_->is_missing(4));
     EXPECT_FALSE(dev_->is_missing(5));
     EXPECT_FALSE(dev_->is_missing(6));
+}
+
+// C2: a catch-up left with slots no journal holds any more asks the leader for a snapshot, since this member's log may
+// be current and nuraft sends it none on its own. Its poll replies then say it waits for one. Asked once: a later
+// catch-up that strands again finds it waiting already.
+TEST_F(CraftRaftEntriesTest, ACatchUpStrandedPastTheReclaimAsksForASnapshot) {
+    dev_->set_peer_fetcher(&fetcher_);
+    MockCraftRaftProposer proposer;
+    proposer.leader = false;
+    dev_->set_raft_proposer(&proposer);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    auto const receiving = [this] {
+        auto const r = homeblocks::detail::sync_get(dev_->get_rs_commit_lsn(dev_->term(), /*is_login=*/false));
+        EXPECT_TRUE(r) << r.error().message();
+        return r && r->snapshot_receiving;
+    };
+    EXPECT_FALSE(receiving());
+
+    fetcher_.range_script = {FetchRangeResult{.slots = {}, .next = -1, .reclaimed_below = 5},
+                             FetchRangeResult{.slots = {zero_slot(5), zero_slot(6)}, .next = -1}};
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/6, /*client_token=*/0).has_value());
+    EXPECT_TRUE(dev_->is_missing(3));
+    EXPECT_TRUE(dev_->is_missing(4));
+    EXPECT_EQ(proposer.snapshot_requests, 1) << "slots 3 and 4 are in no journal: only a snapshot brings them";
+    EXPECT_TRUE(receiving());
+
+    // A new Sync's catch-up strands at the same slots.
+    fetcher_.range_script = {FetchRangeResult{.slots = {}, .next = -1, .reclaimed_below = 5},
+                             FetchRangeResult{.slots = {zero_slot(7)}, .next = -1}};
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/7, /*client_token=*/0).has_value());
+    EXPECT_FALSE(dev_->is_missing(7));
+    EXPECT_TRUE(dev_->is_missing(3));
+    EXPECT_EQ(proposer.snapshot_requests, 1) << "it waits for one already";
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A catch-up that fills every slot asks for nothing.
+TEST_F(CraftRaftEntriesTest, ACatchUpThatFillsEverySlotAsksForNoSnapshot) {
+    dev_->set_peer_fetcher(&fetcher_);
+    MockCraftRaftProposer proposer;
+    proposer.leader = false;
+    dev_->set_raft_proposer(&proposer);
+    dev_->seed_lsns(/*last_append=*/2, {});
+    fetcher_.range_script = {FetchRangeResult{.slots = {zero_slot(3), zero_slot(4)}, .next = -1}};
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/4, /*client_token=*/0).has_value());
+    EXPECT_FALSE(dev_->is_missing(3));
+    EXPECT_EQ(proposer.snapshot_requests, 0);
+    dev_->set_raft_proposer(nullptr);
 }
 
 // A responder's floor below every slot still missing strands nothing: the slots under it were filled while the

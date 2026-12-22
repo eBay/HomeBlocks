@@ -93,6 +93,16 @@ public:
     }
     int64_t last_log{-1}; // last_log_index()
     int64_t last_log_index() const override { return last_log; }
+    // request_snapshot(), as HomeStore's: refused on the leader; else it sets receiving_snapshot().
+    int snapshot_requests{0};
+    bool receiving{false};
+    bool request_snapshot() override {
+        ++snapshot_requests;
+        if (leader) return false;
+        receiving = true;
+        return true;
+    }
+    bool receiving_snapshot() const override { return receiving; }
 
     std::optional< std::chrono::steady_clock::time_point > last_deadline; // the deadline the last proposal was given
     bool throw_on_propose{false}; // a proposal that throws, as an allocation failure would

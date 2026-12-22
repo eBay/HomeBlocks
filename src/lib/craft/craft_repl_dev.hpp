@@ -128,7 +128,9 @@ struct RsCommitLsnReply {
     // The member is still finishing a snapshot transfer, so the transfer's pins hold for it (listener.cpp,
     // run_pin_round()): a move's joiner until it reaches the client's swap point (pending_joiner()). Until then the
     // client's all_committed_lsn counts only the members it writes to, so the other members would reclaim slots the
-    // joiner hasn't fetched yet. On the wire as poll_reply::snapshot_receiving; false from a member that predates it.
+    // joiner hasn't fetched yet. Or it waits for a snapshot (CraftRaftProposer::receiving_snapshot()): one it asked for
+    // because its catch-up found slots no journal holds any more, which the leader then takes for it
+    // (claim_snapshot_request()). On the wire as poll_reply::snapshot_receiving; false from a member that predates it.
     bool snapshot_receiving{false};
 };
 
@@ -342,6 +344,13 @@ public:
     // This member's last RAFT log index, -1 if unknown or off the leader. Read at an election: a member that hasn't
     // accepted an append from this leader since has no entry past it that matches this member's log.
     virtual int64_t last_log_index() const { return -1; }
+    // Asks the leader for a snapshot though this member's log is current (HomeStore's request_snapshot()): it denies
+    // appends from then on, until one is installed. For a member whose data fell behind its log (C2). False on the
+    // leader, or where unsupported.
+    virtual bool request_snapshot() { return false; }
+    // Whether this member waits for a snapshot: it asked for one, or one is being sent to it (HomeStore's
+    // is_receiving_snapshot(), persisted across a restart until one is installed).
+    virtual bool receiving_snapshot() const { return false; }
     // Proposes a key-only RAFT entry (no data payload). Completes with the entry's outcome once it has committed and
     // applied on this member, or with an error if replication fails. `deadline`, if given, bounds the wait as
     // craft_raft_propose_timeout_ms does (the earlier of the two wins): a login's proposals end with its deadline.
@@ -1207,6 +1216,29 @@ public:
                              std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     // Ends a claim HomeStore wasn't asked to compact for (shutting down, no thread): claimed again after the interval.
     void drop_log_compaction(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    // A snapshot for a member that asked for one (C2): its catch-up found slots no journal holds any more, so it asked
+    // HomeStore for a snapshot (request_snapshot()), and denies appends until one is installed. nuraft sends it the
+    // leader's last snapshot, but only one that covers its log, and the member installs only one above its commit: the
+    // leader takes one at its last commit for it. HomeBlocks claims every second, as for claim_log_compaction(), and
+    // takes it with HomeStore's trigger_snapshot_creation(-1), which compacts nothing.
+    //
+    // The member is found by its RAFT index: one of this leadership (as claim_log_compaction() takes it) that stayed
+    // behind this member's log for craft_log_compaction_interval_s, and isn't behind the log's compaction (nuraft sends
+    // that one a snapshot on its own). A poll then confirms it waits for a snapshot (snapshot_receiving): a member
+    // merely slow doesn't. A move's joiner reports it too, until the client's swap point, but takes appends meanwhile.
+    // Returns that member's RAFT index, which the snapshot must be above; nullopt if none, while a claim (this one or a
+    // compaction's) runs, or less than the interval after the last. Ended with snapshot_request_done(), or
+    // drop_snapshot_request() if HomeStore isn't asked.
+    std::optional< int64_t >
+    claim_snapshot_request(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    // `done`: a snapshot above the member's index was taken. Either way, a member still waiting is confirmed by a new
+    // poll, and claimed for again after the interval.
+    void snapshot_request_done(bool done, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    void drop_snapshot_request(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    // Records which members a poll started at `polled_at` (claim_snapshot_request()'s clock) found waiting for a
+    // snapshot. Public for tests; claim_snapshot_request() polls through the peer fetcher.
+    void note_snapshot_receiving(std::vector< QuorumLsnResponse > const& polled,
+                                 std::chrono::steady_clock::time_point polled_at);
     // Whether the RAFT log may be compacted past `raft_idx`, by a compaction that ran or the one a claim runs: a
     // snapshot at that index would be installed and then find no entry after it in this member's log, so the listener
     // serves none (read_snapshot_obj()). A claim keeps the log for a snapshot pinned before it; one pinned after it
@@ -2606,6 +2638,26 @@ private:
     std::optional< int64_t > claim_joiner_trim(CraftRaftProposer& proposer, std::chrono::steady_clock::time_point now);
     // Whether `p`'s index is of this leadership (claim_log_compaction() explains why), `led_for` after led_since_:
     // the member replied since and, if the election recorded its index, the index moved since. Under state_mu_.
+    // ── snapshots members asked for (claim_snapshot_request()), all guarded by state_mu_ ──
+    struct StalledPeer {
+        int64_t idx{-1};
+        std::chrono::steady_clock::time_point since{};
+    };
+    // Each member behind this member's log at an index of this leadership, with the index and since when it stayed.
+    std::map< craft::peer_id_t, StalledPeer > stalled_peers_;
+    // The members the last poll found waiting for a snapshot, and when (claim_snapshot_request()'s clock) it started;
+    // {} if none since this leadership, or since the last claim ended.
+    std::set< craft::peer_id_t > snapshot_receiving_peers_;
+    std::chrono::steady_clock::time_point receiving_polled_at_{};
+    bool receiving_poll_running_{false};
+    std::optional< int64_t > snapshot_request_claimed_; // the member's RAFT index; nullopt if no claim runs
+    std::chrono::steady_clock::time_point next_snapshot_request_{};
+    void note_snapshot_receiving_locked(std::vector< QuorumLsnResponse > const& polled,
+                                        std::chrono::steady_clock::time_point polled_at);
+    async_status poll_snapshot_receiving(uint64_t term, std::chrono::steady_clock::time_point at);
+    // A catch-up that gave up on slots no journal holds any more asks the leader for a snapshot (request_snapshot()).
+    void ask_for_snapshot(int64_t reclaimed_below);
+
     bool peer_index_current_locked(CraftRaftProposer::PeerLogPosition const& p,
                                    std::chrono::microseconds led_for) const {
         auto const at_election = elected_peer_idx_.find(p.id);

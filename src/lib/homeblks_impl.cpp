@@ -839,21 +839,31 @@ void HomeBlocksImpl::compact_craft_logs() {
         if (!dev || !rd) { continue; }
         // Taken before the claim, which a sweep running meanwhile (a late timer) mustn't make too.
         if (craft_log_compacting_.exchange(true, std::memory_order_acq_rel)) { return; }
+        // A compaction, or else a snapshot a member asked for (C2): taken the same way, compacting nothing (-1). It
+        // must be above that member's index (`above`): the member installs only one above its commit.
         auto const through = dev->claim_log_compaction();
-        if (!through) {
+        auto const above = through ? std::nullopt : dev->claim_snapshot_request();
+        if (!through && !above) {
             craft_log_compacting_.store(false, std::memory_order_release);
             continue;
         }
+        auto const drop = [&dev, &through] {
+            if (through) {
+                dev->drop_log_compaction();
+            } else {
+                dev->drop_snapshot_request();
+            }
+        };
         // ponytail: the check below and the thread's calls into the group aren't atomic (docs/craft/api.md,
         // Limitations).
         auto hold = hold_off_shutdown();
         if (!hold || is_going_away(*rd)) {
-            dev->drop_log_compaction();
+            drop();
             craft_log_compacting_.store(false, std::memory_order_release);
             continue;
         }
         try {
-            std::thread{[this, hold = std::move(hold), dev, rd, through = *through, id = vol->id()] {
+            std::thread{[this, hold = std::move(hold), dev, rd, through, above, id = vol->id()] {
                 // It reports nothing: the listener records the snapshot it takes on this thread, at the last commit,
                 // only if it can serve it (CraftGroupListener::create_snapshot()). Without one, the claim comes again
                 // an interval later. The log counts as compacted through `through` either way (log_compaction_done()).
@@ -862,27 +872,34 @@ void HomeBlocksImpl::compact_craft_logs() {
                 manual_craft_snapshot snap;
                 t_manual_craft_snapshot = &snap;
                 try {
-                    rd->trigger_snapshot_creation(through, false /* wait_for_commit */);
+                    rd->trigger_snapshot_creation(through.value_or(-1), false /* wait_for_commit */);
                 } catch (std::exception const& e) {
-                    LOGE("vol={}: compacting the RAFT log through {} threw: {}", boost::uuids::to_string(id), through,
+                    LOGE("vol={}: {} threw: {}", boost::uuids::to_string(id),
+                         through ? fmt::format("compacting the RAFT log through {}", *through)
+                                 : fmt::format("taking a snapshot above RAFT index {}", *above),
                          e.what());
                     snap.taken = -1; // a snapshot taken before the throw says nothing of the compaction after it
                 }
                 t_manual_craft_snapshot = nullptr;
-                bool const done = snap.taken >= through;
+                bool const done = through ? snap.taken >= *through : snap.taken > *above;
                 if (done) {
-                    COUNTER_INCREMENT(metrics_, craft_log_compactions, 1);
-                } else {
+                    if (through) COUNTER_INCREMENT(metrics_, craft_log_compactions, 1);
+                } else if (through) {
                     LOGW("vol={}: compacting the RAFT log through {} took no snapshot to serve (one at the last commit "
                          "already, one being taken, or committing went on): tried again later",
-                         boost::uuids::to_string(id), through);
+                         boost::uuids::to_string(id), *through);
+                } else {
+                    LOGW("vol={}: no snapshot above RAFT index {} taken for the member that waits for one (nothing "
+                         "committed past it yet, one being taken, or committing went on): tried again later",
+                         boost::uuids::to_string(id), *above);
                 }
                 // No new snapshot asked: HomeStore takes none at an index that has one, and compacts only after one it
                 // takes. An idle partition's commit wouldn't move, and a move waiting for this compaction would wait
                 // for good: an entry that changes nothing (the release of a pin no member holds) gives the next try
                 // a new index. Not waited on, as the listener's releases aren't: without a quorum it may never commit,
-                // and this compaction holds every volume's.
-                if (!done && !snap.attempted) {
+                // and this compaction holds every volume's. A member waiting for a snapshot needs one past its own
+                // index, which may be the last commit: a new entry is proposed for it whenever none was taken.
+                if (!done && (above || !snap.attempted)) {
                     detail::detach([](shared< CraftReplDev > dev, volume_id_t id) -> sisl::async::task< void > {
                         if (auto r = co_await dev->propose_release_retain(0, 0); !r) {
                             LOGW("vol={}: proposing an entry for the next compaction's snapshot failed: {}",
@@ -890,14 +907,21 @@ void HomeBlocksImpl::compact_craft_logs() {
                         }
                     }(dev, id));
                 }
-                dev->log_compaction_done(through, done);
+                if (through) {
+                    dev->log_compaction_done(*through, done);
+                } else {
+                    dev->snapshot_request_done(done);
+                }
                 craft_log_compacting_.store(false, std::memory_order_release); // before the hold ends: `this` lives
             }}.detach();
             craft_compaction_next_.store(at + 1, std::memory_order_relaxed);
             return; // one at a time
         } catch (std::exception const& e) {
-            LOGE("vol={}: no thread to compact the RAFT log through {}: {}", vol->id_str(), *through, e.what());
-            dev->drop_log_compaction();
+            LOGE("vol={}: no thread to take a snapshot ({}): {}", vol->id_str(),
+                 through ? fmt::format("compacting the RAFT log through {}", *through)
+                         : fmt::format("above RAFT index {}", *above),
+                 e.what());
+            drop();
             craft_log_compacting_.store(false, std::memory_order_release);
         }
     }

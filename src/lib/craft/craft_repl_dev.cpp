@@ -874,6 +874,8 @@ public:
     int64_t last_log_index() const override {
         return is_leader() ? static_cast< int64_t >(rd_->get_last_append_lsn()) : -1;
     }
+    bool request_snapshot() override { return !is_going_away(*rd_) && rd_->request_snapshot(); }
+    bool receiving_snapshot() const override { return !is_going_away(*rd_) && rd_->is_receiving_snapshot(); }
 
     // The entry carries a request id, under which the group's listener finds ctx when the entry commits here and
     // completes it with the apply's outcome. A leader without quorum would wait out the outage: expire_overdue()
@@ -976,6 +978,8 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
     }
     RsCommitLsnReply reply;
     bool raised = false;
+    // Into HomeStore: outside the lock.
+    bool const receiving = raft_proposer_ != nullptr && raft_proposer_->receiving_snapshot();
     {
         std::lock_guard lk{state_mu_};
         // A pending joiner's last_append_lsn says nothing of the slots below the client's swap to it: counted toward a
@@ -1022,12 +1026,13 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
         // The term counts a login committed but not yet applied: a leader that hasn't learned of that commit mustn't
         // pass a poll at the replaced session's term.
         // client_quiet_ms: a leader whose lease calls the client quiet asks before it ends the session
-        // (lease_logout()). snapshot_receiving: a joiner short of the client's swap point keeps its transfer's pins.
+        // (lease_logout()). snapshot_receiving: a joiner short of the client's swap point keeps its transfer's pins,
+        // and a member waiting for a snapshot gets one (claim_snapshot_request()).
         reply = {.lsns = {state_.commit_lsn, state_.last_append_lsn},
                  .term = std::max(state_.term, login_fence_term_),
                  .fence_term = fence_term_,
                  .client_quiet_ms = client_quiet_ms(),
-                 .snapshot_receiving = pending_joiner_locked()};
+                 .snapshot_receiving = receiving || pending_joiner_locked()};
     }
     // Durable before the reply: a restart must not lift the fence (resync.md §4.6, I8). The fence holds in memory
     // meanwhile; a persist that fails answers nothing, so this member doesn't count toward the login's quorum. A
@@ -1836,6 +1841,10 @@ void CraftReplDev::on_become_leader() {
         trim_for_.reset();
         trimmed_for_.reset();
         ++leadership_gen_;
+        // Positions and polls of an earlier leadership say nothing of this one's.
+        stalled_peers_.clear();
+        snapshot_receiving_peers_.clear();
+        receiving_polled_at_ = {};
     }
     try_unfinished_login_cleanup();
 }
@@ -6482,6 +6491,111 @@ void CraftReplDev::drop_log_compaction(std::chrono::steady_clock::time_point now
     next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
 }
 
+std::optional< int64_t > CraftReplDev::claim_snapshot_request(std::chrono::steady_clock::time_point now) {
+    auto const started = std::chrono::steady_clock::now(); // `now` may be a test's
+    auto* const proposer = raft_proposer_;
+    if (!proposer || !proposer->is_leader() || !proposer->is_ready_for_traffic()) return std::nullopt;
+    if (faulted_.load(std::memory_order_acquire) || recovering_.load(std::memory_order_acquire)) return std::nullopt;
+    auto const interval = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+    // Into HomeStore: outside the lock, as claim_log_compaction() reads them.
+    auto const log_idx = proposer->last_log_index();
+    auto const positions = proposer->peer_log_positions();
+    auto const read = now + (std::chrono::steady_clock::now() - started);
+    std::optional< int64_t > claimed;
+    std::optional< uint64_t > poll_term;
+    {
+        std::lock_guard lk{state_mu_};
+        if (snapshot_request_claimed_ || log_compaction_claimed_ >= 0 || log_idx < 0) return std::nullopt;
+        if (led_since_ == std::chrono::steady_clock::time_point{}) {
+            led_since_ = now;
+            elected_log_idx_ = log_idx;
+        }
+        auto const led_for = std::chrono::duration_cast< std::chrono::microseconds >(read - led_since_);
+        std::erase_if(stalled_peers_, [&positions](auto const& e) {
+            return std::ranges::none_of(positions, [&e](auto const& p) { return p.id == e.first; });
+        });
+        std::optional< CraftRaftProposer::PeerLogPosition > pick;
+        bool unconfirmed = false;
+        for (auto const& p : positions) {
+            // Behind this member's log at an index of this leadership, and not behind its compaction.
+            if (!peer_index_current_locked(p, led_for) || p.idx >= log_idx || p.idx <= log_compacted_through_) {
+                stalled_peers_.erase(p.id);
+                continue;
+            }
+            auto& stalled = stalled_peers_.try_emplace(p.id, StalledPeer{.idx = p.idx, .since = now}).first->second;
+            if (stalled.idx != p.idx) stalled = StalledPeer{.idx = p.idx, .since = now}; // it moved: not stalled
+            if (now - stalled.since < interval) continue;
+            // Confirmed only by a poll started since it stalled, and polled again an interval after one that found it
+            // not waiting.
+            if (receiving_polled_at_ == std::chrono::steady_clock::time_point{} ||
+                receiving_polled_at_ < stalled.since ||
+                (!snapshot_receiving_peers_.contains(p.id) && now - receiving_polled_at_ >= interval)) {
+                unconfirmed = true;
+                continue;
+            }
+            if (!snapshot_receiving_peers_.contains(p.id)) continue; // merely slow
+            if (!pick || p.idx < pick->idx) pick = p;
+        }
+        if (pick && now >= next_snapshot_request_) {
+            snapshot_request_claimed_ = pick->idx;
+            claimed = pick->idx;
+            LOGW("member {} waits for a snapshot at RAFT index {} (this member's log ends at {}): taking one at the "
+                 "last commit for it",
+                 boost::uuids::to_string(pick->id), pick->idx, log_idx);
+        } else if (unconfirmed && !receiving_poll_running_ && peer_fetcher_ != nullptr) {
+            receiving_poll_running_ = true;
+            poll_term = state_.term;
+        }
+    }
+    if (poll_term) detail::detach(poll_snapshot_receiving(*poll_term, now));
+    return claimed;
+}
+
+async_status CraftReplDev::poll_snapshot_receiving(uint64_t term, std::chrono::steady_clock::time_point at) {
+    auto self = shared_from_this(); // detached: holds the device across the poll
+    auto const polled = co_await peer_fetcher_->poll_every_member_lsns(term, peer_fetch_timeout_ms_);
+    std::lock_guard lk{state_mu_};
+    receiving_poll_running_ = false;
+    if (!polled) {
+        LOGW("polling for members that wait for a snapshot failed: {}", polled.error().message());
+        co_return std::unexpected(polled.error());
+    }
+    note_snapshot_receiving_locked(*polled, at);
+    co_return ok();
+}
+
+void CraftReplDev::note_snapshot_receiving(std::vector< QuorumLsnResponse > const& polled,
+                                           std::chrono::steady_clock::time_point polled_at) {
+    std::lock_guard lk{state_mu_};
+    note_snapshot_receiving_locked(polled, polled_at);
+}
+
+void CraftReplDev::note_snapshot_receiving_locked(std::vector< QuorumLsnResponse > const& polled,
+                                                  std::chrono::steady_clock::time_point polled_at) {
+    snapshot_receiving_peers_.clear();
+    for (auto const& p : polled)
+        if (p.reply.snapshot_receiving) snapshot_receiving_peers_.insert(p.member);
+    receiving_polled_at_ = polled_at;
+}
+
+void CraftReplDev::snapshot_request_done(bool done, std::chrono::steady_clock::time_point now) {
+    std::lock_guard lk{state_mu_};
+    if (done && snapshot_request_claimed_) {
+        LOGI("took a snapshot above RAFT index {} for the member that waits for one", *snapshot_request_claimed_);
+    }
+    snapshot_request_claimed_.reset();
+    next_snapshot_request_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+    // A member still waiting an interval from now is confirmed again: it may have installed this one by then.
+    snapshot_receiving_peers_.clear();
+    receiving_polled_at_ = {};
+}
+
+void CraftReplDev::drop_snapshot_request(std::chrono::steady_clock::time_point now) {
+    std::lock_guard lk{state_mu_};
+    snapshot_request_claimed_.reset();
+    next_snapshot_request_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+}
+
 bool CraftReplDev::log_compacted_past(int64_t raft_idx) const {
     std::lock_guard lk{state_mu_};
     return std::max(log_compaction_ran_through_, log_compaction_claimed_) > raft_idx;
@@ -7052,6 +7166,8 @@ async_status CraftReplDev::run_catch_up() {
     std::optional< int64_t > advanced;
     // The commit_lsn the last rerun of the final advance started from (see `rerun` below).
     std::optional< int64_t > rerun_from;
+    // Set when the runner ends with slots no journal holds any more: it then asks for a snapshot (ask_for_snapshot()).
+    int64_t ask_snapshot_below = -1;
     // Best effort, like the apply's: an exception from the index faults the partition, as one escaping an apply does.
     // Anything thrown is caught, not only std::exception, because one escaping here would end this detached runner
     // with catch_up_running_ still set: no runner would start again, and stop() would wait for it forever.
@@ -7109,10 +7225,13 @@ async_status CraftReplDev::run_catch_up() {
             // Ended under the lock once nothing is left to fetch and commit_lsn has followed, so a Sync raising the
             // target right now is either seen here or starts a runner of its own after this one.
             if (stop || (done && !rerun)) {
-                if (!stop && below_floor)
+                if (!stop && below_floor) {
                     LOGW("catch-up: slots below {} are past the responder's retention -- left missing for baseline "
                          "recovery",
                          catch_up_reclaimed_below_);
+                    // A snapshot install running brings the slots itself.
+                    if (!installing_.load(std::memory_order_acquire)) ask_snapshot_below = catch_up_reclaimed_below_;
+                }
                 if (!stop && !ranges.empty())
                     LOGW("catch-up: missing slot(s) <= {} but no peer_fetcher_ wired -- leaving as missing", target);
                 catch_up_running_ = false;
@@ -7180,7 +7299,28 @@ async_status CraftReplDev::run_catch_up() {
         break;
     }
     if (idle) idle->complete(true); // outside the lock: resumes stop()
+    if (ask_snapshot_below >= 0) ask_for_snapshot(ask_snapshot_below);
     co_return ok();
+}
+
+// C2: the slots are in no journal, and only a snapshot brings them back. This member's log may be current, so nuraft
+// sends it none on its own: it asks, and denies appends until one is installed (HomeStore's request_snapshot()). Its
+// poll replies then say it waits for one (snapshot_receiving), and the leader takes one for it
+// (claim_snapshot_request()). The request is persisted, and nuraft clears it once a snapshot is installed.
+void CraftReplDev::ask_for_snapshot(int64_t reclaimed_below) {
+    // Into HomeStore: outside every lock.
+    auto* const proposer = raft_proposer_;
+    if (proposer == nullptr) return;
+    if (proposer->receiving_snapshot()) return; // asked already, or one is on its way
+    if (proposer->request_snapshot()) {
+        LOGW("catch-up: slots below {} are in no journal any more -- asked the leader for a snapshot; appends are "
+             "denied until it is installed",
+             reclaimed_below);
+    } else {
+        LOGW("catch-up: slots below {} are in no journal any more, and no snapshot can be asked for here (this member "
+             "leads, or the group is going away)",
+             reclaimed_below);
+    }
 }
 
 async_result< size_t > CraftReplDev::catch_up_pass(std::vector< LsnRange > ranges) {

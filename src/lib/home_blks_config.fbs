@@ -112,17 +112,20 @@ table HomeBlksSettings{
     // that input is relaxed: a member never reclaims past its own durable commit, a RetainFrom pin, or a block still
     // held. A local decision, which can't tell a silent member from a slow one: set it well above the expected catch-up
     // lag. A member it passes stays behind until a partition move replaces it, unless the leader compacts its RAFT log
-    // past it (craft_log_compaction_enabled). Even then, one back within craft_log_compaction_interval_s is sent the
-    // Syncs it lacks, then can't fetch the slots its peers reclaimed, and nothing sends it a snapshot (C2): not to be
-    // enabled before the explicit trigger of resync.md 4.9 lands. 0 = no cap.
+    // past it (craft_log_compaction_enabled). One back within craft_log_compaction_interval_s is sent the Syncs it
+    // lacks, then can't fetch the slots its peers reclaimed: it asks the leader for a snapshot, which the leader takes
+    // for it (C2, since 6.0.65; needs craft_log_compaction_enabled and every member at 6.0.65 or later). 0 = no cap.
     craft_journal_retention_slots: uint64 = 0;
     // With the cap, craft_snapshot_enabled and craft_log_compaction_enabled on, a leader compacts its RAFT log past a
     // member the cap left behind, so nuraft sends that member a snapshot: at most once per this many seconds, and only
-    // for a member still without a SyncRSCommitLSN that committed at least this long ago.
+    // for a member still without a SyncRSCommitLSN that committed at least this long ago. The same bounds a snapshot a
+    // member asked for (C2): taken at most once per this many seconds, for a member that stayed behind the leader's
+    // log this long.
     craft_log_compaction_interval_s: uint32 = 60;
     // Whether a leader runs that compaction, and the one a partition move asks for before it adds a member, through
     // the newest Sync, so that the member joining gets a snapshot rather than Syncs for slots no journal has. On by
-    // default since 6.0.56. Off, a move adds its member at once, and that member may never catch up.
+    // default since 6.0.56. Off, a move adds its member at once, and that member may never catch up; nor does a member
+    // that asked for a snapshot get one.
     // test_craft_volume_multi runs it end to end: a member silenced past the cap, then sent a snapshot
     // (AMemberSilencedPastTheRetentionCapCatchesUpThroughASnapshot).
     craft_log_compaction_enabled: bool = true;
