@@ -822,8 +822,7 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithUnrequestedLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size},
-        JournalSlot{.lsn = 2, .is_empty = true},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size}, JournalSlot{.lsn = 2, .is_empty = true},
         JournalSlot{.lsn = 99, .is_empty = true}, // never requested -- only 1 and 2 were
     };
 
@@ -3131,7 +3130,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
     constexpr size_t k_v8_header = k_v7_header + sizeof(int64_t);  // where superseded blocks started being held
     constexpr size_t k_v9_header = k_v8_header + sizeof(uint32_t); // the held blocks' count
     constexpr size_t k_v10_header = k_v9_header + sizeof(uint8_t) + sizeof(int64_t); // the joiner and its first target
-    constexpr size_t k_v11_header = k_v10_header + sizeof(uint32_t);                 // the joining members' count
+    constexpr size_t k_v11_header = k_v10_header + sizeof(uint32_t);                 // the install's releases' count
     // An older image: the header cut after `header` bytes (its trailing fields gone), that version.
     auto const older = [&cur](size_t header, uint32_t version) {
         std::vector< uint8_t > img(cur.begin(), cur.begin() + header);
@@ -3153,7 +3152,7 @@ TEST(CraftDurableStateCodec, CarriesTheFenceLogoutAndInstallAndDecodesOlderImage
         EXPECT_FALSE(decode_durable_state(bad.data(), bad.size()));
     }
 
-    auto const v10 = older(k_v10_header, 10); // no move noted
+    auto const v10 = older(k_v10_header, 10); // no install's releases
     auto const d10 = decode_durable_state(v10.data(), v10.size());
     ASSERT_TRUE(d10);
     EXPECT_EQ(*d10, s);
@@ -3262,21 +3261,26 @@ TEST(CraftDurableStateCodec, RetainPinsRoundTrip) {
     EXPECT_FALSE(decode_durable_state(bytes.data(), bytes.size() - 1).has_value()) << "a pin cut short";
 }
 
-// v11 carries the members a move is adding, at the image's end: each once.
-TEST(CraftDurableStateCodec, JoiningMembersRoundTrip) {
+// v11 carries the ReleaseRetains applied behind an install barrier, at the image's end: one per snapshot, each after
+// its snapshot in the log.
+TEST(CraftDurableStateCodec, InstallReleasesRoundTrip) {
     auto s = sample_state();
     s.retain_pins = {CraftRetainPin{.raft_idx = 40, .digest = 0xabcd, .w = 3, .entry = 41}};
-    s.joining = {boost::uuids::string_generator()("10010203-0405-0607-0809-0a0b0c0d0e0f"),
-                 boost::uuids::string_generator()("20010203-0405-0607-0809-0a0b0c0d0e0f")};
+    s.install_released = {CraftReleasedPin{.raft_idx = 30, .digest = 4, .at = 105},
+                          CraftReleasedPin{.raft_idx = 50, .digest = 6, .at = 110}};
     auto const bytes = encode_durable_state(s);
     auto const d = decode_durable_state(bytes.data(), bytes.size());
     ASSERT_TRUE(d.has_value());
     EXPECT_EQ(*d, s);
-    EXPECT_FALSE(decode_durable_state(bytes.data(), bytes.size() - 1).has_value()) << "a member cut short";
+    EXPECT_FALSE(decode_durable_state(bytes.data(), bytes.size() - 1).has_value()) << "a release cut short";
     auto twice = s;
-    twice.joining[1] = twice.joining[0];
+    twice.install_released[1] = twice.install_released[0];
     auto const dup = encode_durable_state(twice);
-    EXPECT_FALSE(decode_durable_state(dup.data(), dup.size()).has_value()) << "a member noted twice";
+    EXPECT_FALSE(decode_durable_state(dup.data(), dup.size()).has_value()) << "one snapshot released twice";
+    auto early = s;
+    early.install_released[0].at = 30;
+    auto const before = encode_durable_state(early);
+    EXPECT_FALSE(decode_durable_state(before.data(), before.size()).has_value()) << "released at its own snapshot";
 }
 
 TEST(CraftDurableStateCodec, RejectsMalformedImages) {
@@ -3830,6 +3834,9 @@ TEST_F(CraftRaftEntriesTest, AReleaseBehindTheInstallBarrierKeepsTheDonorsPinOut
     auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     dev_->release_retain(30 /* L */, 4 /* digest */, 105 /* at: after L, after the pin's RetainFrom */);
+    // In the image at once, so a restart or a retried completion leaves the pin out as well.
+    EXPECT_EQ(dev_->durable_state().install_released,
+              (std::vector< CraftReleasedPin >{{.raft_idx = 30, .digest = 4, .at = 105}}));
     craft_snapshot::snapshot_meta meta{
         .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
     std::vector< craft_snapshot::snapshot_pin > const donor{{.raft_idx = 30, .digest = 4, .w = 2, .entry = 40},
@@ -3838,16 +3845,19 @@ TEST_F(CraftRaftEntriesTest, AReleaseBehindTheInstallBarrierKeepsTheDonorsPinOut
     auto const pins = dev_->retain_pins();
     ASSERT_EQ(pins.size(), 1u) << "the released pin stays out";
     EXPECT_EQ(pins[0], (CraftRetainPin{.raft_idx = 50, .digest = 6, .w = 2, .entry = 60}));
+    EXPECT_TRUE(dev_->durable_state().install_released.empty()) << "dropped with the completion";
 }
 
-// A move's joiner, noted, is in the durable image, so a restart keeps holding its pin; forgotten, it's gone from it.
-TEST_F(CraftRaftEntriesTest, AJoiningMarkIsDurable) {
+// A move's joiner, noted, holds a pin round while it is outside the configuration; forgotten (the move ended, or
+// started none), it no longer does. A mark noted after the configuration was read stays.
+TEST_F(CraftRaftEntriesTest, AJoiningMarkHoldsUntilForgottenOrInTheConfiguration) {
     auto const joiner = boost::uuids::string_generator()("30010203-0405-0607-0809-0a0b0c0d0e0f");
+    auto const read = std::chrono::steady_clock::now();
     dev_->note_joining(joiner);
-    EXPECT_EQ(dev_->durable_state().joining, std::vector< boost::uuids::uuid >{joiner});
     EXPECT_EQ(dev_->joining_outside({}, std::chrono::steady_clock::now()), joiner) << "outside the configuration";
+    EXPECT_FALSE(dev_->joining_outside({joiner}, read)) << "in a configuration read before it was noted: kept";
+    EXPECT_EQ(dev_->joining_outside({}, std::chrono::steady_clock::now()), joiner) << "still noted";
     dev_->forget_joining(joiner);
-    EXPECT_TRUE(dev_->durable_state().joining.empty());
     EXPECT_FALSE(dev_->joining_outside({}, std::chrono::steady_clock::now()));
 }
 

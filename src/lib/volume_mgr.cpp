@@ -1995,7 +1995,9 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
             // The mark noted for the joiner goes with any answer that started no move: the caller may not resend, and
             // a mark left would hold every pin on this member for a member that isn't joining. A resend notes it again.
             auto const unnote = [&] {
-                if (auto const vol = get_volume(id)) (*vol)->forget_craft_joining(in);
+                if (auto const vol = get_volume(id)) {
+                    if (auto const dev = (*vol)->craft_dev_ref()) dev->forget_joining(in);
+                }
             };
             if (fresh && started.error() == homestore::ReplServiceError::QUORUM_NOT_MET) {
                 if (took_leadership) {
@@ -2010,9 +2012,9 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
             if (!co_await rollback_replace(id, task_id, out_info, in_info)) {
                 co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
             }
-            // Rolled back (or left to a resend that finds `out` a learner): `in` isn't joining until a resend adds it
-            // again, noting it again. A START that did commit is cleaned on every member
-            // (on_clean_replace_member_task).
+            // Rolled back, or its outcome unknown: the mark only covered the time before START commits. A START that
+            // did commit stays as HomeStore's task until it is cleaned, which holds the joiner's pin on its own
+            // (CraftGroupListener::task_joiner_outside()). A resend notes the mark again.
             unnote();
             co_return retry_later();
         }

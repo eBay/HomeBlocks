@@ -5406,8 +5406,8 @@ constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" littl
 // v8 adds hold_superseded_from: a v7 or older image decodes with it unknown (CraftDurableState::k_hold_unknown).
 // v9 adds the held blocks no record names, counted in the header and stored at the image's end; older images hold none.
 // v10 adds the joiner flag and its first target at the header's end; an older image is no joiner's.
-// v11 adds the members a move is adding (CraftReplDev::note_joining()), counted at the header's end and stored at the
-// image's end; an older image notes none.
+// v11 adds the ReleaseRetains applied behind an install barrier (CraftDurableState::install_released), counted at the
+// header's end and stored at the image's end; an older image holds none.
 constexpr uint32_t k_durable_version = 11;
 constexpr uint32_t k_durable_version_v10 = 10;
 constexpr uint32_t k_durable_version_v9 = 9;
@@ -5460,9 +5460,13 @@ struct DurableHeaderV10 : DurableHeaderV9 {
     int64_t first_target;
 };
 struct DurableHeader : DurableHeaderV10 {
-    uint32_t n_joining;
+    uint32_t n_released;
 };
-constexpr size_t k_uuid_bytes = 16; // a member's id in the image
+struct ReleasedRecord {
+    int64_t raft_idx;
+    uint32_t digest;
+    int64_t at;
+};
 struct HeldRecord {
     int64_t replacing;
     int64_t owner;
@@ -5544,12 +5548,12 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.n_held = static_cast< uint32_t >(s.held_blocks.size());
     h.joiner = s.joiner;
     h.first_target = s.first_target;
-    h.n_joining = static_cast< uint32_t >(s.joining.size());
+    h.n_released = static_cast< uint32_t >(s.install_released.size());
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
                                s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecordV6) +
                                frees * sizeof(int64_t) + s.retain_pins.size() * sizeof(PinRecord) +
                                s.install_voided.size() * sizeof(int64_t) + s.held_blocks.size() * sizeof(HeldRecord) +
-                               s.joining.size() * k_uuid_bytes);
+                               s.install_released.size() * sizeof(ReleasedRecord));
     std::memcpy(out.data(), &h, sizeof(h));
     size_t off = sizeof(h);
     for (int64_t lsn : s.empty_lsns) {
@@ -5595,9 +5599,10 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
         std::memcpy(out.data() + off, &r, sizeof(r));
         off += sizeof(r);
     }
-    for (auto const& id : s.joining) {
-        std::copy(id.begin(), id.end(), out.begin() + static_cast< std::ptrdiff_t >(off)); // a uuid's 16 bytes, as is
-        off += k_uuid_bytes;
+    for (auto const& rel : s.install_released) {
+        ReleasedRecord const r{.raft_idx = rel.raft_idx, .digest = rel.digest, .at = rel.at};
+        std::memcpy(out.data() + off, &r, sizeof(r));
+        off += sizeof(r);
     }
     return out;
 }
@@ -5619,12 +5624,12 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     h.n_held = 0;                                               // nothing held without a record
     h.joiner = 0;                                               // its members all predate joining
     h.first_target = -1;
-    h.n_joining = 0; // no move noted
+    h.n_released = 0; // no install's releases
     size_t hsize;
     if (h.version == k_durable_version) {
         hsize = sizeof(DurableHeader);
     } else if (h.version == k_durable_version_v10) {
-        hsize = sizeof(DurableHeaderV10); // no move noted
+        hsize = sizeof(DurableHeaderV10); // no install's releases
     } else if (h.version == k_durable_version_v9) {
         hsize = sizeof(DurableHeaderV9); // no joiner
     } else if (h.version == k_durable_version_v8) {
@@ -5748,13 +5753,15 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                                                .chunk = static_cast< homestore::chunk_num_t >(r.chunk),
                                                .blk = static_cast< homestore::blk_num_t >(r.blk)});
     }
-    if ((len - off) / k_uuid_bytes < h.n_joining) return std::nullopt;
-    for (uint32_t i = 0; i < h.n_joining; ++i) {
-        boost::uuids::uuid id;
-        std::copy(buf + off, buf + off + k_uuid_bytes, id.begin());
-        off += k_uuid_bytes;
-        if (std::ranges::find(s.joining, id) != s.joining.end()) return std::nullopt; // each member once
-        s.joining.push_back(id);
+    if ((len - off) / sizeof(ReleasedRecord) < h.n_released) return std::nullopt;
+    for (uint32_t i = 0; i < h.n_released; ++i) {
+        ReleasedRecord r;
+        std::memcpy(&r, buf + off, sizeof(r));
+        off += sizeof(r);
+        auto const dup = std::ranges::any_of(
+            s.install_released, [&r](auto const& e) { return e.raft_idx == r.raft_idx && e.digest == r.digest; });
+        if (dup || r.at <= r.raft_idx) return std::nullopt; // one per snapshot, released after it
+        s.install_released.push_back(CraftReleasedPin{.raft_idx = r.raft_idx, .digest = r.digest, .at = r.at});
     }
     if (off != len) return std::nullopt;
     // A logout ends a committed session: the applied one, or a login in the history that hasn't applied yet.
@@ -6038,10 +6045,9 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         for (auto const& pin : d.retain_pins)
             retain_pins_[{pin.raft_idx, pin.digest}] =
                 RetainPinState{.w = pin.w, .since = std::chrono::steady_clock::now(), .entry = pin.entry};
-        // Noted before any membership read since the restart: one already in the configuration goes at the first.
-        joining_.clear();
-        for (auto const& id : d.joining)
-            joining_[id] = std::chrono::steady_clock::time_point{};
+        install_released_.clear();
+        for (auto const& rel : d.install_released)
+            install_released_[{rel.raft_idx, rel.digest}] = rel.at;
     }
     if (d.read_gate == k_install_in_progress) {
         // A snapshot install was in progress: the journal and the index are partly replaced, so the partition takes
@@ -6436,77 +6442,39 @@ bool CraftReplDev::log_ready_for_joiner(craft::peer_id_t const& joiner) {
 }
 
 void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
-    bool erased;
-    {
-        std::lock_guard lk{state_mu_};
-        if (trimmed_for_ == joiner) trimmed_for_.reset();
-        if (trim_for_ == joiner) trim_for_.reset();
-        erased = joining_.erase(joiner) > 0;
-        if (erased) sync_durable_joining_locked();
-    }
-    if (erased) save_joining();
+    std::lock_guard lk{state_mu_};
+    if (trimmed_for_ == joiner) trimmed_for_.reset();
+    if (trim_for_ == joiner) trim_for_.reset();
+    joining_.erase(joiner);
 }
 
 void CraftReplDev::note_joining(craft::peer_id_t const& joiner) {
-    bool added;
-    {
-        std::lock_guard lk{state_mu_};
-        added = joining_.insert_or_assign(joiner, std::chrono::steady_clock::now()).second;
-        if (added) sync_durable_joining_locked();
-    }
-    if (added) save_joining();
+    std::lock_guard lk{state_mu_};
+    joining_.insert_or_assign(joiner, std::chrono::steady_clock::now());
 }
 
 void CraftReplDev::forget_joining(craft::peer_id_t const& joiner) {
-    bool erased;
-    {
-        std::lock_guard lk{state_mu_};
-        erased = joining_.erase(joiner) > 0;
-        if (erased) sync_durable_joining_locked();
-    }
-    if (erased) save_joining();
-}
-
-void CraftReplDev::sync_durable_joining_locked() {
-    durable_.joining.clear();
-    for (auto const& [id, _] : joining_)
-        durable_.joining.push_back(id);
-}
-
-// Saved now, not with the next image, as a pin's removal is (unpin_retain()): HomeStore replays no START a checkpoint
-// covered, so a mark only in memory would be gone after a restart, and one forgotten only in memory would come back.
-// A save that fails is logged; the next one writes it.
-void CraftReplDev::save_joining() {
-    detail::detach([](shared< CraftReplDev > self) -> async_status {
-        if (auto r = co_await self->persist_state(); !r)
-            LOGW("saving the members a move is adding failed: {}", r.error().message());
-        co_return ok();
-    }(shared_from_this()));
+    std::lock_guard lk{state_mu_};
+    joining_.erase(joiner);
 }
 
 std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< craft::peer_id_t > const& members,
                                                                 std::chrono::steady_clock::time_point observed) {
+    std::lock_guard lk{state_mu_};
     std::optional< craft::peer_id_t > outside;
-    bool erased = false;
-    {
-        std::lock_guard lk{state_mu_};
-        for (auto it = joining_.begin(); it != joining_.end();) {
-            bool const in_config = std::find(members.begin(), members.end(), it->first) != members.end();
-            if (in_config && it->second < observed) {
-                it = joining_.erase(it);
-                erased = true;
-                continue;
-            }
-            if (in_config) { // noted after the list was read: kept, and not counted against it
-                ++it;
-                continue;
-            }
-            if (!outside) outside = it->first;
-            ++it;
+    for (auto it = joining_.begin(); it != joining_.end();) {
+        bool const in_config = std::find(members.begin(), members.end(), it->first) != members.end();
+        if (in_config && it->second < observed) {
+            it = joining_.erase(it);
+            continue;
         }
-        if (erased) sync_durable_joining_locked();
+        if (in_config) { // noted after the list was read: kept, and not counted against it
+            ++it;
+            continue;
+        }
+        if (!outside) outside = it->first;
+        ++it;
     }
-    if (erased) save_joining();
     return outside;
 }
 
@@ -8288,7 +8256,8 @@ status CraftReplDev::complete_snapshot_install(
             }
             sync_durable_pins_locked();
         }
-        install_released_.clear();
+        // Kept until the completion is durable: one retried after its save failed merges the donor's pins again.
+        durable_.install_released.clear();
         read_gate_ = gate;
         last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, last_append);
         last_checkpoint_lsn_ = commit;
@@ -8373,6 +8342,7 @@ status CraftReplDev::complete_snapshot_install(
     }
     {
         std::lock_guard lk{state_mu_};
+        install_released_.clear(); // the completion is durable: its merge is done for good
         persisted_reclaim_floor_ = std::max(persisted_reclaim_floor_, durable_.journal_floor);
         forget_journal_blocks_upto_locked(persisted_reclaim_floor_);
     }
@@ -8487,6 +8457,12 @@ void CraftReplDev::resume_apply_if_queued() {
 
 // ─── RetainFrom (resync.md 4.8) ──────────────────────────────────────────────
 
+void CraftReplDev::sync_durable_released_locked() {
+    durable_.install_released.clear();
+    for (auto const& [key, at] : install_released_)
+        durable_.install_released.push_back(CraftReleasedPin{.raft_idx = key.first, .digest = key.second, .at = at});
+}
+
 void CraftReplDev::sync_durable_pins_locked() {
     durable_.retain_pins.clear();
     for (auto const& [key, pin] : retain_pins_)
@@ -8536,9 +8512,19 @@ void CraftReplDev::release_retain(int64_t raft_idx, uint32_t digest, int64_t at)
     std::lock_guard lk{state_mu_};
     // A release applies at once, behind an install barrier too: the install's completion, which takes the donor's pins
     // as it served them before this release, must not bring this one's pin back (complete_snapshot_install()).
-    if (installing_.load(std::memory_order_acquire)) {
+    bool const recorded = installing_.load(std::memory_order_acquire);
+    if (recorded) {
         auto const [r, added] = install_released_.try_emplace({raft_idx, digest}, at);
         if (!added) r->second = std::max(r->second, at);
+        sync_durable_released_locked();
+        // Saved now, with the barrier's image: a restart, or a completion retried after its save failed, merges the
+        // donor's pins again, and must still leave this one out. A save that fails is logged; the next one writes it.
+        detail::detach([](shared< CraftReplDev > self, int64_t raft_idx) -> async_status {
+            if (auto r = co_await self->persist_state(); !r)
+                LOGW("retain: saving the release of the snapshot at raft lsn {} behind the install failed: {}",
+                     raft_idx, r.error().message());
+            co_return ok();
+        }(shared_from_this(), raft_idx));
     }
     auto const it = retain_pins_.find({raft_idx, digest});
     // A pin taken by a RetainFrom after this release in the log is a newer round's, which reached this member first.

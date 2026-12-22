@@ -264,6 +264,8 @@ private:
     shared< pin_round > start_pin_round(shared< CraftReplDev > const& dev, int64_t lsn, uint32_t digest, int64_t w);
     static void release_never_appended(pin_registry& registry, shared< pin_round > const& round, int64_t lsn,
                                        uint32_t digest);
+    static std::optional< homestore::replica_id_t >
+    task_joiner_outside(std::vector< homestore::replica_id_t > const& members);
     // adopted: a round for a pin already in the log that this member's rounds didn't take (adopt_pins()); it starts
     // at the release step, with every other member as a receiver.
     static void run_pin_round(HomeBlocksImpl* hb, homestore::group_id_t group_id, shared< pin_registry > pins,
