@@ -873,6 +873,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         // since the check above leaves the status incomplete, and a receiver missing from it is unconfirmed, not gone.
         // A member behind L now is a receiver too: a later transfer of this snapshot (a second move's joiner) shares
         // this round, and its receiver must hold the pin as the first does.
+        auto const observed = std::chrono::steady_clock::now(); // before the read: a mark noted since outlives it
         auto const members = rd->get_replication_quorum();
         auto const status = rd->get_replication_status();
         for (auto const& p : status) {
@@ -907,7 +908,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         // Nor while a move this member leads is adding a member the configuration doesn't name yet: nuraft serves a
         // joiner its snapshot before then, and it is in neither the status nor the configuration, so no check above
         // sees it, and it isn't polled. Its turn comes once it is in the configuration, receiving until its swap point.
-        if (auto const joining = dev->joining_outside(members)) {
+        if (auto const joining = dev->joining_outside(members, observed)) {
             if (!held_logged) {
                 held_logged = true;
                 LOGI("group={}: W={} of the snapshot at raft lsn {} held: member {} is joining, not yet in the "

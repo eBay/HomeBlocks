@@ -1235,7 +1235,10 @@ public:
     // which no round holds a pin anyway. Not at a new leadership: HomeBlocks learns of one on a worker, after a move
     // of that leadership may have noted its joiner already, and clearing that would release the joiner's pin.
     void note_joining(craft::peer_id_t const& joiner);
-    std::optional< craft::peer_id_t > joining_outside(std::vector< craft::peer_id_t > const& members);
+    // `members` as read from `observed`: a member in it is forgotten only if noted before then, so a list read before
+    // a remove and re-add (a pin round's, across its poll) doesn't drop the new move's mark.
+    std::optional< craft::peer_id_t > joining_outside(std::vector< craft::peer_id_t > const& members,
+                                                      std::chrono::steady_clock::time_point observed);
 
     // ── RetainFrom (resync.md 4.8) ──
     // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until unpin_retain(), or until

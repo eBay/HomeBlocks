@@ -6418,15 +6418,20 @@ void CraftReplDev::note_joining(craft::peer_id_t const& joiner) {
     joining_.insert_or_assign(joiner, std::chrono::steady_clock::now());
 }
 
-std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< craft::peer_id_t > const& members) {
+std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< craft::peer_id_t > const& members,
+                                                                std::chrono::steady_clock::time_point observed) {
     auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
     auto const now = std::chrono::steady_clock::now();
     std::lock_guard lk{state_mu_};
     std::optional< craft::peer_id_t > outside;
     for (auto it = joining_.begin(); it != joining_.end();) {
-        if (std::find(members.begin(), members.end(), it->first) != members.end() ||
-            (timeout.count() > 0 && now - it->second > timeout)) {
+        bool const in_config = std::find(members.begin(), members.end(), it->first) != members.end();
+        if ((in_config && it->second < observed) || (timeout.count() > 0 && now - it->second > timeout)) {
             it = joining_.erase(it);
+            continue;
+        }
+        if (in_config) { // noted after the list was read: kept, and not counted against it
+            ++it;
             continue;
         }
         if (!outside) outside = it->first;
