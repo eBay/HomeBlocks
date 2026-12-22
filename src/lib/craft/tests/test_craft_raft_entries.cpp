@@ -5700,6 +5700,27 @@ TEST_F(CraftRaftEntriesTest, NoLogCompactionWithoutTheCapOrOffTheLeader) {
 // before the move adds its member, which then gets a snapshot. Not only past the reclaim: the reclaim goes on after
 // the add, and a Sync the joiner would replay may name slots reclaimed by the time it asks. Once done the move goes
 // on; a later move asks again, for the Syncs committed since.
+// A member a move is adding gets its snapshot before the configuration naming it is in the log, so a pin round can't
+// see it: the leader names it until the move is over, or this member's leadership ends, and a round holds while one
+// is outside the configuration it read.
+TEST_F(CraftRaftEntriesTest, AMembersJoiningIsNamedUntilTheMoveIsOverOrLeadershipChanges) {
+    auto const a = test_member_id(1);
+    auto const b = test_member_id(2);
+    auto const joiner = test_member_id(4);
+    std::vector< craft::peer_id_t > const old_set{a, b};
+
+    EXPECT_FALSE(dev_->joining_outside(old_set).has_value()) << "no move";
+    dev_->note_joining(joiner);
+    EXPECT_EQ(dev_->joining_outside(old_set), joiner) << "added, not yet in the configuration";
+    EXPECT_FALSE(dev_->joining_outside({a, b, joiner}).has_value()) << "in the configuration: polled as a member";
+    dev_->forget_joiner(joiner);
+    EXPECT_FALSE(dev_->joining_outside(old_set).has_value()) << "the move is over";
+
+    dev_->note_joining(joiner);
+    dev_->on_become_leader();
+    EXPECT_FALSE(dev_->joining_outside(old_set).has_value()) << "nuraft's join was the earlier leadership's";
+}
+
 TEST_F(CraftRaftEntriesTest, AMoveCompactsTheLogThroughItsNewestSyncBeforeItAddsItsMember) {
     with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));

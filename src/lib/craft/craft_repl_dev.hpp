@@ -1227,6 +1227,13 @@ public:
     // A move adding or removing `joiner` is over (HomeBlocksImpl::replace_member() answered OK): a later move adding it
     // again, after Syncs the compaction for this one didn't reach, compacts again. A new leadership forgets it too.
     void forget_joiner(craft::peer_id_t const& joiner);
+    // A move this leader runs is adding `joiner` (HomeBlocksImpl::replace_member(), before it asks HomeStore to add
+    // it). nuraft sends a joiner its snapshot before the configuration naming it is in the log: until then it is in
+    // neither the replication status nor the configuration, so a pin round can't see or poll it, and holds its pin
+    // while one is outside the configuration (joining_outside()). Forgotten with forget_joiner(), and by a new
+    // leadership: nuraft's join is the leader's own, and a resend notes it again.
+    void note_joining(craft::peer_id_t const& joiner);
+    std::optional< craft::peer_id_t > joining_outside(std::vector< craft::peer_id_t > const& members) const;
 
     // ── RetainFrom (resync.md 4.8) ──
     // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until unpin_retain(), or until
@@ -2591,6 +2598,7 @@ private:
     // A compaction a move asked for (log_ready_for_joiner()): for which member, whether the claim running is it, and
     // the member the last one done was for.
     std::optional< craft::peer_id_t > trim_for_;
+    std::set< craft::peer_id_t > joining_; // note_joining()
     // The target when trim_for_ was set: the index the members claim_joiner_trim() waits for must reach. Fixed for the
     // move, so that a member one Sync behind under steady writes isn't waited for forever as the target moves.
     int64_t trim_frontier_{-1};

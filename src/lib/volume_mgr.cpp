@@ -1915,6 +1915,10 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         }
         LOGI("vol={}: replacing member {} with {} (task {}){}", vol_str, out_str, in_str, task_id,
              fresh ? "" : ": adding it again");
+        // Before the add: its snapshot may be served, and its pin round end, before `in` is in the configuration.
+        if (auto const vol = get_volume(id)) {
+            if (auto const dev = (*vol)->craft_dev_ref()) dev->note_joining(in);
+        }
         if (auto const started = co_await svc.replace_member(id, task_id, out_info, in_info); !started) {
             LOGW("vol={}: replace_member out={} in={}: adding {} failed: {}", vol_str, out_str, in_str, in_str,
                  started.error().message());

@@ -1839,6 +1839,7 @@ void CraftReplDev::on_become_leader() {
         // and done after credits no joiner (log_compaction_done()).
         trim_for_.reset();
         trimmed_for_.reset();
+        joining_.clear();
         ++leadership_gen_;
     }
     try_unfinished_login_cleanup();
@@ -6410,6 +6411,19 @@ void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
     std::lock_guard lk{state_mu_};
     if (trimmed_for_ == joiner) trimmed_for_.reset();
     if (trim_for_ == joiner) trim_for_.reset();
+    joining_.erase(joiner);
+}
+
+void CraftReplDev::note_joining(craft::peer_id_t const& joiner) {
+    std::lock_guard lk{state_mu_};
+    joining_.insert(joiner);
+}
+
+std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< craft::peer_id_t > const& members) const {
+    std::lock_guard lk{state_mu_};
+    for (auto const& j : joining_)
+        if (std::find(members.begin(), members.end(), j) == members.end()) return j;
+    return std::nullopt;
 }
 
 // Through the newest Sync, not the first at or above the reclaim: the reclaim goes on after the move adds its member
