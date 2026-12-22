@@ -226,6 +226,9 @@ void CraftGroupListener::on_start_replace_member(std::string const& task_id,
                                                  homestore::replica_member_info const& member_in,
                                                  homestore::trace_id_t) {
     log_member_change(group_id_, "replace member started", task_id, member_out, member_in);
+    // Every member, so a leader elected mid-move holds the joiner's pin while it is outside the configuration
+    // (CraftReplDev::note_joining()). HomeStore commits the START before it adds the member.
+    if (auto const dev = craft_device()) dev->note_joining(member_in.id);
 }
 
 // The member that left no longer serves the partition: its endpoint goes, so an expose answers the member that took
@@ -236,6 +239,7 @@ void CraftGroupListener::on_complete_replace_member(std::string const& task_id,
                                                     homestore::trace_id_t) {
     log_member_change(group_id_, "replace member completed", task_id, member_out, member_in);
     hb_->drop_craft_endpoint(group_id_, member_out.id);
+    if (auto const dev = craft_device()) dev->forget_joining(member_in.id);
 }
 
 void CraftGroupListener::on_clean_replace_member_task(std::string const& task_id,
@@ -243,6 +247,8 @@ void CraftGroupListener::on_clean_replace_member_task(std::string const& task_id
                                                       homestore::replica_member_info const& member_in,
                                                       homestore::trace_id_t) {
     log_member_change(group_id_, "replace member task cleaned", task_id, member_out, member_in);
+    // A move rolled back, or one completed and now cleaned: its joiner is in the configuration, or never will be.
+    if (auto const dev = craft_device()) dev->forget_joining(member_in.id);
 }
 
 void CraftGroupListener::on_remove_member(homestore::replica_id_t const& member, homestore::trace_id_t) {
@@ -484,6 +490,10 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
             return -1;
         }
         auto const round = start_pin_round(dev, lsn, meta.digest, meta.tuple.data_watermark);
+        if (round->adopted.load()) {
+            ask_newer_snapshot(lsn, meta.digest);
+            return refuse_snapshot(lsn, "its pin was taken over from a former leader; a newer snapshot is coming");
+        }
         if (round->st.load() != pin_round::state::pinned) {
             if (round->st.load() == pin_round::state::failed) {
                 // Asked at every refusal, not only when the round failed: then nothing may have committed past L yet,
@@ -511,6 +521,11 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         auto const digest = meta.digest;
         meta.donor = hb_->our_uuid(); // this member serves it, whoever took it
         meta.exposure = hb_->craft_exposure_image(group_id_);
+        // Its pins at or below L, which the receiver takes in place of its own (craft_snapshot::snapshot_meta::pins).
+        auto& pins = meta.pins.emplace();
+        for (auto const& p : dev->retain_pins())
+            if (p.entry >= 0 && p.entry <= lsn)
+                pins.push_back({.raft_idx = p.raft_idx, .digest = p.digest, .w = p.w, .entry = p.entry});
         t = new snapshot_transfer{
             lsn, digest, round, std::move(source),
             craft_snapshot::snapshot_reader{std::move(meta), src, batch_bytes, k_craft_crc16_seed}};
@@ -732,14 +747,19 @@ void CraftGroupListener::adopt_pins(shared< CraftReplDev > const& dev) {
         auto& slot = pins_->rounds[{pin.raft_idx, pin.digest}];
         if (slot) {
             // A failed round stays registered so that its snapshot stays refused, and its release may not have reached
-            // the log: proposed again, at most once a minute, until the pin is gone.
-            if (slot->st.load() != pin_round::state::failed || now < slot->release_retry_at) continue;
+            // the log: proposed again, at most once a minute, until the pin is gone. So is a release whose proposal
+            // ended with its outcome unknown: only a new leadership would end that round otherwise. Its round stays
+            // registered meanwhile, so no newer round of the snapshot can put a RetainFrom ahead of the release.
+            auto const st = slot->st.load();
+            bool const retry = st == pin_round::state::failed ||
+                (st == pin_round::state::releasing && slot->release_unknown.load());
+            if (!retry || now < slot->release_retry_at) continue;
             slot->release_retry_at = now + std::chrono::seconds(60);
             lk.unlock();
             detail::detach([](shared< CraftReplDev > dev, int64_t lsn, uint32_t digest,
                               std::string group) -> sisl::async::task< void > {
                 if (auto r = co_await dev->propose_release_retain(lsn, digest); !r) {
-                    LOGW("group={}: releasing the pin of the failed snapshot at raft lsn {} failed ({}): tried again",
+                    LOGW("group={}: releasing the pin of the snapshot at raft lsn {} failed ({}): tried again",
                          group, lsn, r.error().message());
                 }
             }(dev, pin.raft_idx, pin.digest, boost::uuids::to_string(group_id_)));
@@ -753,12 +773,14 @@ void CraftGroupListener::adopt_pins(shared< CraftReplDev > const& dev) {
         slot = std::make_shared< pin_round >();
         slot->st.store(pin_round::state::pinned); // already in every log that has its RetainFrom
         slot->entry_idx.store(pin.entry);
-        // The transfer's W_hi is the round's that ran it, which this member never saw: its own tail now bounds it,
-        // since a transfer that ended reads no further than the donor's tail then, and every journal tail is at most
-        // the leader's appended slots. A transfer admitted from now on raises it as any does.
-        slot->w_hi.store(dev->last_append_lsn());
-        LOGI("group={}: took over the pin W={} of the snapshot at raft lsn {}: held until every member is past {}",
-             boost::uuids::to_string(group_id_), pin.w, pin.raft_idx, slot->w_hi.load());
+        slot->adopted.store(true);
+        // The transfer's W_hi stays unknown: the round that served it is gone, and no member's tail bounds it (the
+        // client writes to every member directly, so this one may be behind the donor). Each receiver reports itself
+        // receiving until its commit passes its install's read gate, which is at least W_hi
+        // (CraftReplDev::snapshot_receiving()).
+        LOGI("group={}: took over the pin W={} of the snapshot at raft lsn {}: held until no member reports itself "
+             "receiving",
+             boost::uuids::to_string(group_id_), pin.w, pin.raft_idx);
         std::thread{[hb = hb_, hold = std::move(hold), group = group_id_, registry = pins_, round = slot, dev,
                      lsn = pin.raft_idx, digest = pin.digest, w = pin.w] {
             run_pin_round(hb, group, registry, round, dev, lsn, digest, w, true /* adopted */);
@@ -854,9 +876,9 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
     // another member as well.
     std::vector< homestore::replica_id_t > receivers;
     std::vector< homestore::replica_id_t > sources;
-    // An adopted round doesn't know which members its transfer served, nor how far each has caught up: every other
-    // member counts as a receiver, which must be past L and committed past W_hi (the leader's tail when adopted)
-    // before the release. None is a source, so every one must answer the poll.
+    // An adopted round doesn't know which members its transfer served, nor its W_hi: every other member counts as a
+    // receiver, which must be past L and answer the poll without reporting itself receiving (past its install's read
+    // gate, so past W_hi) before the release. None is a source, so every one must answer.
     if (adopted) {
         for (auto const& id : rd->get_replication_quorum())
             if (id != me) receivers.push_back(id);
@@ -928,8 +950,10 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             propose_release();
             return;
         }
+        // Unknown until the transfer ends, and for an adopted round, or one whose transfer was abandoned before its
+        // trailer: a receiver then shows its progress by reporting itself receiving, up to its install's read gate.
+        // One still behind L hasn't installed (below), so a transfer still running holds the pin either way.
         auto const w_hi = round->w_hi.load();
-        if (w_hi == pin_round::k_unsent) continue; // the transfer hasn't ended yet
         // Taken before the membership below: a transfer admitted until then serves a member of the configuration read
         // after it (nuraft sends a snapshot only to one), so its receiver is checked at this turn; one admitted since
         // stops the release (below).
@@ -962,31 +986,37 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         }
         if (!installed) continue;
         auto const polled = detail::sync_get(dev->poll_members(5000));
-        // Without a peer plane nothing reports the receivers' progress, and no catch-up fetches from a journal either,
-        // so the pin protects nothing a release could strand: held to craft_retain_timeout_s, then released.
         // A poll that failed is no evidence either way: the pin stays.
-        if (!polled || polled->empty()) {
-            if (polled && timeout.count() > 0 && std::chrono::steady_clock::now() >= until) {
+        if (!polled) continue;
+        // Without a peer plane nothing reports the receivers' progress, and no catch-up fetches from a journal either,
+        // so the pin protects nothing a release could strand: held to craft_retain_timeout_s, then released. With one,
+        // an empty poll is every member silent (the transport drops a member that doesn't answer): no evidence, so the
+        // pin stays, unless there is no other member to hear from.
+        bool const alone =
+            std::none_of(members.begin(), members.end(), [&me](auto const& id) { return id != me; });
+        if (polled->empty() && !alone) {
+            if (!dev->has_peer_fetcher() && timeout.count() > 0 && std::chrono::steady_clock::now() >= until) {
                 round->st.store(pin_round::state::releasing);
                 propose_releasing();
                 return;
             }
             continue;
         }
-        // Every receiver still in the group must answer, committed past W_hi: the poll returns after a majority, and a
-        // receiver missing from it gives no evidence, so the pin stays.
+        // Every receiver still in the group must answer, committed past W_hi once known: the poll returns after a
+        // majority, and a receiver missing from it gives no evidence, so the pin stays.
         auto const reply_of = [&](auto const& id) -> QuorumLsnResponse const* {
             auto const it = std::find_if(polled->begin(), polled->end(), [&](auto const& r) { return r.member == id; });
             return it == polled->end() ? nullptr : &*it;
         };
         auto const caught_up = std::all_of(in_group.begin(), in_group.end(), [&](auto const& id) {
             auto const r = reply_of(id);
-            return r != nullptr && r->reply.lsns.commit_lsn >= w_hi;
+            return r != nullptr && (w_hi == pin_round::k_unsent || r->reply.lsns.commit_lsn >= w_hi);
         });
         if (!caught_up) continue;
-        // Nor while a move this member leads is adding a member the configuration doesn't name yet: nuraft serves a
-        // joiner its snapshot before then, and it is in neither the status nor the configuration, so no check above
-        // sees it, and it isn't polled. Its turn comes once it is in the configuration, receiving until its swap point.
+        // Nor while a move is adding a member the configuration doesn't name yet: nuraft serves a joiner its snapshot
+        // before then, and it is in neither the status nor the configuration, so no check above sees it, and it isn't
+        // polled. Its turn comes once it is in the configuration, receiving until its swap point. Every member notes
+        // the mark from the move's START, so a leader elected mid-move holds it too.
         if (auto const joining = dev->joining_outside(members, observed)) {
             if (!held_logged) {
                 held_logged = true;
@@ -1004,6 +1034,9 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             return id != me && std::find(sources.begin(), sources.end(), id) == sources.end() && !reply_of(id);
         });
         if (unheard != members.end()) continue;
+        // Nor while this member is receiving itself: a leader elected before its own install's read gate was reached
+        // is a receiver the poll doesn't cover.
+        if (dev->snapshot_receiving()) continue;
         auto const receiving = std::find_if(polled->begin(), polled->end(), [&](auto const& r) {
             return r.reply.snapshot_receiving && std::find(members.begin(), members.end(), r.member) != members.end();
         });
@@ -1204,6 +1237,11 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         }
         // Kept out of the receive record, as the donor is below: a resume compares the rest of the meta.
         meta.exposure = {};
+        // So are the donor's pins: kept in memory with the receive state, and stamped again on every serve, a resume's
+        // included. Served again, they are the donor's set then, which only lost pins whose release committed since
+        // (craft_snapshot::snapshot_meta::pins). None after a restart that completes the install itself: this member
+        // keeps its own pins then, as a donor on an older version leaves them.
+        auto const served_pins = std::exchange(meta.pins, std::nullopt);
         // The member serving it, as it stamped the meta. A donor on an older version stamps none: then the leader, if
         // nuraft knows it, which a member behind the log learns only from an append it accepted.
         boost::uuids::uuid donor = meta.donor;
@@ -1234,7 +1272,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             intent.raft_idx = lsn;
             intent.donor = donor;
             intent.next_region = craft_snapshot::snapshot_receive_sb_t::k_volume_pending;
-            recv_ = receive_state{.hdr = intent, .meta = meta};
+            recv_ = receive_state{.hdr = intent, .meta = meta, .pins = served_pins};
             save_receive_state();
             if (auto r = hb_->create_craft_volume_from_snapshot(std::move(*def)); !r) {
                 LOGE("group={}: creating the volume for the snapshot failed: {}", group, r.error().message());
@@ -1261,6 +1299,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 : recv_->hdr.next_region <= regions   ? id_of(recv_->hdr.next_region, 1)
                                                       : id_of(regions + 1, 0);
             recv_->next_batch = 1;
+            recv_->pins = served_pins;
             note_install_progress(*dev);
             LOGI("group={}: resuming the snapshot at raft lsn {} from region {}", group, lsn, recv_->hdr.next_region);
             return;
@@ -1291,7 +1330,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         hdr.p = *p;
         // Never roll back data this member certified (requirement 4): below its commit_lsn, control only.
         hdr.control_only = meta.tuple.data_watermark < dev->commit_lsn() ? 1 : 0;
-        recv_ = receive_state{.hdr = hdr, .meta = meta};
+        recv_ = receive_state{.hdr = hdr, .meta = meta, .pins = served_pins};
         save_receive_state();
         note_install_progress(*dev);
         snp_obj->offset = hdr.control_only ? craft_snapshot::LAST_OBJ_ID : regions > 0 ? id_of(1, 1) : id_of(1, 0);
@@ -1396,7 +1435,8 @@ bool CraftGroupListener::complete_receive(int64_t lsn) {
     auto const dev = craft_device();
     if (!dev) return false;
     if (auto r =
-            dev->complete_snapshot_install(recv_->meta, recv_->hdr.w_hi, recv_->hdr.p, recv_->hdr.control_only != 0);
+            dev->complete_snapshot_install(recv_->meta, recv_->hdr.w_hi, recv_->hdr.p, recv_->hdr.control_only != 0,
+                                           recv_->pins);
         !r) {
         LOGE("group={}: completing the snapshot install at raft lsn {} failed: {}", boost::uuids::to_string(group_id_),
              lsn, r.error().message());

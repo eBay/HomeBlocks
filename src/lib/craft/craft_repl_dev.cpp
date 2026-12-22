@@ -1022,16 +1022,16 @@ async_result< RsCommitLsnReply > CraftReplDev::get_rs_commit_lsn(uint64_t term, 
         // The term counts a login committed but not yet applied: a leader that hasn't learned of that commit mustn't
         // pass a poll at the replaced session's term.
         // client_quiet_ms: a leader whose lease calls the client quiet asks before it ends the session
-        // (lease_logout()). snapshot_receiving: a joiner short of the client's swap point keeps its transfer's pins,
-        // one settled for a clientless session too: a client logging in later may route its writes around it again,
+        // (lease_logout()). snapshot_receiving (snapshot_receiving_locked()): a member installing a snapshot, or short
+        // of the read gate one left, keeps its transfer's pins; so does a joiner short of the client's swap point, one
+        // settled for a clientless session too: a client logging in later may route its writes around it again,
         // and pending_joiner_locked() then says so, after the pin is gone. Only reaching a client's swap point (which
         // pending_joiner_locked() records, clearing the flag) makes it an ordinary member.
-        (void)pending_joiner_locked();
         reply = {.lsns = {state_.commit_lsn, state_.last_append_lsn},
                  .term = std::max(state_.term, login_fence_term_),
                  .fence_term = fence_term_,
                  .client_quiet_ms = client_quiet_ms(),
-                 .snapshot_receiving = durable_.joiner != 0};
+                 .snapshot_receiving = snapshot_receiving_locked()};
     }
     // Durable before the reply: a restart must not lift the fence (resync.md §4.6, I8). The fence holds in memory
     // meanwhile; a persist that fails answers nothing, so this member doesn't count toward the login's quorum. A
@@ -6418,15 +6418,18 @@ void CraftReplDev::note_joining(craft::peer_id_t const& joiner) {
     joining_.insert_or_assign(joiner, std::chrono::steady_clock::now());
 }
 
+void CraftReplDev::forget_joining(craft::peer_id_t const& joiner) {
+    std::lock_guard lk{state_mu_};
+    joining_.erase(joiner);
+}
+
 std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< craft::peer_id_t > const& members,
                                                                 std::chrono::steady_clock::time_point observed) {
-    auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
-    auto const now = std::chrono::steady_clock::now();
     std::lock_guard lk{state_mu_};
     std::optional< craft::peer_id_t > outside;
     for (auto it = joining_.begin(); it != joining_.end();) {
         bool const in_config = std::find(members.begin(), members.end(), it->first) != members.end();
-        if ((in_config && it->second < observed) || (timeout.count() > 0 && now - it->second > timeout)) {
+        if (in_config && it->second < observed) {
             it = joining_.erase(it);
             continue;
         }
@@ -7717,6 +7720,20 @@ bool CraftReplDev::pending_joiner() {
     return pending_joiner_locked();
 }
 
+bool CraftReplDev::snapshot_receiving() {
+    std::lock_guard lk{state_mu_};
+    return snapshot_receiving_locked();
+}
+
+// An install's read gate is at least its transfer's W_hi (complete_snapshot_install()), persisted, so the receiver
+// reports itself until its commit_lsn passes it: the round that served the transfer may be gone (a leader change, a
+// transfer abandoned before its trailer), and the one holding the pin now doesn't know W_hi.
+bool CraftReplDev::snapshot_receiving_locked() {
+    (void)pending_joiner_locked(); // records a joiner that reached the swap point, clearing the flag
+    if (installing_.load(std::memory_order_acquire) || durable_.joiner != 0) return true;
+    return read_gate_ >= 0 && read_gate_ != k_install_in_progress && state_.commit_lsn < read_gate_;
+}
+
 bool CraftReplDev::pending_joiner_locked() {
     if (!durable_.joiner) return false;
     if (durable_.first_target >= 0 && state_.commit_lsn >= durable_.first_target - 1) {
@@ -8076,8 +8093,9 @@ void CraftReplDev::release_snapshot_frees() {
     }
 }
 
-status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p,
-                                               bool control_only) {
+status CraftReplDev::complete_snapshot_install(
+    craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p, bool control_only,
+    std::optional< std::vector< craft_snapshot::snapshot_pin > > const& donor_pins) {
     if (!installing_.load()) return std::unexpected(make_error_condition(std::errc::operation_not_permitted));
     auto const& t = meta.tuple;
     // This member's own commit_lsn as the barrier saved it (begin_snapshot_install()), not as memory has it: a
@@ -8183,6 +8201,21 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         // committed behind the barrier, stays in the log and keeps its effects (above), so it is kept too.
         while (!sync_marks_.empty() && sync_marks_.front().raft_idx <= meta.raft_idx)
             sync_marks_.pop_front();
+        // The pins whose RetainFrom the snapshot covers are the donor's: this member's own there may include one whose
+        // ReleaseRetain it never applied (it was behind the log), which nothing would release again. Those above L are
+        // kept: this member appended their entries, and applies whatever follows them. The donor's are taken as of now.
+        if (donor_pins) {
+            // One whose entry isn't known (an image older than the field) is kept: it can't be placed against L.
+            std::erase_if(retain_pins_,
+                          [&meta](auto const& e) { return e.second.entry >= 0 && e.second.entry <= meta.raft_idx; });
+            auto const now = std::chrono::steady_clock::now();
+            for (auto const& d : *donor_pins) {
+                if (d.entry > meta.raft_idx) continue;
+                retain_pins_.try_emplace({d.raft_idx, d.digest},
+                                         RetainPinState{.w = d.w, .since = now, .entry = d.entry});
+            }
+            sync_durable_pins_locked();
+        }
         read_gate_ = gate;
         last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, last_append);
         last_checkpoint_lsn_ = commit;

@@ -126,9 +126,11 @@ struct RsCommitLsnReply {
     // one cut off from the leader alone still reaches the others.
     int64_t client_quiet_ms{-1};
     // The member is still finishing a snapshot transfer, so the transfer's pins hold for it (listener.cpp,
-    // run_pin_round()): a move's joiner until it reaches the client's swap point (pending_joiner()). Until then the
-    // client's all_committed_lsn counts only the members it writes to, so the other members would reclaim slots the
-    // joiner hasn't fetched yet. On the wire as poll_reply::snapshot_receiving; false from a member that predates it.
+    // run_pin_round(); CraftReplDev::snapshot_receiving()): installing one, short of the read gate an install left (at
+    // least the transfer's W_hi, which only the receiver knows once the round that served it is gone), or a move's
+    // joiner short of the client's swap point (pending_joiner()). Until then the client's all_committed_lsn counts only
+    // the members it writes to, so the other members would reclaim slots the joiner hasn't fetched yet. On the wire as
+    // poll_reply::snapshot_receiving; false from a member that predates it.
     bool snapshot_receiving{false};
 };
 
@@ -979,6 +981,7 @@ public:
     // pending again under a client's session until that client's swap point.
     bool pending_joiner();
     bool pending_joiner_locked();
+    bool snapshot_receiving_locked(); // snapshot_receiving(), under state_mu_
     // The client's swap point for this member (craft_client's swap point op), saved before the answer. STALE_TERM
     // outside the session.
     async_status swap_point(craft::client_hdr hdr, int64_t j);
@@ -1027,6 +1030,8 @@ public:
     std::atomic< bool > test_hold_catch_up{false};
 #endif
     // As set_peer_fetcher(), owning `f` for the device's lifetime.
+    // Whether a peer plane is wired: without one, an empty poll is no member answering, not a failed poll.
+    bool has_peer_fetcher() const { return peer_fetcher_ != nullptr; }
     void adopt_peer_fetcher(unique< CraftPeerFetcher > f) {
         owned_peer_fetcher_ = std::move(f);
         peer_fetcher_ = owned_peer_fetcher_.get();
@@ -1227,14 +1232,19 @@ public:
     // A move adding or removing `joiner` is over (HomeBlocksImpl::replace_member() answered OK): a later move adding it
     // again, after Syncs the compaction for this one didn't reach, compacts again. A new leadership forgets it too.
     void forget_joiner(craft::peer_id_t const& joiner);
-    // A move this leader runs is adding `joiner` (HomeBlocksImpl::replace_member(), before it asks HomeStore to add
-    // it). nuraft sends a joiner its snapshot before the configuration naming it is in the log: until then it is in
-    // neither the replication status nor the configuration, so a pin round can't see or poll it, and holds its pin
-    // while one is outside the configuration (joining_outside()). Forgotten with forget_joiner(), once the member is in
-    // the configuration (its join is done; the round polls it then), or once older than craft_retain_timeout_s, past
-    // which no round holds a pin anyway. Not at a new leadership: HomeBlocks learns of one on a worker, after a move
-    // of that leadership may have noted its joiner already, and clearing that would release the joiner's pin.
+    // A move is adding `joiner`: noted by the leader running it (HomeBlocksImpl::replace_member(), before it asks
+    // HomeStore to add it, again on every resend), and by every member as HomeStore's START of the move commits
+    // (CraftGroupListener::on_start_replace_member()), so a leader elected mid-move has it too. nuraft sends a joiner
+    // its snapshot before the configuration naming it is in the log: until then it is in neither the replication
+    // status nor the configuration, so a pin round can't see or poll it, and holds its pin while one is outside the
+    // configuration (joining_outside()). Forgotten once the member is in the configuration (its join is done; the
+    // round polls it then), or once the move ends (forget_joiner(), forget_joining()). Never on a timer: a long
+    // transfer would lose its pin. Not at a new leadership: HomeBlocks learns of one on a worker, after a move of that
+    // leadership may have noted its joiner already, and clearing that would release the joiner's pin.
     void note_joining(craft::peer_id_t const& joiner);
+    // The move adding `joiner` ended, completed or rolled back (CraftGroupListener's replace-member hooks): its mark
+    // goes, and only that (forget_joiner() also ends the leader's compaction for it).
+    void forget_joining(craft::peer_id_t const& joiner);
     // `members` as read from `observed`: a member in it is forgotten only if noted before then, so a list read before
     // a remove and re-add (a pin round's, across its poll) doesn't drop the new move's mark.
     std::optional< craft::peer_id_t > joining_outside(std::vector< craft::peer_id_t > const& members,
@@ -1309,14 +1319,21 @@ public:
     // Completes the install (requirement 7). Drops the whole journal, rebases the watermarks on the snapshot's (or, for
     // a control-only install, keeps this member's certified prefix), merges the control state, flushes a checkpoint,
     // persists the state with the read gate G (max(W_hi, P), or P for a control-only install), and lifts the barrier.
-    status complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p,
-                                     bool control_only);
+    // `donor_pins`: the donor's pins at or below the snapshot's L (craft_snapshot::snapshot_meta::pins), which replace
+    // this member's own there; nullopt (a donor on an older version, or a restart's completion) keeps them.
+    status
+    complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p, bool control_only,
+                              std::optional< std::vector< craft_snapshot::snapshot_pin > > const& donor_pins = {});
     // Whether the install barrier is up (also after a restart that found one in progress).
     // Lifts catch_up_held_; after a completed install (`installed`), with a fresh budget and the new tail as target.
     void release_catch_up_hold(bool installed);
     // A forced checkpoint for complete_snapshot_install(): checkpoint_trigger_ if wired, else HomeStore's.
     status checkpoint_for_install();
     bool snapshot_installing() const { return installing_.load(std::memory_order_acquire); }
+    // Whether this member still needs a snapshot transfer's pins (QuorumLsnReply::snapshot_receiving): installing one,
+    // its commit_lsn short of the read gate an install left, or a pending joiner. A pin round checks the member it
+    // runs on with it too: polls reach only the others.
+    bool snapshot_receiving();
     // The RAFT index of the snapshot the barrier is for, or of the last install completed (CraftDurableState).
     int64_t install_raft_idx() const {
         std::lock_guard lk{state_mu_};

@@ -2998,8 +2998,11 @@ TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn)
     // The leader changes while member 3 still lacks the slots: its round ends with its leadership, and the new leader
     // takes the pin over (CraftGroupListener::adopt_pins()). Member 3 still reports itself receiving, so the adopted
     // round holds the pin as the first did.
+    // Every process samples the leader, then all agree on it before the one it names yields: sampled after a yield, a
+    // member would wait for a leader other than the new one.
     auto const old_leader = after ? group(id)->get_leader_id() : homestore::replica_id_t{};
-    if (after && group(id)->is_leader()) {
+    ASSERT_TRUE(sync());
+    if (after && old_leader == member_id(me())) {
         auto const rd = group(id);
         auto const next = me() == 1 ? member_id(2) : member_id(1);
         rd->yield_leadership(false /* immediate_yield */, next);

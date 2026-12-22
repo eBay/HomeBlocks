@@ -207,6 +207,9 @@ private:
         // member's restart) is sent back to it.
         uint32_t next_batch{1};
         lba_t next_start{0};
+        // The donor's pins as it last served the meta (craft_snapshot::snapshot_meta::pins), in memory only, as the
+        // donor is: the record stays version 1. None from a donor on an older version, or after a restart.
+        std::optional< std::vector< craft_snapshot::snapshot_pin > > pins{};
     };
     std::optional< receive_state > recv_;
     // Every snapshot callback runs inside a hold on this, and on_destroy() leaves it before it removes the group's
@@ -237,8 +240,13 @@ private:
         // Every transfer that asked for it (start_pin_round()), guarded by pin_registry::mu: the release counts only
         // the receivers it saw, so it ends nothing a transfer admitted since relies on.
         uint64_t admissions{0};
-        // A failed round's release is proposed again by adopt_pins() at most this often (guarded by pin_registry::mu).
+        // A failed round's release, or one whose outcome is unknown, is proposed again by adopt_pins() at most this
+        // often (guarded by pin_registry::mu).
         std::chrono::steady_clock::time_point release_retry_at{};
+        // Taken over from a pin this member's rounds didn't take (adopt_pins()). It serves no transfer: the round that
+        // pinned it validated the sources for its own, which this member never saw, and the pin's release may already
+        // be in the log. A transfer of its snapshot is refused, and a newer snapshot pinned afresh.
+        std::atomic< bool > adopted{false};
     };
     // Shared with the rounds' threads, which can outlive this listener (a group destroyed mid-round).
     struct pin_registry {

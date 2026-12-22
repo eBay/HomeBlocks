@@ -53,6 +53,7 @@
 #include <boost/uuid/random_generator.hpp>
 #include <gtest/gtest.h>
 #include <homestore/crc.hpp>
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <future>
@@ -3770,6 +3771,32 @@ TEST_F(CraftRaftEntriesTest, ALaterInstallKeepsAnUnreachedReadGate) {
     ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
     EXPECT_EQ(dev_->read_gate(), 10);
     EXPECT_EQ(dev_->snapshot_last_append_lsn(), 10) << "a snapshot served from here bounds its receiver by the gate";
+}
+
+// An install replaces this member's pins at or below L with the donor's: one whose ReleaseRetain the snapshot covers
+// is gone, one the donor holds is taken; a pin past L, or of an unknown entry, is kept. And the member reports itself
+// receiving while installing, then until its commit reaches the read gate the install left.
+TEST_F(CraftRaftEntriesTest, AnInstallTakesTheDonorsPinsAndReportsReceivingToItsGate) {
+    dev_->pin_retain(10 /* L */, 1 /* digest */, 3 /* W */, 12 /* entry */);  // released in the snapshot
+    dev_->pin_retain(60 /* L */, 2 /* digest */, 5 /* W */, 150 /* entry */); // past L
+    dev_->pin_retain(70 /* L */, 3 /* digest */, 6 /* W */);                  // entry unknown
+    EXPECT_FALSE(dev_->snapshot_receiving());
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    EXPECT_TRUE(dev_->snapshot_receiving()) << "installing";
+    craft_snapshot::snapshot_meta meta{
+        .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
+    std::vector< craft_snapshot::snapshot_pin > const donor{{.raft_idx = 30, .digest = 4, .w = 2, .entry = 40},
+                                                            {.raft_idx = 90, .digest = 5, .w = 3, .entry = 120}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/10, *p, /*control_only=*/false, donor));
+    auto pins = dev_->retain_pins();
+    std::sort(pins.begin(), pins.end(), [](auto const& a, auto const& b) { return a.raft_idx < b.raft_idx; });
+    ASSERT_EQ(pins.size(), 3u) << "the released one gone, the donor's past L not taken";
+    EXPECT_EQ(pins[0], (CraftRetainPin{.raft_idx = 30, .digest = 4, .w = 2, .entry = 40}));
+    EXPECT_EQ(pins[1], (CraftRetainPin{.raft_idx = 60, .digest = 2, .w = 5, .entry = 150}));
+    EXPECT_EQ(pins[2], (CraftRetainPin{.raft_idx = 70, .digest = 3, .w = 6, .entry = -1}));
+    ASSERT_EQ(dev_->read_gate(), 10);
+    EXPECT_EQ(dev_->snapshot_receiving(), dev_->commit_lsn() < 10) << "receiving until the commit reaches the gate";
 }
 
 // The barrier names its snapshot durably: saved with it, saved again before a barrier already up returns for another

@@ -179,6 +179,57 @@ TEST(CraftSnapshotFormat, AMetaWithItsExposureIsVersion3) {
     EXPECT_FALSE(decode(v2_with_exposure.data(), v2_with_exposure.size())) << "version 2 has no exposure";
 }
 
+// A served meta carries the donor's pins at or below L too, as version 4: the exposure may be empty then, and the
+// pin set may be empty (the donor holds none, which a receiver installs as such).
+TEST(CraftSnapshotFormat, AMetaWithItsPinsIsVersion4) {
+    auto m = sample_meta();
+    m.donor = boost::uuids::string_generator()("10010203-0405-0607-0809-0a0b0c0d0e15");
+    m.pins.emplace();
+    auto const none = encode(m);
+    object_header h;
+    std::memcpy(&h, none.data(), sizeof(h));
+    EXPECT_EQ(h.version, k_version_meta_pins);
+    EXPECT_EQ(decode_as< snapshot_meta >(none), m) << "an empty exposure and no pins";
+
+    m.exposure = {1, 2, 3};
+    m.pins = std::vector< snapshot_pin >{{.raft_idx = 10, .digest = 0xabcd, .w = 90, .entry = 12},
+                                         {.raft_idx = 30, .digest = 0x1234, .w = -1, .entry = 42}};
+    auto const served = encode(m);
+    EXPECT_EQ(decode_as< snapshot_meta >(served), m);
+    EXPECT_FALSE(decode_as< snapshot_meta >(encode(snapshot_meta{sample_meta()})).pins) << "version 1 carries none";
+
+    // A pin's RetainFrom follows its snapshot and is at or below L; its W is a watermark.
+    auto bad = [&m](snapshot_pin p) {
+        auto b = m;
+        b.pins = std::vector< snapshot_pin >{p};
+        auto const buf = encode(b);
+        return !decode(buf.data(), buf.size());
+    };
+    EXPECT_TRUE(bad({.raft_idx = 0, .digest = 1, .w = 5, .entry = 3})) << "no snapshot at 0";
+    EXPECT_TRUE(bad({.raft_idx = 10, .digest = 1, .w = 5, .entry = 10})) << "entry at its snapshot";
+    EXPECT_TRUE(bad({.raft_idx = 10, .digest = 1, .w = 5, .entry = 43})) << "entry past L";
+    EXPECT_TRUE(bad({.raft_idx = 10, .digest = 1, .w = -2, .entry = 12})) << "not a watermark";
+    EXPECT_FALSE(bad({.raft_idx = 10, .digest = 1, .w = 5, .entry = 42}));
+
+    // Cut short, or sealed as version 3, it is refused.
+    auto cut = served;
+    cut.resize(cut.size() - 1);
+    std::memcpy(&h, cut.data(), sizeof(h));
+    h.payload_size = static_cast< uint32_t >(cut.size() - sizeof(h));
+    h.payload_crc = crc32_ieee(0 /* the format's seed */, cut.data() + sizeof(h), h.payload_size);
+    h.header_crc = 0;
+    h.header_crc = crc32_ieee(0 /* the format's seed */, reinterpret_cast< unsigned char const* >(&h), sizeof(h));
+    std::memcpy(cut.data(), &h, sizeof(h));
+    EXPECT_FALSE(decode(cut.data(), cut.size())) << "a pin cut short";
+    auto v3 = served;
+    std::memcpy(&h, v3.data(), sizeof(h));
+    h.version = k_version_meta_exposure;
+    h.header_crc = 0;
+    h.header_crc = crc32_ieee(0 /* the format's seed */, reinterpret_cast< unsigned char const* >(&h), sizeof(h));
+    std::memcpy(v3.data(), &h, sizeof(h));
+    EXPECT_FALSE(decode(v3.data(), v3.size())) << "version 3 has no pins";
+}
+
 TEST(CraftSnapshotFormat, BatchAndTrailerRoundTrip) {
     auto const b = sample_batch();
     EXPECT_EQ(decode_as< region_batch >(encode(b)), b);
