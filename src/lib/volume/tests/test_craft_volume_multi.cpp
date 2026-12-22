@@ -2756,7 +2756,9 @@ TEST_F(CraftVolumeMultiTest, AJoinerAfterTheReclaimGetsASnapshot) {
 // end of its transfer until the client swaps it in: the client's all_committed_lsn counts only the members it writes
 // to, so without the pin the donors reclaim slots the joiner hasn't fetched, and a joiner whose catch-up lags past a
 // checkpoint is left holding Syncs that name slots no journal has. The joiner reports itself receiving until it
-// reaches the client's swap point (RsCommitLsnReply::snapshot_receiving), and the pin round holds the pin until then.
+// reaches the client's swap point (RsCommitLsnReply::snapshot_receiving), and the pin round holds the pin until then:
+// past craft_retain_timeout_s and craft_retain_max_slots, which only report it, and across a leader change, after which
+// the new leader takes the pin over (CraftGroupListener::adopt_pins()) and releases it once the joiner is swapped in.
 TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn) {
     if (num_members() != 4) { GTEST_SKIP() << "needs a fourth member, as CraftVolumeMultiReplaceTest runs it"; }
     // On, on every member, and back as they were on every way out. Batches of 1 MiB in regions of 2 MiB, as above.
@@ -2766,6 +2768,8 @@ TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn)
         uint32_t region_mb{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)};
         bool compaction{HB_DYNAMIC_CONFIG(craft_log_compaction_enabled)};
         uint32_t interval_s{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+        uint32_t retain_timeout_s{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
+        uint64_t retain_max_slots{HB_DYNAMIC_CONFIG(craft_retain_max_slots)};
         ~restore_settings() {
             HB_SETTINGS_FACTORY().modifiable_settings([this](auto& s) {
                 s.craft_snapshot_enabled = snapshots;
@@ -2773,6 +2777,8 @@ TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn)
                 s.craft_snapshot_region_mb = region_mb;
                 s.craft_log_compaction_enabled = compaction;
                 s.craft_log_compaction_interval_s = interval_s;
+                s.craft_retain_timeout_s = retain_timeout_s;
+                s.craft_retain_max_slots = retain_max_slots;
             });
         }
     } const restore;
@@ -2782,6 +2788,11 @@ TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn)
         s.craft_snapshot_region_mb = 2;
         s.craft_log_compaction_enabled = true;
         s.craft_log_compaction_interval_s = 1;
+        // Far below what the joiner's hold takes (each check waits 6 s, and the donors write 300 slots past W): the pin
+        // must outlive both. A member that dropped it on a timer, or a round that released it at its timeout, would
+        // let the donors reclaim what the joiner lacks (C2).
+        s.craft_retain_timeout_s = 2;
+        s.craft_retain_max_slots = 50;
     });
     auto handler = std::make_shared< test_common::FakeExposureHandler >();
     hb()->set_craft_handler(handler);
@@ -2983,6 +2994,36 @@ TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn)
         LOGINFO("C2: member {} reclaimed through {} (pin held)", me(), dev->reclaimed_upto());
     }
     ASSERT_TRUE(sync());
+
+    // The leader changes while member 3 still lacks the slots: its round ends with its leadership, and the new leader
+    // takes the pin over (CraftGroupListener::adopt_pins()). Member 3 still reports itself receiving, so the adopted
+    // round holds the pin as the first did.
+    auto const old_leader = after ? group(id)->get_leader_id() : homestore::replica_id_t{};
+    if (after && group(id)->is_leader()) {
+        auto const rd = group(id);
+        auto const next = me() == 1 ? member_id(2) : member_id(1);
+        rd->yield_leadership(false /* immediate_yield */, next);
+        EXPECT_TRUE(wait_until([&rd] { return !rd->is_leader(); })) << "the leader yields";
+        LOGINFO("C2: member {} yields the leadership to {}", me(), boost::uuids::to_string(next));
+    }
+    ASSERT_TRUE(sync());
+    if (after) {
+        EXPECT_TRUE(wait_until([&id, &old_leader] {
+            auto const leader = group(id)->get_leader_id();
+            return !leader.is_nil() && leader != old_leader;
+        })) << "a new leader";
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 1 || me() == 2) {
+        auto vol = hb()->get_volume(id);
+        std::this_thread::sleep_for(std::chrono::seconds(6)); // the sweep adopts, and its round turns
+        auto const dev = (*vol)->craft_dev();
+        EXPECT_TRUE(held(*dev)) << "the new leader holds the pin for the joiner: reclaimed through "
+                                << dev->reclaimed_upto();
+        LOGINFO("C2: member {} reclaimed through {} (pin held across the leader change)", me(), dev->reclaimed_upto());
+    }
+    ASSERT_TRUE(sync());
+
     if (me() == 3) {
         auto vol = hb()->get_volume(id);
         (*vol)->craft_dev()->test_hold_catch_up.store(false);
@@ -3010,7 +3051,7 @@ TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn)
     ASSERT_TRUE(sync());
 
     // The client swaps member 3 in at J = k_hi + 1 and writes to the new set: member 3 is no longer receiving, so the
-    // leader releases the pin, and the donors reclaim past W.
+    // leader's adopted round releases the pin, and the donors reclaim past W.
     constexpr int64_t k_next = k_hi + 2;
     if (me() == 3) {
         auto vol = hb()->get_volume(id);
