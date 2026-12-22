@@ -1,37 +1,41 @@
 # Finishing resync: status and plan
 
-**Measured against:** `dev/v6.x` at 1179d8c (after #251), on 2026-12-11. The design is [resync.md](resync.md).
+**Measured against:** `dev/v6.x` at 3b08cf9 (after #256), on 2026-12-22. The design is [resync.md](resync.md).
 [s7-departures.md](s7-departures.md) audits S7's code against it; its items are cited below as "dep. 1.1" and so on.
 
 This page lists what each resync case still needs, the order to do it in, and the decisions that need an owner.
 
-## Merged since the previous version (2026-12-10)
+## Merged since the previous version (2026-12-11)
 
 - **HomeBlocks:**
-  - #244: CI flakes; requires HomeStore 8.4.1.
-  - #246: a fetched slot's bytes are written from an aligned buffer.
-  - #247: Case 6 ships. Snapshots and RAFT-log compaction are on by default, with an end-to-end test of a member
-    silenced past the cap, Case 8 tests, and the donor named in the snapshot's meta so an interrupted install resumes.
-  - #248: a long journal walk no longer nests one resume per slot.
-  - #251: Case 7. `replace_member`, the joiner rule (`first_target`), the exposure in the snapshot (meta v3), and the
-    rollback of a move whose add fails.
-- **craft_client #15 (0.9.1):** the `SWAP_POINT` op. Every login tells each member its dLSN `L` as the swap point.
-- **block_mgr2 #16:** `MigrateVolume` calls `replace_member`, one move per partition at a time.
-- **UBD re-login:** craft_client 0.9.0, ublkpp 0.44, ublk_nublox #169.
+  - #252: a stale reclaim floor no longer strands slots catch-up already holds (BH-020).
+  - #253: `get_status(id)` reports a volume's data used, RAFT group and CRAFT session.
+  - #254: the client-liveness watchdog ticks from HomeBlocks' CRAFT sweep, not a timer per device: a restart no
+    longer deadlocks both worker reactors.
+  - #255 (6.0.63): step 1 of the previous plan. A move compacts the RAFT log through its newest Sync before it adds
+    its member, so the joiner gets a snapshot instead of replaying reclaimed history. block_hammer's five move
+    scenarios, which all failed on `reclaimed_below`, pass.
+  - #256 (6.0.64): a move's joiner keeps its transfer's pin until the client swaps it in, and reports
+    `snapshot_receiving` in its poll reply meanwhile.
+- **HomeStore #961 (8.4.3):** `replace_member` counts a peer live only if it answered the leader lately. A move with a
+  voter other than `out` down is refused with `QUORUM_NOT_MET`, instead of demoting `out` and leaving the group
+  without a live majority. HomeBlocks takes it in #258.
+- **craft_client #16:** a read refreshes the members it skipped before it fails.
+- **ublkpp #26:** the example disk logs in again on `STALE_TERM` (`--craft_relogin`).
 
 ## Status by case
 
 | Case | Built | Left |
 |---|---|---|
 | 1. A replica misses a write | Done: the client's Missing map and read routing. | — |
-| 2. Healing a lagging replica | Done, and wired in production: watchdog and periodic rounds, async catch-up (#200), bytes served from the journal over HomeStore's data RPC (#237–#239, #241), written aligned (#246). | Login and background rounds fetch each unresolved slot from every peer (`fetch_from_quorum`): the probe and the one-holder fetch of §4.2 aren't built. |
+| 2. Healing a lagging replica | Done, and wired in production: watchdog and periodic rounds, async catch-up (#200), bytes served from the journal over HomeStore's data RPC (#237–#239, #241), written aligned (#246), no stranding on a stale floor (#252). | Login and background rounds fetch each unresolved slot from every peer (`fetch_from_quorum`): the probe and the one-holder fetch of §4.2 aren't built. |
 | 3. A write fails | Resolved at the next login (craft_client #6). | Background rounds still issue Empty verdicts mid-session (decision 1). |
 | 4. Login | Done: the fenced poll, the Sync and `InternalLogin` v2, the persisted fence (#227, #228). | No unfenced pre-sync (dep. 2.1). Reads and `keep_alive` aren't held by the poll's fence (dep. 3.11). Any client token takes the volume (dep. 1.4). |
 | 5. Login aborted | Done: `LoginAborted` and the new leader's cleanup. | A forwarded `LoginAborted` carries no RAFT term (dep. 3.4; liveness only). |
-| 6. Snapshot past retention | Done for a member behind the RAFT log: snapshots and compaction on by default, with an end-to-end test (#247). | The retention cap stays 0 until C2. Compaction runs only past a member the cap left behind, so it never runs while the cap is 0 (see step 1). |
-| 7. New member joins | Built (#251, craft_client #15, block_mgr2 #16): a move runs end to end in HomeBlocks' multi-process tests. | A joiner that replays the RAFT log gets no history the journals reclaimed (step 1). The follow-ups in step 3. |
+| 6. Snapshot past retention | Done for a member behind the RAFT log (#247). C2, a member current on RAFT but behind on data, is prevented: #256 merged, #258 in review. | The retention cap stays 0: it needs a replicated compaction point that bounds its reclaim (step 2). |
+| 7. New member joins | Done (#251, #255, #256, craft_client #15, block_mgr2 #16): the joiner gets a snapshot and keeps its pin until the client swaps it in. | The follow-ups in step 3. |
 | 8. Snapshot interrupted | Done: the receiver resumes from its region cursor and from the same donor, and starts over on a new snapshot (#247, with tests). | A nuraft limitation, documented in #247's test. |
-| 9. UBD disappears | Done, on by default: the lease, the stand-in and its healing (#242). UBD logs in again after `STALE_TERM` (ublk_nublox #169). | — |
+| 9. UBD disappears | Done, on by default: the lease, the stand-in and its healing (#242), the watchdog off the reactors (#254). UBD logs in again after `STALE_TERM` (ublk_nublox #169). | — |
 
 Not built for any case: resync alerts (counters and gauges exist, alerts don't; §4.11, G19), rate limits on catch-up
 and snapshot traffic (G11, G13), divergence detection (G3), and defaults measured on a test cluster (G15).
@@ -41,30 +45,29 @@ and resync progress; and these documents match the code.
 
 ## Plan, in order
 
-### 1. A joiner's history (HomeBlocks; the compaction-follows-reclaim fix, in progress)
+### 1. Finish C2 (HomeBlocks #258)
 
-A member that joins by replaying the RAFT log, the usual path, applies CreateVolume and every Sync, and fetches the
-slots the Syncs mark missing. The other members already reclaimed their journals up to `all_committed_lsn`, so every
-slot below that is answered `reclaimed_below` and is never filled. The joiner stays pending: no data is lost, but the
-partition runs on two copies once `out` leaves.
+A member current on RAFT but missing reclaimed data never gets a snapshot from nuraft. Rather than have the leader
+force one, the journals never reclaim past such a member, so a member missing reclaimed data is always behind the log
+(resync.md §4.9):
 
-Nothing makes nuraft send this joiner a snapshot: the leader compacts the RAFT log only past a member the retention cap
-left behind (`claim_log_compaction()`). With the cap at 0, that never happens, and a CRAFT log, which holds only
-control entries, otherwise keeps everything back to CreateVolume.
+- A member in the client's set holds `all_committed_lsn`, and so the reclaim, itself, down or not.
+- A move's joiner holds its transfer's pin until the client swaps it in (#256, merged).
+- **#258 (in review):** no timer drops a pin, and the leader adopts a pin none of its rounds holds (a former leader's,
+  or one whose release failed). It also takes HomeStore 8.4.3 (#961).
+- A member stuck anyway (`craft_catch_up_reclaimed_below` set) is recovered by a partition move.
 
-The fix is only about when the compaction runs: keep the RAFT log trimmed once the data journal has reclaimed
-anything, so a new member always gets a snapshot. The leader compacts through the newest Sync at or below the
-group-wide reclaim point, as §4.9 says. (The manual compaction calls HomeStore's log-store compact directly, so
-nuraft's `num_reserved_log_items` doesn't hold it back.) A joiner is then behind the log whenever the
-journals no longer hold what it needs, and nuraft sends it a snapshot. A member that is only briefly behind still
-replays the log: its `commit_lsn` holds `all_committed_lsn`, which holds the reclaim, which holds the compaction.
+The earlier plan, a follower asking the leader for a snapshot (HomeStore #958, HomeBlocks #257), is dropped: nuraft
+supports it only for a member behind the log start, and the leader exits (`_sys_exit` in
+`create_sync_snapshot_req()`) when its last snapshot is older than the follower's log. #257 and HomeStore #958 close
+once #258 merges.
 
-### 2. C2: a snapshot for a member current on RAFT (HomeStore, then HomeBlocks)
+### 2. The retention cap (HomeBlocks; design first)
 
-- **HomeStore:** send a snapshot to one member (open question 14): re-add it as a fresh learner, or a leader-side
-  request to snapshot one peer. `replace_member(C, C)` keeps C's RAFT position.
-- **Then HomeBlocks and craft_client:** a member that gets `reclaimed_below` says so in its poll reply; the leader
-  asks for its snapshot. Then the retention cap can be set.
+The cap reclaims before a compaction puts the member it passes behind the log, so it would recreate C2. It stays 0
+until a replicated compaction point bounds its reclaim: the reclaim may pass a member only once the RAFT log is
+compacted past it, on every member. Until then a member down for long holds every other member's journal, which only
+costs space. Its size and owner are decision 3.
 
 ### 3. Case 7 follow-ups (HomeBlocks, OM)
 
@@ -88,13 +91,14 @@ See "Decisions needed".
 - **Bugs found meanwhile:**
   - `JournalVirtualDev::remove_journal_chunks()` calls `DeviceManager::remove_chunk_locked()` without
     `m_vdev_mutex`.
-  - `DeviceManager::create_chunk()` keeps the chunk id it took when every device is full.
   - `cp_flush` writes the superblock of a group being destroyed (dep. 1.5; HomeBlocks works around it).
+  - Fixed: `DeviceManager::create_chunk()` keeping the chunk id it took when every device is full (#951, 8.4.1), and
+    the `replace_member` quorum check counting a silent peer (#961, 8.4.3).
 
 ### 6. Before GA
 
 - The §4.11 metrics on the REST endpoint, with alerts on member lag, time since `commit_lsn` last moved, and the
-  journal budget (G19).
+  journal budget (G19). `get_status(id)` (#253) has the per-volume numbers.
 - Rate limits on catch-up and snapshot traffic (G11, G13).
 - A divergence check, at least a byte-for-byte verifier in tests (G3).
 - The peer plane's authentication, now that it runs over HomeStore's data RPC (G2).
@@ -120,7 +124,7 @@ See "Decisions needed".
 - `api.md`, `rpcs.md` and `subtasks.md` where they contradict the code (dep. §6).
 - The protocol changes upstreamed to the wiki (open question 6).
 
-**Critical path:** step 1, then step 2 (HomeStore first), with step 3 alongside. Step 6 gates GA.
+**Critical path:** step 1 (#258), with step 3 alongside. Step 2 only gates turning the cap on. Step 6 gates GA.
 
 ## Decisions needed
 
@@ -130,8 +134,10 @@ See "Decisions needed".
    delivered, which rests on `REPLICA_DOWN` meaning "never delivered" (G5), as craft_client #6 restored. Proposed:
    keep them, state the rule in §4.5, and make `request_resolution` return `not_supported`, since craft_client no
    longer calls it. The alternative is fill-only rounds, as §4.5 says, leaving such slots to the next login.
-2. **How HomeStore sends a snapshot to a member current on RAFT** (open question 14), with HomeStore's owners.
-3. **Rollout:** the retention cap's size, and who owns the cap (open question 7).
+2. ~~**How HomeStore sends a snapshot to a member current on RAFT**~~ (open question 14). **Decided:** it doesn't; C2
+   is prevented instead (step 1).
+3. **Rollout:** whether the retention cap is needed at all, its size, and who owns it (open question 7). It needs the
+   replicated compaction point first (step 2).
 4. **Two joiners at once** (step 3): how two pending joiners of one partition settle.
 5. **The client-token rule** (dep. 1.4).
 6. **A multi-node test environment** for the system tests.

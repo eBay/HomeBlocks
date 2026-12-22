@@ -15,8 +15,9 @@
 > from this design. [s7-departures.md](s7-departures.md) lists each departure, why it was made, and the work it needs.
 > Several departures are intentional, and this design should adopt them. Payload transfer (§4.3, E2) is built
 > (#237–#239, #241). Detached operation (Case 9, §4.10) is built (#242), and Case 6's compaction and retention cap
-> (#243) are built and off by default. [resync-plan.md](resync-plan.md) gives each case's status and the plan to
-> finish resync.
+> (#243) are built and off by default. Case 7 is built (#251), and a move's joiner gets a snapshot (#255, #256). C2 is
+> prevented rather than recovered: no member is stranded past the reclaim (#256, #258 in review; §4.9).
+> [resync-plan.md](resync-plan.md) gives each case's status and the plan to finish resync.
 
 ## Overview: resync by case
 
@@ -387,8 +388,8 @@ sequenceDiagram
   leader simply serves the snapshot again (Case 8).
 - **Cost:** proportional to the volume's mapped data, whatever the gap. Region-level deltas are a later
   optimization.
-- **One case needs an explicit trigger:** a replica that applied every RAFT entry but whose data still fell behind
-  (C2). Compaction alone never makes nuraft send it a snapshot, so the leader must make nuraft send it one (§4.9; not built, needs HomeStore).
+- **One case is prevented rather than handled:** a replica that applied every RAFT entry but whose data still fell
+  behind (C2). nuraft would never send it a snapshot, so the journals never reclaim past such a member (§4.9, C2).
 
 ### Case 7: New member joins
 
@@ -410,7 +411,8 @@ the member in place while I/O keeps running.
      endpoint;
    - **the RAFT log**: IN applies a CreateVolume that doesn't list it, and creates its replica as a joiner. It then
      fetches the slots each Sync marks missing. Only slots still in the other members' journals can be fetched this
-     way, so this path also needs the RAFT log compacted to the reclaim point (§4.9).
+     way, so before it adds IN the leader compacts its RAFT log through its newest Sync (#255): IN is then behind the
+     log and gets a snapshot, and replays only the Syncs proposed after it.
 4. **IN is a pending joiner** until it holds every slot below the first one the client sends it: its `commit_lsn`
    reaches `first_target - 1`. `first_target` is the lowest dLSN the client wrote to it directly, or the swap point
    `J` the client tells it with the `SWAP_POINT` op (every login tells each member its `L`). A partition with no
@@ -574,7 +576,7 @@ sequenceDiagram
 | Topic | Decision | Rejected |
 |---|---|---|
 | Login fence (C1) | Lifts only on a committed InternalLogin or LoginAborted, with a pre-sync before fencing (Cases 4–5) | A timeout release, which loses acknowledged writes when a login is slow; relying on the attach layer alone |
-| Snapshot path | nuraft's snapshot mechanism on the volume's RAFT group, with HomeBlocks' content through the listener callbacks, modeled on HomeObject (Cases 6–8, §4.9). RAFT-log compaction follows the journal cleanup floor; a member current on RAFT but behind on data is sent a snapshot on request (C2, open question 14) | A CRAFT peer-plane snapshot stream (the earlier option b′): a second transport with new wire ops (§6) |
+| Snapshot path | nuraft's snapshot mechanism on the volume's RAFT group, with HomeBlocks' content through the listener callbacks, modeled on HomeObject (Cases 6–8, §4.9). A move compacts the RAFT log before it adds its member (#255); a member current on RAFT but behind on data is prevented, not recovered (C2) | A CRAFT peer-plane snapshot stream (the earlier option b′): a second transport with new wire ops (§6) |
 | Snapshot receive | Merge onto the existing B-tree; every batch replaces its whole LBA range | Open question 9 |
 | Failed writes | Error to the application, which (XFS) goes offline; the volume detaches and the slot is filled or marked Empty at the next login (Case 3) | UBD resending the write; a mid-session leader resolution round |
 | Who drives resync | The CRAFT BM side (leader BM); data moves BM to BM | UBD driving or carrying resync |
@@ -1116,11 +1118,12 @@ by the retention cap below, in which case a receiver that has not finished start
   or fetching the writes after one. The cap is a **local** decision, so it cannot tell *silent* from *slow*: a live
   member that is merely slow can be pushed to a snapshot too. Set `R` well above the expected catch-up lag. Open
   question 7 asks whether the leader should own the decision instead.
-- **RAFT log compaction follows the floor** (`docs/craft/subtasks.md` S8). The leader compacts the RAFT log below
-  the `SyncRSCommitLSN` entry whose watermark is at or below the floor (HomeStore's `trigger_snapshot_creation`).
-  A member that missed writes now reclaimed has then also missed compacted RAFT entries, so nuraft sends it a
-  snapshot (§4.9) with no separate trigger: returning voters and joiners alike. The exception is a member that
-  applied every RAFT entry but whose data still fell behind (C2); §4.9 gives it an explicit trigger.
+- **RAFT log compaction and the floor** (`docs/craft/subtasks.md` S8). The design had the leader compact the RAFT
+  log below the `SyncRSCommitLSN` entry whose watermark is at or below the floor (HomeStore's
+  `trigger_snapshot_creation`). As built, the compaction runs where a member would otherwise replay reclaimed history:
+  before a move adds its member (#255), and past a member the retention cap left behind (#243). The reclaim itself
+  never passes a member that still needs the slots (C2, §4.9), so a member missing reclaimed data is always behind
+  the compacted log and nuraft sends it a snapshot.
 
 ### 4.9 Baseline resync (snapshot) and large gaps
 
@@ -1141,29 +1144,34 @@ streamed the snapshot over the CRAFT peer plane instead; §6 says why that was d
 
 #### Triggers
 
-- **Compaction (the common case).** RAFT-log compaction follows the journal cleanup floor (§4.8), so a member that
-  is past retention is also behind the compacted RAFT log, and nuraft sends it a snapshot. This covers returning
-  voters and joiners (Case 7).
-  - **It must follow the floor unconditionally:** the leader compacts through the newest Sync at or below the
-    group-wide reclaim point, whether or not the retention cap left a member behind. A joiner that replays the log
-    from CreateVolume otherwise fetches its history slot by slot, and every slot the journals already reclaimed
-    answers `reclaimed_below`. #243 compacts only past a member the cap left behind, so with the cap at 0 it never
-    compacts; the compaction-follows-reclaim fix (in progress) closes this.
-  - nuraft's `num_reserved_log_items` doesn't hold this back: the manual compaction (`trigger_snapshot_creation`
-    with a compact index) calls HomeStore's log-store compact directly. Only when it runs matters: keep the RAFT log
-    trimmed once the data journal has reclaimed anything, so a new member always gets a snapshot.
-  - A member that is only briefly behind still replays the log: its `commit_lsn` holds `all_committed_lsn`, which
-    holds the reclaim, which holds the compaction.
-- **A member current on RAFT but behind on data (C2).** It applied every RAFT entry, so compaction never makes
-  nuraft send it a snapshot, while every fetch answers `reclaimed_below`. The member reports this in its probe
-  replies; the leader then removes it from the group and adds it back as a **fresh** learner, which makes nuraft
-  send a snapshot, and promotes it back once it passes the gate. Until then it has nuraft priority 0 so it cannot
-  become leader. `replace_member(C, C)` does **not** do this: HomeStore's `replace_member` keeps an incoming
-  member that already exists (it ignores `SERVER_ALREADY_EXISTS`), so C keeps its RAFT log position and nuraft has
-  no reason to send a snapshot. The sequence is `remove_member(C)`; C destroys its local RAFT state for the group
-  (log and snapshot context; its CRAFT journal is dropped at install anyway); `add_member(C)` as a learner. Whether
-  HomeStore supports re-adding a removed member id this way, or needs an explicit force-snapshot call, is open
-  question 14.
+- **A move's joiner (Case 7, #255).** Before it adds its member, the leader compacts its RAFT log through its newest
+  Sync (`log_ready_for_joiner()`); `replace_member` answers `operation_in_progress` until then, and the caller
+  resends. The joiner is behind the log, so nuraft sends it a snapshot, and it replays only the Syncs proposed after
+  it.
+  - Through the newest Sync, not the reclaim point: the reclaim follows the client's `all_committed_lsn` and goes on
+    after the add, so a Sync above today's reclaim may name slots reclaimed by the time the joiner asks for them.
+  - On demand, not every interval: each compaction forces two checkpoints, and only a member a move adds replays the
+    log from its start. A member behind the target that replied within `craft_log_compaction_interval_s` is
+    replaying, so the claim waits for it; one silent that long isn't waited for (back, it gets a snapshot).
+  - nuraft's `num_reserved_log_items` doesn't hold this back: the manual compaction calls HomeStore's log-store
+    compact directly.
+- **A member the retention cap left behind (#243).** The leader compacts past it, so nuraft sends it a snapshot. The
+  cap is 0 by default and stays so (C2 below).
+- **A member current on RAFT but behind on data (C2): prevented, not triggered.** It applied every RAFT entry, so
+  nuraft never sends it a snapshot, while every fetch would answer `reclaimed_below`. Rather than have the leader
+  force a snapshot, the journals never reclaim past such a member:
+  - The reclaim follows the client's `all_committed_lsn`. A member in the client's set holds it itself, down or not
+    (craft_client `advance_synced`).
+  - A move's joiner isn't in the client's set until the client swaps it in. Its transfer's `RetainFrom` pin holds
+    the reclaim until it has caught up and no longer reports `snapshot_receiving` in its poll reply (#256).
+  - No pin is dropped on a timer, and the leader takes over a pin none of its rounds holds: a former leader's, or one
+    whose release failed (#258, in review). Past `craft_retain_timeout_s` / `craft_retain_max_slots` a pin is logged
+    and kept.
+  - The retention cap would reclaim before a compaction puts the member behind the log, so it stays off until a
+    replicated compaction point bounds its reclaim.
+  - A member stuck anyway (`craft_catch_up_reclaimed_below` set) is recovered by a partition move. Leaving the group
+    frees its pin.
+  - Asking for a snapshot was tried and dropped (HomeStore #958, HomeBlocks #257; §6).
 
 #### The snapshot context (`create_snapshot`, `last_snapshot`, `apply_snapshot`)
 
@@ -1447,7 +1455,7 @@ N = 3, members A, B, C, leader A unless stated.
 | **Login leader crashes after fencing** | B and C remain fenced and reject both sessions. The new RAFT leader sees `fence_term > session_term` in its own state or its probes, commits `LoginAborted{term}`, and the old owner is re-admitted. Alternatively, the new client retries and the new leader runs a fresh login. | The owner is wedged only until a new leader is elected. If RAFT has no quorum, until it regains one (the accepted trade-off). |
 | **Leader change mid-round** | The old leader's proposal fails or never commits. Its probes carried the old RAFT term, so they are ignored. The new leader's next trigger runs a fresh round. | No partial verdict ever takes effect. Rounds are atomic at the entry. |
 | **C down for an hour (past retention)** | The RAFT log was compacted with the cleanup floor, so C is behind it and the leader's nuraft sends C a snapshot: control state and `W`, then every LBA region. C then fetches the writes above `W` from any member. The leader keeps C at priority 0 throughout. | Re-admitted when its `commit_lsn` certificate reaches the client's view. No promotion gate, because C is already a voter. |
-| **C online but its data path failed for hours** (current on RAFT) | Every RAFT entry was applied, but fetches kept failing until retention passed C, after which it gets `reclaimed_below` and says so in its probe replies. Compaction alone would never send C a snapshot, so the leader has nuraft send C a snapshot (open question 14); C then installs it as above. | The C2 case: recovered, not stuck. C could not win an election meanwhile (priority 0). |
+| **C online but its data path failed for hours** (current on RAFT) | Every RAFT entry was applied, but fetches kept failing. C is in the client's set, so its `commit_lsn` holds `all_committed_lsn` and the reclaim: retention never passes C, and C catches up from the journals once its data path works. | The C2 case: prevented. The journals grow meanwhile (§4.8). |
 | **The leader crashes mid-snapshot** | The new leader's nuraft sends C a snapshot of its own, with a new snapshot index. C sees the new index and starts over; every batch replaces its whole range, so what the old leader sent is overwritten. If C itself crashes instead, it resumes the same snapshot from its saved region cursor. | Correct, at the cost of a restart. |
 | **Client vanishes** | The watchdog round heals up to `F_seen`. After the lease A asks B and C; neither heard from the client within it, so `InternalLogout` commits, and the stand-in login converges everyone to `max(quorum.last_append)`. Once a lease, while a member is behind, A proposes that watermark again. | The volume is fully converged before the next attach, so the next login is cheap. |
 | **The client is cut off from A only** | A hears nothing for the lease and asks B and C. B heard from the client within the lease, so the session stays, and A asks again once B's word is a lease old. | A working client keeps its session. Its writes still reach a quorum (B and C). |
@@ -1483,13 +1491,17 @@ snapshot is the baseline. Revisit once outage-length and volume-size data are av
 state only and a data-side trigger (`reclaimed_below`). It would let any healthy member be the source and would
 cover the C2 member without a membership change. *Rejected:* it is a second snapshot transport, with new wire ops,
 leases, pins and source selection, when nuraft already provides one on the volume's RAFT group, and the team's
-plan (`subtasks.md` S8, S10) specifies nuraft's snapshot callbacks modeled on HomeObject. The C2 member is handled
-by re-adding it as a learner instead (§4.9).
+plan (`subtasks.md` S8, S10) specifies nuraft's snapshot callbacks modeled on HomeObject. The C2 member is prevented
+instead (§4.9).
 
-**Other ways to force a nuraft snapshot for the C2 member.** Setting the follower's `receiving_snapshot` flag in
-`srv_state` (through our state manager and a group restart, or a small NuRaft fork API), or a leader-side fork API
-marking a peer as needing a snapshot. *Rejected for now:* both need NuRaft changes; `replace_member` already exists
-and is needed for S10 anyway.
+**Forcing a nuraft snapshot for the C2 member.** Re-adding it as a fresh learner, setting the follower's
+`receiving_snapshot` flag in `srv_state`, or a leader-side API marking a peer as needing a snapshot. The flag was
+built (HomeStore #958's `request_snapshot()`, HomeBlocks #257) and dropped in review: nuraft supports it only for a
+member behind the log start. After the follower's deny, the leader goes straight to `create_sync_snapshot_req()`,
+which calls `_sys_exit(-1)` when its last snapshot is older than the follower's last log index, the usual case for a
+current follower. A frozen follower needed for the quorum blocks the newer commit an installable snapshot needs. And
+the flag is persisted, and the role checked, outside nuraft's lock. *Rejected:* fixing those means changing nuraft;
+preventing C2 needs no HomeStore or nuraft change (§4.9).
 
 **Followers veto the logout at pre-commit.** The leader would propose `InternalLogout` on its own lease, and a
 follower that still hears from the client would refuse the entry in `on_pre_commit`. *Rejected:* RAFT can't do
@@ -1535,8 +1547,8 @@ forecloses it. Its `appended_upto` watermark is computable from the same Missing
   command: hash the index per member at a quiesced `commit_lsn`).
 - Leader failover mid-round; member restart mid-catch-up; member down past retention leading to snapshot.
 - **Snapshot:** a member past retention is RAFT-log-behind after compaction and receives a nuraft snapshot,
-  then fetches the writes above `W`. A member current on RAFT but data-behind is re-added as a learner and recovers
-  the same way (the C2 case). The leader crashes mid-transfer and the receiver starts over with the new leader. The
+  then fetches the writes above `W`. A move's joiner keeps its transfer's pin until the client
+  swaps it in, and a pin survives its timeouts and a leader change (the C2 case). The leader crashes mid-transfer and the receiver starts over with the new leader. The
   receiver crashes and resumes from its region cursor. A corrupt object header or payload is detected and asked
   for again. Empty verdicts in `(W, S]` reach the receiver, so a member holding a late copy of a voided slot does
   not apply it. A member installing a snapshot rejects client IO and cannot become leader.
@@ -1553,7 +1565,7 @@ Run the suites under TSAN (`tsan.supp` exists). The catch-up task, the commit wo
 
 > **Status (2026-11-18).** Overlaps with work merged meanwhile: A's apply ordering landed as #211 (InternalLogin v2
 > truncation and `LoginAborted` are not on `dev/v6.x`); B overlaps #206; C overlaps #212. S8a and S8b are closed.
-> The snapshot work is SN1–SN4. For the status as of 2026-12-11 and the remaining work, see
+> The snapshot work is SN1–SN4. For the status as of 2026-12-22 and the remaining work, see
 > [resync-plan.md](resync-plan.md).
 
 Each PR is small and testable with the existing mock scaffold (`src/lib/craft/tests/`). Target: **≥ 80% line
@@ -1574,7 +1586,7 @@ coverage** for `src/lib/craft/` and for every function a PR adds or changes (the
 | **SN1. Snapshot context** | HomeBlocks | #221 (merged) | `CraftGroupListener` forwards the snapshot callbacks to `CraftReplDev`, and creates the volume from object `0 | 0` on a member that has none (bootstrap); `create_snapshot` / `last_snapshot` / `apply_snapshot` persist the context in a per-volume superblock | — |
 | **SN2. Snapshot donor** | HomeBlocks | #221 (merged) | Object id codec, sealed object header, the region iterator in `read_snapshot_obj` (metadata, checksum-verified region batches, trailer with `W_hi`, resend and resume), `free_user_snp_ctx`; on the first object 0 of a context: pin `RetainFrom{W, L}`, wait for every journal source (not snapshot recipients) to apply it, then validate the retained tail, otherwise clear it and regenerate the snapshot; clear the pin when no transfer of `L` is active and every member reached `W` | — |
 | **SN3. Snapshot receiver** | HomeBlocks | #221 (merged) | `write_snapshot_obj`: control-only install when `W` is below its own `commit_lsn` (uncertified tail dropped, reads gated); install barrier with drain and install epoch, range replace, resume on the same transfer identity only, resumable region cursor persisted after a checkpoint flush, completion (whole journal dropped, `journal_floor = W`, `commit_lsn = W`, `(W, S]` missing), IO gate while installing and a persisted read gate up to `G` after; control-state merge with fence reconciliation | — |
-| **SN4. Triggers** | HomeBlocks | compaction #243, on by default since #247, but only past a member the cap left behind; the compaction-follows-reclaim fix in progress; C2 not started | RAFT-log compaction following the cleanup floor unconditionally (`trigger_snapshot_creation`); the C2 snapshot for a member current on RAFT (needs HomeStore, open question 14) | C2 |
+| **SN4. Triggers** | HomeBlocks | compaction #243 (past a member the cap left behind), on by default since #247; a move compacts before it adds its member #255; C2 prevented by #256 (merged) and #258 (in review) | RAFT-log compaction where a member would replay reclaimed history (`trigger_snapshot_creation`); no reclaim past a member that still needs the slots | C2 |
 | **Detached operation** | HomeBlocks + craft_client | #230, #242, craft_client #11 (0.8.2), all merged | §4.10, Case 9: the client's `logout()` (#230); the lease, checked with the members through `client_quiet_ms` in the `get_rs_commit_lsn` reply; `InternalLogout` on expiry; the stand-in login (token 0); healing once a lease | — |
 | **Case 7. Replace a member** | HomeBlocks + craft_client + block_mgr2 | #251, craft_client #15 (0.9.1), block_mgr2 #16, all merged | `replace_member` through HomeStore's, with rollback; the joiner rule (`first_target`, `SWAP_POINT`) in place of a promotion gate; the exposure in the snapshot (meta v3); OUT's endpoint dropped on completion | — |
 
@@ -1627,7 +1639,7 @@ when CSI is most likely to be late.
 This **changes the wiki** (open question 6).
 
 **C2. "The RAFT log is the snapshot trigger" misses a member that is current on RAFT but behind on data.
-Decided: the leader has nuraft send it a snapshot, see §4.9; the HomeStore mechanism is open question 14.** Each member has two independent positions: its **RAFT position** (how many of
+Decided: prevent it: the journals never reclaim past such a member (§4.9).** Each member has two independent positions: its **RAFT position** (how many of
 the small control entries it has applied) and its **data position** (`commit_lsn`). In classic RAFT they are the
 same thing, because the data is the log. CRAFT moves the data out of the log, so they diverge. Applying
 `SyncRSCommitLSN(N)` takes a microsecond, while fetching the data up to `N` can take a long time or keep failing:
@@ -1637,14 +1649,13 @@ receive a snapshot**. It would be stuck permanently, silently reducing the volum
 voting. Worse, if it became RAFT leader, every login and every round would fail, because the leader must fill
 itself first.
 
-**Resolution.** Snapshots go through nuraft (§4.9), and compaction follows the cleanup floor, which covers every
-member that is behind on RAFT. For the member that is current on RAFT but past retention on data, the trigger is
-data-side: it reports `reclaimed_below` in its probe replies, and the leader makes nuraft send it a snapshot. How is
-open question 14: `replace_member(C, C)` keeps C's RAFT position, so it needs a re-add as a fresh learner or a
-HomeStore call that snapshots one peer. A data-behind or snapshot-receiving
-member gets nuraft priority 0, so it cannot become leader. Options considered: a CRAFT peer-plane snapshot stream
-(the earlier option b′), forcing a nuraft snapshot through the follower's `receiving_snapshot` flag or a
-leader-side fork API, and never letting retention pass a live member (§6).
+**Resolution.** Snapshots go through nuraft (§4.9), and the RAFT log is compacted wherever a member would replay
+reclaimed history (a move's joiner, #255; a member the cap left behind, #243). A member current on RAFT is never
+stranded past the reclaim: one in the client's set holds `all_committed_lsn` itself, a move's joiner holds its
+transfer's pin until the client swaps it in (#256), and no pin is dropped on a timer (#258). The retention cap stays
+off until a replicated compaction point bounds its reclaim. A member stuck anyway is recovered by a partition move.
+The earlier resolution, having the leader force a snapshot for it, was built on HomeStore #958 and dropped (§6).
+A snapshot-receiving member gets nuraft priority 0, so it cannot become leader.
 
 **C3. The verdict epoch reconnected the data path to consensus. Resolved: no mid-session verdicts (§4.5).** The
 epoch, and with it the read rejection on replicas lagging on RAFT, are gone.
@@ -1692,7 +1703,7 @@ non-convergence is open question 10.
 | **G6** | ~~RESOLVE when the client cannot reach the leader~~ | — | **Removed** with the client-requested round (§4.4). |
 | **G7** | ~~Coarse read rejection under the verdict epoch~~ | — | **Removed** with the verdict epoch (§4.5). |
 | **G8** | **No formal model.** The fixes interact: fence/session split, `LoginAborted`, pre-sync, snapshot sessions and pins, apply suspension during snapshot receive, replay idempotence. | D3, D4 and D14 were ordering races found only by reading. The fixes may have their own. | **Design.** Write a TLA+ or P model of login, resolution, catch-up and snapshot before PR 2. Model-check I1–I7 under message loss, delay, and crash. |
-| **G9** | **The wiki and this doc disagree** until the protocol changes are upstreamed: failed writes resolved at login only, the fence/session term split, snapshot triggering by compaction plus the learner re-add for C2, and the IO gate during snapshot receive. | A HomeBlocks implementer following the wiki would rebuild D3, D4 and D14. | **Decide** (open question 6). |
+| **G9** | **The wiki and this doc disagree** until the protocol changes are upstreamed: failed writes resolved at login only, the fence/session term split, snapshot triggering by compaction with C2 prevented, and the IO gate during snapshot receive. | A HomeBlocks implementer following the wiki would rebuild D3, D4 and D14. | **Decide** (open question 6). |
 
 ### 9.3 Performance and resources
 
@@ -1747,13 +1758,11 @@ non-convergence is open question 10.
    correct.
 10. **Snapshot vs write rate.** What limit on transfer time or size triggers a re-freeze, and what happens when a
     snapshot never catches up: alert, temporarily throttle client writes, or neither?
-11. ~~**Data-behind but RAFT-current members (C2).**~~ **Decided:** nuraft snapshots throughout; such a member is removed and re-added as a fresh learner, with priority 0 while behind. See §4.9. The HomeStore mechanism is open question 14.
+11. ~~**Data-behind but RAFT-current members (C2).**~~ **Decided:** nuraft snapshots throughout, and such a member is prevented: the journals never reclaim past it (§4.9).
 12. ~~**Verdict delivery (C3).**~~ **Decided:** no mid-session verdicts; failed writes are resolved at login (§4.4–§4.5).
 13. ~~**Quiesce release (C1).**~~ **Decided:** (a) lift the fence only on a committed outcome, plus (d) pre-sync before fencing. See §4.6 and I8.
-14. **Forcing a snapshot for a RAFT-current member (C2).** `replace_member(C, C)` keeps C's RAFT state, so nuraft
-    sends no snapshot. Does HomeStore support `remove_member(C)`, wiping C's local group state, then re-adding the
-    same member id as a learner? Or does it need an explicit force-snapshot call? Check against HomeStore before
-    SN4.
+14. ~~**Forcing a snapshot for a RAFT-current member (C2).**~~ **Not needed:** C2 is prevented (§4.9). HomeStore's
+    `request_snapshot()` (#958) was tried and dropped: nuraft supports it only for a member behind the log start (§6).
 
 ---
 
