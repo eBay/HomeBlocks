@@ -98,6 +98,16 @@ bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header
                 it->second->entry_idx.store(lsn);
         }
     }
+    // A round's ReleaseRetain is in this member's log: a RetainFrom this leader proposes from now on follows it, so a
+    // transfer of the same snapshot may start a round of its own.
+    if (craft_entry_type(header) == CraftEntryType::ReleaseRetain && !replaying_.load()) {
+        if (auto const r = parse_release_retain(key)) {
+            std::lock_guard lk{pins_->mu};
+            if (auto it = pins_->rounds.find({r->raft_idx, r->digest});
+                it != pins_->rounds.end() && it->second->st.load() == pin_round::state::releasing)
+                pins_->rounds.erase(it);
+        }
+    }
     return true;
 }
 
@@ -466,7 +476,7 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
                 ask_newer_snapshot(lsn, meta.digest);
                 return refuse_snapshot(lsn, "a journal source reclaimed past its W; a newer snapshot is coming");
             }
-            return -1; // still pinning
+            return -1; // still pinning, or its previous round still releasing
         }
         auto source = CraftReplDev::make_snapshot_source(dev, meta.total_lbas);
         auto& src = *source;
@@ -722,9 +732,25 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             }
         }(dev, lsn, digest, group));
     };
+    // The round stays registered, releasing, until its ReleaseRetain is in this member's log (on_pre_commit()) or the
+    // proposal ends without it: a round started for the same snapshot before then could have its RetainFrom precede
+    // the release in the log, and the release would drop the new round's pin with the old one's.
+    // Proposed outside the registry's lock: the append calls on_pre_commit(), which takes it.
+    auto const propose_releasing = [&] {
+        detail::detach([](shared< CraftReplDev > dev, shared< pin_registry > pins, shared< pin_round > round,
+                          int64_t lsn, uint32_t digest, std::string group) -> sisl::async::task< void > {
+            if (auto r = co_await dev->propose_release_retain(lsn, digest); !r) {
+                LOGW("group={}: releasing the pin of the snapshot at raft lsn {} failed ({}): it expires on its own",
+                     group, lsn, r.error().message());
+            }
+            std::lock_guard lk{pins->mu};
+            if (auto it = pins->rounds.find({lsn, digest}); it != pins->rounds.end() && it->second == round)
+                pins->rounds.erase(it);
+        }(dev, pins, round, lsn, digest, group));
+    };
     auto const release = [&] {
-        propose_release();
-        forget();
+        round->st.store(pin_round::state::releasing);
+        propose_releasing();
     };
     // A round can outlive its group's deletion, and HomeStore's reaper tears down the RAFT server while the replica
     // may still exist: every access to it is checked first, as the proposer's are (craft_repl_dev.cpp), and the round
@@ -886,18 +912,17 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             return v;
         };
         if (leaving() || sorted(rd->get_replication_quorum()) != sorted(members)) continue;
-        // And only if no transfer was admitted since this turn's checks began, decided under the registry's lock with
-        // the round's removal from it: a transfer asking after that starts a round of its own, which pins W again.
+        // And only if no transfer was admitted since this turn's checks began, decided under the registry's lock as the
+        // round turns releasing: a transfer asking after that waits for the release to reach the log, then starts a
+        // round of its own, which pins W again.
         bool const unchanged = [&] {
             std::lock_guard lk{pins->mu};
             if (round->admissions != admitted) return false;
-            if (auto it = pins->rounds.find({lsn, digest}); it != pins->rounds.end() && it->second == round) {
-                pins->rounds.erase(it);
-            }
+            round->st.store(pin_round::state::releasing);
             return true;
         }();
         if (!unchanged) continue;
-        propose_release();
+        propose_releasing();
         return;
     }
 }

@@ -213,7 +213,10 @@ private:
     // The leader's RetainFrom rounds, by transfer identity {L, digest}: pin, wait for every journal source, validate,
     // then release once the receiver caught up (or the pin times out). Each runs on its own thread.
     struct pin_round {
-        enum class state : uint8_t { pinning, pinned, failed };
+        // releasing: its ReleaseRetain is proposed and not yet in this member's log. The round stays registered until
+        // then (on_pre_commit(), or the proposal's end), so a transfer asking meanwhile waits rather than starting a
+        // round whose RetainFrom could precede that release in the log, which would drop its pin (release_retain()).
+        enum class state : uint8_t { pinning, pinned, failed, releasing };
         std::atomic< state > st{state::pinning};
         // The transfer's W_hi, once its last object was served. -1 is a valid one (a volume never written), so the
         // transfer still running is told apart by a value no watermark takes.
