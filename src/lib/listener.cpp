@@ -846,7 +846,13 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         });
         if (!caught_up) continue;
         // Any member reporting itself receiving holds it, a receiver this round didn't see among them: one whose
-        // transfer of this snapshot began and ended between two of its turns.
+        // transfer of this snapshot began and ended between two of its turns. So every member that wasn't a source when
+        // the round began must answer: one silent may be such a receiver. A source can't be one without leaving the
+        // group and joining again, and one down would hold the pin to its timeout for nothing.
+        auto const unheard = std::find_if(members.begin(), members.end(), [&](auto const& id) {
+            return id != me && std::find(sources.begin(), sources.end(), id) == sources.end() && !reply_of(id);
+        });
+        if (unheard != members.end()) continue;
         auto const receiving = std::find_if(polled->begin(), polled->end(), [&](auto const& r) {
             return r.reply.snapshot_receiving && std::find(members.begin(), members.end(), r.member) != members.end();
         });
