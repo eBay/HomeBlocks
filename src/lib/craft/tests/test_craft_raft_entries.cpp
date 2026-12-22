@@ -5701,9 +5701,9 @@ TEST_F(CraftRaftEntriesTest, NoLogCompactionWithoutTheCapOrOffTheLeader) {
 // the add, and a Sync the joiner would replay may name slots reclaimed by the time it asks. Once done the move goes
 // on; a later move asks again, for the Syncs committed since.
 // A member a move is adding gets its snapshot before the configuration naming it is in the log, so a pin round can't
-// see it: the leader names it until the move is over, or this member's leadership ends, and a round holds while one
-// is outside the configuration it read.
-TEST_F(CraftRaftEntriesTest, AMembersJoiningIsNamedUntilTheMoveIsOverOrLeadershipChanges) {
+// see it: the leader names it until the move is over or the member is in the configuration, and a round holds while
+// one is outside the configuration it read. A new leadership keeps it: its move may have noted it already.
+TEST_F(CraftRaftEntriesTest, AMembersJoiningIsNamedUntilItIsInTheConfigurationOrTheMoveIsOver) {
     auto const a = test_member_id(1);
     auto const b = test_member_id(2);
     auto const joiner = test_member_id(4);
@@ -5713,12 +5713,13 @@ TEST_F(CraftRaftEntriesTest, AMembersJoiningIsNamedUntilTheMoveIsOverOrLeadershi
     dev_->note_joining(joiner);
     EXPECT_EQ(dev_->joining_outside(old_set), joiner) << "added, not yet in the configuration";
     EXPECT_FALSE(dev_->joining_outside({a, b, joiner}).has_value()) << "in the configuration: polled as a member";
-    dev_->forget_joiner(joiner);
-    EXPECT_FALSE(dev_->joining_outside(old_set).has_value()) << "the move is over";
+    EXPECT_FALSE(dev_->joining_outside(old_set).has_value()) << "its join is done: no longer named";
 
     dev_->note_joining(joiner);
     dev_->on_become_leader();
-    EXPECT_FALSE(dev_->joining_outside(old_set).has_value()) << "nuraft's join was the earlier leadership's";
+    EXPECT_EQ(dev_->joining_outside(old_set), joiner) << "noted by a move of the new leadership before its notice";
+    dev_->forget_joiner(joiner);
+    EXPECT_FALSE(dev_->joining_outside(old_set).has_value()) << "the move is over";
 }
 
 TEST_F(CraftRaftEntriesTest, AMoveCompactsTheLogThroughItsNewestSyncBeforeItAddsItsMember) {

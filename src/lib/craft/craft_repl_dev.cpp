@@ -1839,7 +1839,6 @@ void CraftReplDev::on_become_leader() {
         // and done after credits no joiner (log_compaction_done()).
         trim_for_.reset();
         trimmed_for_.reset();
-        joining_.clear();
         ++leadership_gen_;
     }
     try_unfinished_login_cleanup();
@@ -6416,14 +6415,24 @@ void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
 
 void CraftReplDev::note_joining(craft::peer_id_t const& joiner) {
     std::lock_guard lk{state_mu_};
-    joining_.insert(joiner);
+    joining_.insert_or_assign(joiner, std::chrono::steady_clock::now());
 }
 
-std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< craft::peer_id_t > const& members) const {
+std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< craft::peer_id_t > const& members) {
+    auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
+    auto const now = std::chrono::steady_clock::now();
     std::lock_guard lk{state_mu_};
-    for (auto const& j : joining_)
-        if (std::find(members.begin(), members.end(), j) == members.end()) return j;
-    return std::nullopt;
+    std::optional< craft::peer_id_t > outside;
+    for (auto it = joining_.begin(); it != joining_.end();) {
+        if (std::find(members.begin(), members.end(), it->first) != members.end() ||
+            (timeout.count() > 0 && now - it->second > timeout)) {
+            it = joining_.erase(it);
+            continue;
+        }
+        if (!outside) outside = it->first;
+        ++it;
+    }
+    return outside;
 }
 
 // Through the newest Sync, not the first at or above the reclaim: the reclaim goes on after the move adds its member

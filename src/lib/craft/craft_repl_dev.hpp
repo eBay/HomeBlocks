@@ -1230,10 +1230,12 @@ public:
     // A move this leader runs is adding `joiner` (HomeBlocksImpl::replace_member(), before it asks HomeStore to add
     // it). nuraft sends a joiner its snapshot before the configuration naming it is in the log: until then it is in
     // neither the replication status nor the configuration, so a pin round can't see or poll it, and holds its pin
-    // while one is outside the configuration (joining_outside()). Forgotten with forget_joiner(), and by a new
-    // leadership: nuraft's join is the leader's own, and a resend notes it again.
+    // while one is outside the configuration (joining_outside()). Forgotten with forget_joiner(), once the member is in
+    // the configuration (its join is done; the round polls it then), or once older than craft_retain_timeout_s, past
+    // which no round holds a pin anyway. Not at a new leadership: HomeBlocks learns of one on a worker, after a move
+    // of that leadership may have noted its joiner already, and clearing that would release the joiner's pin.
     void note_joining(craft::peer_id_t const& joiner);
-    std::optional< craft::peer_id_t > joining_outside(std::vector< craft::peer_id_t > const& members) const;
+    std::optional< craft::peer_id_t > joining_outside(std::vector< craft::peer_id_t > const& members);
 
     // ── RetainFrom (resync.md 4.8) ──
     // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until unpin_retain(), or until
@@ -2598,7 +2600,7 @@ private:
     // A compaction a move asked for (log_ready_for_joiner()): for which member, whether the claim running is it, and
     // the member the last one done was for.
     std::optional< craft::peer_id_t > trim_for_;
-    std::set< craft::peer_id_t > joining_; // note_joining()
+    std::map< craft::peer_id_t, std::chrono::steady_clock::time_point > joining_; // note_joining(): when noted
     // The target when trim_for_ was set: the index the members claim_joiner_trim() waits for must reach. Fixed for the
     // move, so that a member one Sync behind under steady writes isn't waited for forever as the target moves.
     int64_t trim_frontier_{-1};
