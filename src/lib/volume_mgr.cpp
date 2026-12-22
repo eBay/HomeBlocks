@@ -1891,12 +1891,18 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     // A joiner replaying the log from CreateVolume would apply Syncs naming slots the journals reclaimed (or reclaim
     // before it asks), and find them nowhere: this member's log is compacted through them first, so that nuraft sends
     // `in` a snapshot. Asked again at each resend, so a leader elected meanwhile compacts its own log too. Without
-    // compaction or snapshots (compact_craft_logs()), nothing would run it: the move goes on as before.
-    auto const joiner_ready = [this, &id, &in] {
+    // compaction or snapshots (compact_craft_logs()), nothing would run it: the move goes on as before. A leader with
+    // no volume or CRAFT device here (one still being opened, or handing its leadership off) can't compact: not ready,
+    // and the caller resends, to it once the device is open or to the member it handed off to.
+    auto const joiner_ready = [this, &id, &in, &vol_str] {
         if (!HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) || !HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) return true;
         auto const vol = get_volume(id);
         auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr;
-        return !dev || dev->log_ready_for_joiner(in);
+        if (!dev) {
+            LOGW("vol={}: replace_member: no CRAFT device on this member to compact its RAFT log with", vol_str);
+            return false;
+        }
+        return dev->log_ready_for_joiner(in);
     };
 
     // 2. `in` added: a fresh start, or a resend of a move whose START committed while adding `in` failed (HomeStore's

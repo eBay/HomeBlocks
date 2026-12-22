@@ -6393,6 +6393,7 @@ bool CraftReplDev::log_ready_for_joiner(craft::peer_id_t const& joiner) {
     }
     if (trim_for_ != joiner) {
         trim_for_ = joiner;
+        trim_frontier_ = *joiner_trim_target_locked();
         LOGI("member {} joins: compacting the RAFT log through its newest Sync first (journals reclaimed through {}), "
              "so that it gets a snapshot rather than the log",
              boost::uuids::to_string(joiner), reclaimed_upto_);
@@ -6409,7 +6410,9 @@ void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
 // Through the newest Sync, not the first at or above the reclaim: the reclaim goes on after the move adds its member
 // (it follows the client's all_committed_lsn, which each write raises), so a joiner replaying a Sync the journals hold
 // now may find its slots reclaimed by the time it asks for them. A move that found nothing reclaimed yet would race it
-// the same way. Through the newest, the joiner replays only the Syncs proposed after the snapshot.
+// the same way. Through the newest, the joiner replays only the Syncs proposed after the snapshot. A member a few
+// appends short of it holds the compaction there (claim_joiner_trim()), rather than getting a snapshot: the joiner
+// replays those few Syncs too.
 //
 // The marks are this process's: the entries applied before a restart aren't replayed, so their Syncs left no mark.
 // Those are at or below the last entry applied then, or the last one the image held pending (applied_before_restart_),
@@ -6442,26 +6445,36 @@ std::optional< int64_t > CraftReplDev::claim_joiner_trim(CraftRaftProposer& prop
     auto const positions = proposer.peer_log_positions();
     auto const read = now + (std::chrono::steady_clock::now() - started);
     std::lock_guard lk{state_mu_};
-    auto const through = due_locked(); // again: a claim, or a snapshot pinned, meanwhile
-    if (!through) return std::nullopt;
+    auto const target = due_locked(); // again: a claim, or a snapshot pinned, meanwhile
+    if (!target) return std::nullopt;
     if (led_since_ == std::chrono::steady_clock::time_point{}) {
         led_since_ = now;
         elected_log_idx_ = log_idx;
     }
+    // The members are waited for up to the frontier the move began with, not the target: under steady writes the
+    // target is a newer Sync at each try, and a member a Sync behind it, replying, would hold the move forever. A
+    // compaction since (the cap's) past the frontier made it moot: the target now is the new one.
+    if (trim_frontier_ <= log_compacted_through_) trim_frontier_ = *target;
+    auto const frontier = std::min(trim_frontier_, *target); // a snapshot pinned since bounds both
     // In microseconds, as since_reply is (claim_log_compaction()).
     auto const led_for = std::chrono::duration_cast< std::chrono::microseconds >(read - led_since_);
+    auto through = *target;
     std::string passed;
     for (auto const& p : positions) {
-        if (p.id == *trim_for_ || p.idx >= *through) continue;
+        if (p.id == *trim_for_) continue;
+        if (p.idx >= frontier) {
+            through = std::min(through, p.idx); // the joiner replays a few more entries; the member needs no snapshot
+            continue;
+        }
         if (p.since_reply <= interval) return std::nullopt; // replaying: waited for
         if (led_for < interval) return std::nullopt;        // silent, or not heard from since the election only
         passed += (passed.empty() ? "" : ", ") + boost::uuids::to_string(p.id);
     }
-    log_compaction_claimed_ = *through;
+    log_compaction_claimed_ = through;
     trim_claimed_for_ = *trim_for_;
     trim_claimed_gen_ = leadership_gen_;
-    LOGI("compacting the RAFT log through {} (its newest Sync; journals reclaimed through {}) for joining member {}{}",
-         *through, reclaimed_upto_, boost::uuids::to_string(*trim_for_),
+    LOGI("compacting the RAFT log through {} (newest Sync {}, journals reclaimed through {}) for joining member {}{}",
+         through, *target, reclaimed_upto_, boost::uuids::to_string(*trim_for_),
          passed.empty() ? std::string{} : fmt::format("; silent members {} behind it get a snapshot too", passed));
     return through;
 }

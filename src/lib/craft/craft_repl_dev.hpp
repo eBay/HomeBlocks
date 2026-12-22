@@ -2577,6 +2577,9 @@ private:
     // A compaction a move asked for (log_ready_for_joiner()): for which member, whether the claim running is it, and
     // the member the last one done was for.
     std::optional< craft::peer_id_t > trim_for_;
+    // The target when trim_for_ was set: the index the members claim_joiner_trim() waits for must reach. Fixed for the
+    // move, so that a member one Sync behind under steady writes isn't waited for forever as the target moves.
+    int64_t trim_frontier_{-1};
     // The joiner a running compaction was claimed for, and the leadership (counted by on_become_leader()) that claimed
     // it: log_compaction_done() credits only that joiner, only under that leadership.
     std::optional< craft::peer_id_t > trim_claimed_for_;
@@ -2591,9 +2594,11 @@ private:
     // Syncs left no mark), kept below a pinned snapshot; nullopt if there is none or the log is compacted through it
     // already. Under state_mu_.
     std::optional< int64_t > joiner_trim_target_locked();
-    // claim_log_compaction()'s claim for log_ready_for_joiner(). A member behind the target that replied within the
-    // interval is replaying the log and is waited for; one silent that long, once this member has led that long, isn't:
-    // back, it is behind the log and gets a snapshot. The joiner is never waited for.
+    // claim_log_compaction()'s claim for log_ready_for_joiner(). A member behind the move's frontier (trim_frontier_)
+    // that replied within the interval is replaying the log and is waited for; one silent that long, once this member
+    // has led that long, isn't: back, it is behind the log and gets a snapshot. The joiner is never waited for. Once
+    // every other member is past the frontier, the compaction goes through the target, but not past a member short of
+    // it: that one would get a snapshot only for lagging an append or two.
     std::optional< int64_t > claim_joiner_trim(CraftRaftProposer& proposer, std::chrono::steady_clock::time_point now);
     // Whether `p`'s index is of this leadership (claim_log_compaction() explains why), `led_for` after led_since_:
     // the member replied since and, if the election recorded its index, the index moved since. Under state_mu_.

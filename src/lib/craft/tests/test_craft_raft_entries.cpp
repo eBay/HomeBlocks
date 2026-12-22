@@ -5921,6 +5921,36 @@ TEST_F(CraftRaftEntriesTest, AMoveWaitsForAMemberReplayingTheLog) {
     dev_->set_raft_proposer(nullptr);
 }
 
+// Under steady writes the newest Sync moves at each try. A member replying a Sync behind it is waited for only up to
+// the frontier the move began with; past it, the compaction goes through as far as that member, which then needs no
+// snapshot.
+TEST_F(CraftRaftEntriesTest, AMoveIsntHeldByAMemberASyncBehindUnderSteadyWrites) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 20), replied_at(2, 19)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value()) << "member 2 short of the frontier, Sync 20";
+    dev_->set_raft_proposer(nullptr);
+
+    commit_sync(21, 6);
+    commit_sync(22, 8);
+    proposer.positions = {replied_at(1, 22), replied_at(2, 21)};
+    dev_->set_raft_proposer(&proposer);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner)) << "past Sync 22";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}), 21)
+        << "member 2 past the frontier: through it, not waiting for Sync 22";
+    dev_->log_compaction_done(21, /*done=*/true, t0 + std::chrono::seconds{1});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
 // A member silent for the interval, once this member has led that long, isn't waited for: back, it is behind the log
 // and gets a snapshot, which it needs anyway.
 TEST_F(CraftRaftEntriesTest, AMoveDoesntWaitForASilentMemberPastTheInterval) {
