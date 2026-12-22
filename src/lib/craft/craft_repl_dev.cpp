@@ -6951,6 +6951,12 @@ async_status CraftReplDev::apply_sync_rs_commit_lsn(int64_t rs_commit_lsn, uint6
 // ─── follower catch-up (docs/craft/resync.md §4.3) ───────────────────────────
 
 void CraftReplDev::request_catch_up(int64_t target) {
+#ifdef _PRERELEASE
+    if (test_hold_catch_up.load(std::memory_order_acquire)) {
+        LOGI("catch-up: held by the test (target {})", target);
+        return;
+    }
+#endif
     {
         std::lock_guard lk{state_mu_};
         // A target raised during a backoff gets a fresh failed-pass budget, as one raised during a pass does
