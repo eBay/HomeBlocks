@@ -207,8 +207,8 @@ private:
         // member's restart) is sent back to it.
         uint32_t next_batch{1};
         lba_t next_start{0};
-        // The donor's pins as it last served the meta (craft_snapshot::snapshot_meta::pins), in memory only, as the
-        // donor is: the record stays version 1. None from a donor on an older version, or after a restart.
+        // The donor's pins as it last served the meta (craft_snapshot::snapshot_meta::pins), saved after the meta in
+        // the receive record (HomeBlocksImpl::craft_snapshot_receive::pins). None from a donor on an older version.
         std::optional< std::vector< craft_snapshot::snapshot_pin > > pins{};
     };
     std::optional< receive_state > recv_;
@@ -247,6 +247,13 @@ private:
         // pinned it validated the sources for its own, which this member never saw, and the pin's release may already
         // be in the log. A transfer of its snapshot is refused, and a newer snapshot pinned afresh.
         std::atomic< bool > adopted{false};
+        // Releasing: its ReleaseRetain proposals that are, or may yet be, appended and not yet seen in this member's
+        // log. The round stays registered until none is left (on_pre_commit(), release_never_appended()), so no new
+        // round's RetainFrom can precede a release that would then drop its pin.
+        std::atomic< int > releases_in_flight{0};
+        // A transfer asked for an adopted round's snapshot: its round pins W again and validates the sources before
+        // that snapshot is served (run_pin_round()).
+        std::atomic< bool > revalidate{false};
     };
     // Shared with the rounds' threads, which can outlive this listener (a group destroyed mid-round).
     struct pin_registry {
@@ -255,6 +262,8 @@ private:
     };
     shared< pin_registry > pins_{std::make_shared< pin_registry >()};
     shared< pin_round > start_pin_round(shared< CraftReplDev > const& dev, int64_t lsn, uint32_t digest, int64_t w);
+    static void release_never_appended(pin_registry& registry, shared< pin_round > const& round, int64_t lsn,
+                                       uint32_t digest);
     // adopted: a round for a pin already in the log that this member's rounds didn't take (adopt_pins()); it starts
     // at the release step, with every other member as a receiver.
     static void run_pin_round(HomeBlocksImpl* hb, homestore::group_id_t group_id, shared< pin_registry > pins,

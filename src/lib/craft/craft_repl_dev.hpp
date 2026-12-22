@@ -604,6 +604,10 @@ struct CraftDurableState {
     // Cleared once it does.
     uint8_t joiner{0};
     int64_t first_target{-1}; // J + 1, J the client's swap point (swap_point()); -1: not known yet
+    // The members a move is adding, noted as its START commits and forgotten when it ends (version 11; none in older
+    // images): a pin round holds its pin while one is outside the configuration (CraftReplDev::note_joining()). Kept
+    // across a restart, which replays no START a checkpoint covered.
+    std::vector< boost::uuids::uuid > joining{};
     // The RAFT entries committed but not yet applied when the image was taken, in log order. The RAFT log replay after
     // a restart starts above the last checkpoint, which may cover them: a restart applies those above
     // last_applied_raft_idx again from here. Taken by every persist; the in-memory image leaves it empty.
@@ -1238,9 +1242,11 @@ public:
     // its snapshot before the configuration naming it is in the log: until then it is in neither the replication
     // status nor the configuration, so a pin round can't see or poll it, and holds its pin while one is outside the
     // configuration (joining_outside()). Forgotten once the member is in the configuration (its join is done; the
-    // round polls it then), or once the move ends (forget_joiner(), forget_joining()). Never on a timer: a long
-    // transfer would lose its pin. Not at a new leadership: HomeBlocks learns of one on a worker, after a move of that
-    // leadership may have noted its joiner already, and clearing that would release the joiner's pin.
+    // round polls it then), or once the move ends (forget_joiner(), forget_joining()), or the move started none
+    // (HomeBlocksImpl::replace_member()). Never on a timer: a long transfer would lose its pin. Persisted at once
+    // (CraftDurableState::joining), since HomeStore replays no START a checkpoint covered. Not at a new leadership:
+    // HomeBlocks learns of one on a worker, after a move of that leadership may have noted its joiner already, and
+    // clearing that would release the joiner's pin.
     void note_joining(craft::peer_id_t const& joiner);
     // The move adding `joiner` ended, completed or rolled back (CraftGroupListener's replace-member hooks): its mark
     // goes, and only that (forget_joiner() also ends the leader's compaction for it).
@@ -2559,6 +2565,9 @@ private:
         bool overdue_reported{false}; // note_overdue_pins_locked() reported it (in memory: again after a restart)
     };
     std::map< std::pair< int64_t, uint32_t >, RetainPinState > retain_pins_;
+    // The ReleaseRetains applied while an install's barrier is up, by snapshot {L, digest}: the log index of the
+    // latest. The install's completion takes none of the donor's pins these released (complete_snapshot_install()).
+    std::map< std::pair< int64_t, uint32_t >, int64_t > install_released_;
     // Reports, once each, the pins past their age or slot cap; drops none. Under state_mu_.
     void note_overdue_pins_locked();
     void sync_durable_pins_locked();
@@ -2622,6 +2631,9 @@ private:
     // the member the last one done was for.
     std::optional< craft::peer_id_t > trim_for_;
     std::map< craft::peer_id_t, std::chrono::steady_clock::time_point > joining_; // note_joining(): when noted
+    // durable_.joining from joining_ (under state_mu_); save_joining() persists it, outside the lock.
+    void sync_durable_joining_locked();
+    void save_joining();
     // The target when trim_for_ was set: the index the members claim_joiner_trim() waits for must reach. Fixed for the
     // move, so that a member one Sync behind under steady writes isn't waited for forever as the target moves.
     int64_t trim_frontier_{-1};

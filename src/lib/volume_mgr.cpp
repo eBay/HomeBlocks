@@ -523,16 +523,67 @@ void HomeBlocksImpl::on_craft_snapshot_receive_meta_blk_found(sisl::byte_view co
     RELEASE_ASSERT(added, "two CRAFT snapshot receive records for group {}", boost::uuids::to_string(id));
 }
 
+namespace {
+// The donor's pins after the meta in a receive record: this tag, their count, then each pin's fields. The record's
+// version stays: an older record has none (or the meta blk's zero padding), which reads as no pins.
+constexpr uint32_t k_recv_pins_tag = 0x534e4950; // "PINS" little-endian
+constexpr size_t k_recv_pin_bytes = sizeof(int64_t) + sizeof(uint32_t) + sizeof(int64_t) + sizeof(int64_t);
+
+std::vector< uint8_t > encode_recv_pins(std::optional< std::vector< craft_snapshot::snapshot_pin > > const& pins) {
+    if (!pins) return {};
+    std::vector< uint8_t > out(2 * sizeof(uint32_t) + pins->size() * k_recv_pin_bytes);
+    size_t off = 0;
+    auto const put = [&out, &off](auto v) {
+        std::memcpy(out.data() + off, &v, sizeof(v));
+        off += sizeof(v);
+    };
+    put(k_recv_pins_tag);
+    put(static_cast< uint32_t >(pins->size()));
+    for (auto const& p : *pins) {
+        put(p.raft_idx);
+        put(p.digest);
+        put(p.w);
+        put(p.entry);
+    }
+    return out;
+}
+
+std::optional< std::vector< craft_snapshot::snapshot_pin > > decode_recv_pins(uint8_t const* buf, size_t len) {
+    uint32_t tag{0};
+    uint32_t count{0};
+    if (len < 2 * sizeof(uint32_t)) return std::nullopt;
+    std::memcpy(&tag, buf, sizeof(tag));
+    std::memcpy(&count, buf + sizeof(tag), sizeof(count));
+    if (tag != k_recv_pins_tag || (len - 2 * sizeof(uint32_t)) / k_recv_pin_bytes < count) return std::nullopt;
+    std::vector< craft_snapshot::snapshot_pin > pins(count);
+    size_t off = 2 * sizeof(uint32_t);
+    auto const get = [buf, &off](auto& v) {
+        std::memcpy(&v, buf + off, sizeof(v));
+        off += sizeof(v);
+    };
+    for (auto& p : pins) {
+        get(p.raft_idx);
+        get(p.digest);
+        get(p.w);
+        get(p.entry);
+    }
+    return pins;
+}
+} // namespace
+
 void HomeBlocksImpl::save_craft_snapshot_receive(craft_snapshot_receive const& rec) {
     using craft_snapshot::snapshot_receive_sb_t;
+    auto const pins = encode_recv_pins(rec.pins);
     std::lock_guard lk{craft_snapshot_mu_};
     auto [it, added] = craft_snapshot_recv_sbs_.try_emplace(
         rec.hdr.group_id, superblk< snapshot_receive_sb_t >{craft_snapshot::snapshot_receive_meta_name});
     auto& sb = it->second;
-    sb.create(static_cast< uint32_t >(sizeof(snapshot_receive_sb_t) + rec.meta.size()));
+    sb.create(static_cast< uint32_t >(sizeof(snapshot_receive_sb_t) + rec.meta.size() + pins.size()));
     *sb.get() = rec.hdr;
     sb->meta_len = static_cast< uint32_t >(rec.meta.size());
-    std::memcpy(sb.raw_buf()->bytes() + sizeof(snapshot_receive_sb_t), rec.meta.data(), rec.meta.size());
+    auto* const tail = sb.raw_buf()->bytes() + sizeof(snapshot_receive_sb_t);
+    std::memcpy(tail, rec.meta.data(), rec.meta.size());
+    if (!pins.empty()) std::memcpy(tail + rec.meta.size(), pins.data(), pins.size());
     sb.write();
 }
 
@@ -542,8 +593,12 @@ HomeBlocksImpl::craft_snapshot_receive_record(volume_id_t const& group) {
     auto const it = craft_snapshot_recv_sbs_.find(group);
     if (it == craft_snapshot_recv_sbs_.end()) { return std::nullopt; }
     auto& sb = it->second;
-    auto const* const tail = sb.raw_buf()->cbytes() + sizeof(craft_snapshot::snapshot_receive_sb_t);
-    return craft_snapshot_receive{.hdr = *sb.get(), .meta = std::vector< uint8_t >(tail, tail + sb->meta_len)};
+    auto const buf = sb.raw_buf(); // may be longer than the record: rounded up to the meta blk alignment
+    auto const* const tail = buf->cbytes() + sizeof(craft_snapshot::snapshot_receive_sb_t);
+    size_t const rest = buf->size() - sizeof(craft_snapshot::snapshot_receive_sb_t);
+    craft_snapshot_receive rec{.hdr = *sb.get(), .meta = std::vector< uint8_t >(tail, tail + sb->meta_len)};
+    if (rest > sb->meta_len) rec.pins = decode_recv_pins(tail + sb->meta_len, rest - sb->meta_len);
+    return rec;
 }
 
 void HomeBlocksImpl::hold_pending_snapshot_install(volume_id_t const& group, CraftReplDev& dev) {
@@ -683,7 +738,8 @@ bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, 
             remove_craft_snapshot_receive(group);
             return true;
         }
-        if (auto r = dev->complete_snapshot_install(meta, rec.hdr.w_hi, rec.hdr.p, rec.hdr.control_only != 0); !r) {
+        if (auto r = dev->complete_snapshot_install(meta, rec.hdr.w_hi, rec.hdr.p, rec.hdr.control_only != 0, rec.pins);
+            !r) {
             LOGW("group={}: completing the snapshot at raft lsn {} after the restart failed ({}): tried again", id,
                  rec.hdr.raft_idx, r.error().message());
             return false;
@@ -1936,8 +1992,14 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
             // reach the leader's start index (8.4.3), so a peer that is down refuses the move here, rather than
             // leaving the group without a live majority once `out` is demoted. A leader elected by this call hasn't
             // heard from its peers yet: the resend, a heartbeat later, gets the real answer.
+            // The mark noted for the joiner goes with any answer that started no move: the caller may not resend, and
+            // a mark left would hold every pin on this member for a member that isn't joining. A resend notes it again.
+            auto const unnote = [&] {
+                if (auto const vol = get_volume(id)) (*vol)->forget_craft_joining(in);
+            };
             if (fresh && started.error() == homestore::ReplServiceError::QUORUM_NOT_MET) {
                 if (took_leadership) {
+                    unnote();
                     co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
                 }
                 co_return refused(craft::make_error_condition(craft::craft_error::NO_QUORUM));
@@ -1948,6 +2010,10 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
             if (!co_await rollback_replace(id, task_id, out_info, in_info)) {
                 co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
             }
+            // Rolled back (or left to a resend that finds `out` a learner): `in` isn't joining until a resend adds it
+            // again, noting it again. A START that did commit is cleaned on every member
+            // (on_clean_replace_member_task).
+            unnote();
             co_return retry_later();
         }
         // In the configuration now; caught up on the log some time later.

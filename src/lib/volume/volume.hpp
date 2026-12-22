@@ -324,6 +324,10 @@ public:
     // `entry`: the RetainFrom's log index (CraftReplDev::pin_retain()).
     void pin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t w, int64_t entry);
     void unpin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t entry);
+    // A move's joiner, noted as the move's START commits and forgotten when it ends (CraftReplDev::note_joining(),
+    // forget_joining()); held in order with the rest for a device not yet published.
+    void note_craft_joining(boost::uuids::uuid const& joiner);
+    void forget_craft_joining(boost::uuids::uuid const& joiner);
     // Records a RAFT term this member's group committed or installed in (an entry of any kind, or a snapshot): the
     // device's peer-plane fence. Kept until the device is published if it isn't yet, then handed to it first.
     void note_craft_raft_term(uint64_t raft_term);
@@ -439,16 +443,17 @@ private:
     // their order matters: a ReleaseRetain committed before a new pin of the same snapshot must not release it, nor a
     // pin come back after the ReleaseRetain that followed it.
     struct held_craft_entry {
-        enum class kind : uint8_t { commit, pin, unpin };
+        enum class kind : uint8_t { commit, pin, unpin, join, unjoin };
         kind what{kind::commit};
         int64_t lsn{-1}; // commit: the entry's lsn; pin, unpin: the snapshot's raft index
         std::vector< uint8_t > header;
         std::vector< uint8_t > key;
         cintrusive< homestore::repl_req_ctx > ctx;
-        uint64_t raft_term{0}; // commit: the term it was committed in
-        uint32_t digest{0};    // pin, unpin
-        int64_t w{-1};         // pin
-        int64_t entry{-1};     // pin, unpin: the RetainFrom's log index
+        uint64_t raft_term{0};       // commit: the term it was committed in
+        uint32_t digest{0};          // pin, unpin
+        int64_t w{-1};               // pin
+        int64_t entry{-1};           // pin, unpin: the RetainFrom's log index
+        boost::uuids::uuid member{}; // join, unjoin
     };
     static held_craft_entry held_pin(held_craft_entry::kind what, int64_t raft_idx, uint32_t digest, int64_t w,
                                      int64_t entry) {

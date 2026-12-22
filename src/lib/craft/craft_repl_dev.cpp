@@ -5406,7 +5406,10 @@ constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" littl
 // v8 adds hold_superseded_from: a v7 or older image decodes with it unknown (CraftDurableState::k_hold_unknown).
 // v9 adds the held blocks no record names, counted in the header and stored at the image's end; older images hold none.
 // v10 adds the joiner flag and its first target at the header's end; an older image is no joiner's.
-constexpr uint32_t k_durable_version = 10;
+// v11 adds the members a move is adding (CraftReplDev::note_joining()), counted at the header's end and stored at the
+// image's end; an older image notes none.
+constexpr uint32_t k_durable_version = 11;
+constexpr uint32_t k_durable_version_v10 = 10;
 constexpr uint32_t k_durable_version_v9 = 9;
 constexpr uint32_t k_durable_version_v8 = 8;
 constexpr uint32_t k_durable_version_v7 = 7;
@@ -5452,10 +5455,14 @@ struct DurableHeaderV8 : DurableHeaderV7 {
 struct DurableHeaderV9 : DurableHeaderV8 {
     uint32_t n_held;
 };
-struct DurableHeader : DurableHeaderV9 {
+struct DurableHeaderV10 : DurableHeaderV9 {
     uint8_t joiner;
     int64_t first_target;
 };
+struct DurableHeader : DurableHeaderV10 {
+    uint32_t n_joining;
+};
+constexpr size_t k_uuid_bytes = 16; // a member's id in the image
 struct HeldRecord {
     int64_t replacing;
     int64_t owner;
@@ -5469,8 +5476,9 @@ static_assert(sizeof(DurableHeaderV6) == sizeof(DurableHeaderV5) + 5 * sizeof(in
 static_assert(sizeof(DurableHeaderV7) == sizeof(DurableHeaderV6) + sizeof(uint64_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV8) == sizeof(DurableHeaderV7) + sizeof(int64_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV9) == sizeof(DurableHeaderV8) + sizeof(uint32_t), "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV9) + sizeof(uint8_t) + sizeof(int64_t),
+static_assert(sizeof(DurableHeaderV10) == sizeof(DurableHeaderV9) + sizeof(uint8_t) + sizeof(int64_t),
               "the image header is packed");
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV10) + sizeof(uint32_t), "the image header is packed");
 static_assert(sizeof(HeldRecord) == 24, "the image's held records are packed");
 struct PinRecord {
     int64_t raft_idx;
@@ -5536,10 +5544,12 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.n_held = static_cast< uint32_t >(s.held_blocks.size());
     h.joiner = s.joiner;
     h.first_target = s.first_target;
+    h.n_joining = static_cast< uint32_t >(s.joining.size());
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
                                s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecordV6) +
                                frees * sizeof(int64_t) + s.retain_pins.size() * sizeof(PinRecord) +
-                               s.install_voided.size() * sizeof(int64_t) + s.held_blocks.size() * sizeof(HeldRecord));
+                               s.install_voided.size() * sizeof(int64_t) + s.held_blocks.size() * sizeof(HeldRecord) +
+                               s.joining.size() * k_uuid_bytes);
     std::memcpy(out.data(), &h, sizeof(h));
     size_t off = sizeof(h);
     for (int64_t lsn : s.empty_lsns) {
@@ -5585,6 +5595,10 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
         std::memcpy(out.data() + off, &r, sizeof(r));
         off += sizeof(r);
     }
+    for (auto const& id : s.joining) {
+        std::copy(id.begin(), id.end(), out.begin() + static_cast< std::ptrdiff_t >(off)); // a uuid's 16 bytes, as is
+        off += k_uuid_bytes;
+    }
     return out;
 }
 
@@ -5605,9 +5619,12 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     h.n_held = 0;                                               // nothing held without a record
     h.joiner = 0;                                               // its members all predate joining
     h.first_target = -1;
+    h.n_joining = 0; // no move noted
     size_t hsize;
     if (h.version == k_durable_version) {
         hsize = sizeof(DurableHeader);
+    } else if (h.version == k_durable_version_v10) {
+        hsize = sizeof(DurableHeaderV10); // no move noted
     } else if (h.version == k_durable_version_v9) {
         hsize = sizeof(DurableHeaderV9); // no joiner
     } else if (h.version == k_durable_version_v8) {
@@ -5730,6 +5747,14 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                                                .owner = r.owner,
                                                .chunk = static_cast< homestore::chunk_num_t >(r.chunk),
                                                .blk = static_cast< homestore::blk_num_t >(r.blk)});
+    }
+    if ((len - off) / k_uuid_bytes < h.n_joining) return std::nullopt;
+    for (uint32_t i = 0; i < h.n_joining; ++i) {
+        boost::uuids::uuid id;
+        std::copy(buf + off, buf + off + k_uuid_bytes, id.begin());
+        off += k_uuid_bytes;
+        if (std::ranges::find(s.joining, id) != s.joining.end()) return std::nullopt; // each member once
+        s.joining.push_back(id);
     }
     if (off != len) return std::nullopt;
     // A logout ends a committed session: the applied one, or a login in the history that hasn't applied yet.
@@ -6013,6 +6038,10 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         for (auto const& pin : d.retain_pins)
             retain_pins_[{pin.raft_idx, pin.digest}] =
                 RetainPinState{.w = pin.w, .since = std::chrono::steady_clock::now(), .entry = pin.entry};
+        // Noted before any membership read since the restart: one already in the configuration goes at the first.
+        joining_.clear();
+        for (auto const& id : d.joining)
+            joining_[id] = std::chrono::steady_clock::time_point{};
     }
     if (d.read_gate == k_install_in_progress) {
         // A snapshot install was in progress: the journal and the index are partly replaced, so the partition takes
@@ -6407,39 +6436,77 @@ bool CraftReplDev::log_ready_for_joiner(craft::peer_id_t const& joiner) {
 }
 
 void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
-    std::lock_guard lk{state_mu_};
-    if (trimmed_for_ == joiner) trimmed_for_.reset();
-    if (trim_for_ == joiner) trim_for_.reset();
-    joining_.erase(joiner);
+    bool erased;
+    {
+        std::lock_guard lk{state_mu_};
+        if (trimmed_for_ == joiner) trimmed_for_.reset();
+        if (trim_for_ == joiner) trim_for_.reset();
+        erased = joining_.erase(joiner) > 0;
+        if (erased) sync_durable_joining_locked();
+    }
+    if (erased) save_joining();
 }
 
 void CraftReplDev::note_joining(craft::peer_id_t const& joiner) {
-    std::lock_guard lk{state_mu_};
-    joining_.insert_or_assign(joiner, std::chrono::steady_clock::now());
+    bool added;
+    {
+        std::lock_guard lk{state_mu_};
+        added = joining_.insert_or_assign(joiner, std::chrono::steady_clock::now()).second;
+        if (added) sync_durable_joining_locked();
+    }
+    if (added) save_joining();
 }
 
 void CraftReplDev::forget_joining(craft::peer_id_t const& joiner) {
-    std::lock_guard lk{state_mu_};
-    joining_.erase(joiner);
+    bool erased;
+    {
+        std::lock_guard lk{state_mu_};
+        erased = joining_.erase(joiner) > 0;
+        if (erased) sync_durable_joining_locked();
+    }
+    if (erased) save_joining();
+}
+
+void CraftReplDev::sync_durable_joining_locked() {
+    durable_.joining.clear();
+    for (auto const& [id, _] : joining_)
+        durable_.joining.push_back(id);
+}
+
+// Saved now, not with the next image, as a pin's removal is (unpin_retain()): HomeStore replays no START a checkpoint
+// covered, so a mark only in memory would be gone after a restart, and one forgotten only in memory would come back.
+// A save that fails is logged; the next one writes it.
+void CraftReplDev::save_joining() {
+    detail::detach([](shared< CraftReplDev > self) -> async_status {
+        if (auto r = co_await self->persist_state(); !r)
+            LOGW("saving the members a move is adding failed: {}", r.error().message());
+        co_return ok();
+    }(shared_from_this()));
 }
 
 std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< craft::peer_id_t > const& members,
                                                                 std::chrono::steady_clock::time_point observed) {
-    std::lock_guard lk{state_mu_};
     std::optional< craft::peer_id_t > outside;
-    for (auto it = joining_.begin(); it != joining_.end();) {
-        bool const in_config = std::find(members.begin(), members.end(), it->first) != members.end();
-        if (in_config && it->second < observed) {
-            it = joining_.erase(it);
-            continue;
-        }
-        if (in_config) { // noted after the list was read: kept, and not counted against it
+    bool erased = false;
+    {
+        std::lock_guard lk{state_mu_};
+        for (auto it = joining_.begin(); it != joining_.end();) {
+            bool const in_config = std::find(members.begin(), members.end(), it->first) != members.end();
+            if (in_config && it->second < observed) {
+                it = joining_.erase(it);
+                erased = true;
+                continue;
+            }
+            if (in_config) { // noted after the list was read: kept, and not counted against it
+                ++it;
+                continue;
+            }
+            if (!outside) outside = it->first;
             ++it;
-            continue;
         }
-        if (!outside) outside = it->first;
-        ++it;
+        if (erased) sync_durable_joining_locked();
     }
+    if (erased) save_joining();
     return outside;
 }
 
@@ -8211,11 +8278,17 @@ status CraftReplDev::complete_snapshot_install(
             auto const now = std::chrono::steady_clock::now();
             for (auto const& d : *donor_pins) {
                 if (d.entry > meta.raft_idx) continue;
+                // Released here since the barrier went up, by an entry after this pin's RetainFrom: the donor served
+                // the pin before that release, which this member already applied and won't apply again.
+                if (auto const r = install_released_.find({d.raft_idx, d.digest});
+                    r != install_released_.end() && r->second > d.entry)
+                    continue;
                 retain_pins_.try_emplace({d.raft_idx, d.digest},
                                          RetainPinState{.w = d.w, .since = now, .entry = d.entry});
             }
             sync_durable_pins_locked();
         }
+        install_released_.clear();
         read_gate_ = gate;
         last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, last_append);
         last_checkpoint_lsn_ = commit;
@@ -8461,6 +8534,12 @@ void CraftReplDev::unpin_retain(int64_t raft_idx, uint32_t digest, int64_t entry
 
 void CraftReplDev::release_retain(int64_t raft_idx, uint32_t digest, int64_t at) {
     std::lock_guard lk{state_mu_};
+    // A release applies at once, behind an install barrier too: the install's completion, which takes the donor's pins
+    // as it served them before this release, must not bring this one's pin back (complete_snapshot_install()).
+    if (installing_.load(std::memory_order_acquire)) {
+        auto const [r, added] = install_released_.try_emplace({raft_idx, digest}, at);
+        if (!added) r->second = std::max(r->second, at);
+    }
     auto const it = retain_pins_.find({raft_idx, digest});
     // A pin taken by a RetainFrom after this release in the log is a newer round's, which reached this member first.
     if (it == retain_pins_.end() || it->second.entry > at) return;

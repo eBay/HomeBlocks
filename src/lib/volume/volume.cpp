@@ -321,6 +321,12 @@ size_t volume::publish_craft_dev(shared< CraftReplDev > const& dev, bool recover
             case held_craft_entry::kind::unpin:
                 dev->unpin_retain(e.lsn, e.digest, e.entry);
                 break;
+            case held_craft_entry::kind::join:
+                dev->note_joining(e.member);
+                break;
+            case held_craft_entry::kind::unjoin:
+                dev->forget_joining(e.member);
+                break;
             case held_craft_entry::kind::commit:
                 dev->note_raft_term(e.raft_term);
                 dev->raft_listener().on_commit(
@@ -366,6 +372,34 @@ void volume::unpin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t entry
         dev = craft_dev_;
     }
     dev->unpin_retain(raft_idx, digest, entry);
+}
+
+void volume::note_craft_joining(boost::uuids::uuid const& joiner) {
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            if (craft_dev_expected_ && !is_destroying())
+                craft_held_.push_back(held_craft_entry{.what = held_craft_entry::kind::join, .member = joiner});
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->note_joining(joiner);
+}
+
+void volume::forget_craft_joining(boost::uuids::uuid const& joiner) {
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            if (craft_dev_expected_ && !is_destroying())
+                craft_held_.push_back(held_craft_entry{.what = held_craft_entry::kind::unjoin, .member = joiner});
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->forget_joining(joiner);
 }
 
 void volume::fault_unreplayed_craft() {

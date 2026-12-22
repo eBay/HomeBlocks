@@ -445,6 +445,10 @@ public:
     struct craft_snapshot_receive {
         craft_snapshot::snapshot_receive_sb_t hdr{};
         std::vector< uint8_t > meta{};
+        // The donor's pins as it served the meta (craft_snapshot::snapshot_meta::pins), after the meta in the record,
+        // so a restart's completion takes them as the listener's would. nullopt: a donor on an older version, or a
+        // record from before they were saved; the completion then keeps the member's own pins.
+        std::optional< std::vector< craft_snapshot::snapshot_pin > > pins{};
     };
     void save_craft_snapshot_receive(craft_snapshot_receive const& rec);
     // One attempt of the above for a group: false to try again later.
