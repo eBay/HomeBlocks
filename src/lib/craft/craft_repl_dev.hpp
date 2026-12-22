@@ -1016,6 +1016,11 @@ public:
     // cleared while one can run: a round checks it once, before its waits, and calls it after them. A volume's device
     // runs rounds from HomeBlocks' timer until the volume's removal stops it.
     void set_peer_fetcher(CraftPeerFetcher* f) { peer_fetcher_ = f; }
+#ifdef _PRERELEASE
+    // Tests only: while set, no catch-up starts (request_catch_up() returns at once), as if every peer fetch failed;
+    // the first Sync applied after it's cleared starts one.
+    std::atomic< bool > test_hold_catch_up{false};
+#endif
     // As set_peer_fetcher(), owning `f` for the device's lifetime.
     void adopt_peer_fetcher(unique< CraftPeerFetcher > f) {
         owned_peer_fetcher_ = std::move(f);
