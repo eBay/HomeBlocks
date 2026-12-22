@@ -8417,10 +8417,6 @@ status CraftReplDev::complete_snapshot_install(
     }
     {
         std::lock_guard lk{state_mu_};
-        // The completion is durable, its merge done for good: a release recorded while its save ran is applied to the
-        // merged pins already, so the next image drops it too.
-        install_released_.clear();
-        durable_.install_released.clear();
         persisted_reclaim_floor_ = std::max(persisted_reclaim_floor_, durable_.journal_floor);
         forget_journal_blocks_upto_locked(persisted_reclaim_floor_);
     }
@@ -8461,12 +8457,18 @@ status CraftReplDev::complete_snapshot_install(
         std::lock_guard lk{apply_mu_};
         apply_paused_ = false;
     }
+    note_install_progress(0, 0);
     {
+        // The completion is durable, its merge done for good: the releases recorded behind the barrier, up to its
+        // lowering (one may come during the reclaim and frees above), are applied to the merged pins already. Cleared
+        // with the lowering, under the lock release_owner() and drop_owner_pin() record them under, so none outlives
+        // it, and the next image drops them too.
         std::lock_guard lk{state_mu_};
         install_barrier_durable_ = false;
+        installing_.store(false);
+        install_released_.clear();
+        durable_.install_released.clear();
     }
-    note_install_progress(0, 0);
-    installing_.store(false);
     resume_apply_if_queued();
     release_catch_up_hold(true);
     LOGI("snapshot install complete at raft lsn {}: {} commit_lsn={} last_append_lsn={} read gate={} term={}",
@@ -8708,13 +8710,29 @@ void CraftReplDev::release_owner(boost::uuids::uuid const& owner, int64_t entry,
 }
 
 void CraftReplDev::drop_owner_pin(boost::uuids::uuid const& owner) {
+    // Called as the membership change that removes the owner commits, in log order with this device's entries: the
+    // RetainOwners committed before it are at or below the last entry committed here. Any later one is a rejoined
+    // owner's (one ordered after the removal from a departed owner is refused, is_member()).
+    int64_t const departed_after =
+        std::max(last_commit_call_lsn_.load(std::memory_order_acquire), last_applied_raft_idx());
     {
         std::lock_guard lk{state_mu_};
-        bool const erased = owner_pins_.erase(owner) > 0;
+        bool erased = false;
+        if (auto const it = owner_pins_.find(owner); it != owner_pins_.end()) {
+            // Its pin goes. Appended RetainOwners are ordered after the removal: each is refused at its commit, or
+            // pins for the owner rejoined by then, so its W holds meanwhile.
+            erased = it->second.committed.has_value();
+            it->second.committed.reset();
+            if (it->second.empty()) owner_pins_.erase(it);
+        }
         // Behind an install barrier, recorded whether this member held the pin or not: the completion must take none of
-        // the departed owner's pins from the donor's image, whatever their entry.
+        // the departed owner's pins from the donor's image that its RetainOwners before the removal took. One the
+        // donor holds from a later RetainOwner is the rejoined owner's, and is taken.
         bool const recorded = installing_.load(std::memory_order_acquire);
-        if (recorded) install_released_[owner] = std::numeric_limits< int64_t >::max();
+        if (recorded) {
+            auto const [r, added] = install_released_.try_emplace(owner, departed_after);
+            if (!added) r->second = std::max(r->second, departed_after);
+        }
         if (!erased && !recorded) return;
         sync_durable_owner_pins_locked();
     }

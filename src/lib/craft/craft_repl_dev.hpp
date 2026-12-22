@@ -529,8 +529,8 @@ struct CraftOwnerPin {
     int64_t entry{-1}; // the RetainOwner's log index; a ReleaseOwner names it
     bool operator==(CraftOwnerPin const&) const = default;
 };
-// A ReleaseOwner applied while an install's barrier was up: the owner and the RetainOwner entry it named (INT64_MAX:
-// the owner left the group, every pin of its goes).
+// A ReleaseOwner applied while an install's barrier was up: the owner and the RetainOwner entry it named, or the owner
+// leaving the group: the last entry committed before its removal, so every pin a RetainOwner up to it took goes.
 struct CraftReleasedOwner {
     boost::uuids::uuid owner{};
     int64_t entry{-1};
@@ -2618,7 +2618,8 @@ private:
         }
     };
     std::map< boost::uuids::uuid, OwnerPinState > owner_pins_;
-    // ReleaseOwners applied while an install's barrier is up: owner, the entry released (INT64_MAX: the owner left).
+    // ReleaseOwners applied while an install's barrier is up: owner, the entry released (its removal: the last entry
+    // committed before it).
     std::map< boost::uuids::uuid, int64_t > install_released_;
     std::atomic< bool > own_pin_in_flight_{false};
     void sync_durable_owner_pins_locked();

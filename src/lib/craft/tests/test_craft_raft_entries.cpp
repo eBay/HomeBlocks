@@ -3849,12 +3849,13 @@ TEST_F(CraftRaftEntriesTest, AnInstallTakesTheDonorsOwnerPins) {
     dev_->pin_owner(b, 5, 150);       // past L, appended: the donor's earlier pin of b is the one committed
     dev_->pin_owner(f, 6, 160);       // past L, appended: the donor has none of f's
     EXPECT_FALSE(dev_->snapshot_receiving());
+    commit(90, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(f, 1)); // committed before e left
     auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
     EXPECT_TRUE(dev_->snapshot_receiving()) << "installing";
     dev_->release_owner(d, 40, 105); // behind the barrier: releases d's pin of entry 40
     EXPECT_EQ(dev_->durable_state().install_released, (std::vector< CraftReleasedOwner >{{.owner = d, .entry = 40}}));
-    dev_->drop_owner_pin(e); // e left behind the barrier: none of its pins is taken
+    dev_->drop_owner_pin(e); // e left behind the barrier, after 90: none of its pins up to 90 is taken
     craft_snapshot::snapshot_meta meta{
         .raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = 3, .sync_watermark = 3}};
     std::vector< craft_snapshot::snapshot_pin > const donor{{.owner = b, .w = 4, .entry = 25},
@@ -3872,6 +3873,30 @@ TEST_F(CraftRaftEntriesTest, AnInstallTakesTheDonorsOwnerPins) {
     EXPECT_TRUE(dev_->durable_state().install_released.empty()) << "dropped with the completion";
     ASSERT_EQ(dev_->read_gate(), 10);
     EXPECT_EQ(dev_->snapshot_receiving(), dev_->commit_lsn() < 10) << "receiving until the commit reaches the gate";
+}
+
+// An owner that left behind the barrier and rejoined: the donor's pin from its RetainOwner after the removal is the
+// rejoined owner's, and is taken; one from before it isn't (OwnerPins: a departure names the last entry before it).
+TEST_F(CraftRaftEntriesTest, ARejoinedOwnersPinIsTakenFromTheDonor) {
+    auto const e = boost::uuids::string_generator()("e0010203-0405-0607-0809-0a0b0c0d0e0f");
+    commit(90, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(e, 1));
+    auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
+    ASSERT_TRUE(p) << p.error().message();
+    dev_->drop_owner_pin(e); // its removal commits after 90
+    craft_snapshot::snapshot_meta meta{.raft_idx = 100, .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+    ASSERT_TRUE(dev_->complete_snapshot_install(
+        meta, /*w_hi=*/-1, *p, /*control_only=*/true,
+        std::vector< craft_snapshot::snapshot_pin >{{.owner = e, .w = 8, .entry = 95}}));
+    EXPECT_EQ(dev_->owner_pin(e), (CraftOwnerPin{.owner = e, .w = 8, .entry = 95}));
+
+    auto const q = dev_->begin_snapshot_install(std::chrono::seconds{1}, 200);
+    ASSERT_TRUE(q) << q.error().message();
+    dev_->drop_owner_pin(e); // left again after 100 (the install's L)
+    meta.raft_idx = 200;
+    ASSERT_TRUE(dev_->complete_snapshot_install(
+        meta, /*w_hi=*/-1, *q, /*control_only=*/true,
+        std::vector< craft_snapshot::snapshot_pin >{{.owner = e, .w = 8, .entry = 95}}));
+    EXPECT_FALSE(dev_->owner_pin(e)) << "taken before it left again";
 }
 
 // The barrier names its snapshot durably: saved with it, saved again before a barrier already up returns for another
@@ -4178,12 +4203,16 @@ TEST_F(CraftRaftEntriesTest, AnAbandonedBarrierKeepsNoDepartures) {
     auto const a = boost::uuids::string_generator()("a0010203-0405-0607-0809-0a0b0c0d0e0f");
     dev_->add_active_ops_for_test(1);
     auto departs = std::async(std::launch::async, [&] {
-        while (!dev_->snapshot_installing())
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (!dev_->snapshot_installing()) {
+            if (std::chrono::steady_clock::now() > deadline) return false; // missed the barrier
             std::this_thread::yield();
+        }
         dev_->drop_owner_pin(a);
+        return true;
     });
-    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::milliseconds{200}, 100)) << "never drained";
-    departs.get();
+    EXPECT_FALSE(dev_->begin_snapshot_install(std::chrono::seconds{2}, 100)) << "never drained";
+    ASSERT_TRUE(departs.get()) << "the departure missed the barrier";
     dev_->add_active_ops_for_test(-1);
     EXPECT_FALSE(dev_->snapshot_installing());
     EXPECT_TRUE(dev_->durable_state().install_released.empty());
