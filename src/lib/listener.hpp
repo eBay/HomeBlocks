@@ -226,6 +226,10 @@ private:
         std::atomic< int64_t > entry_idx{-1};
         // Its proposal ended without a commit (a lost leadership, a refused proposal).
         std::atomic< bool > propose_failed{false};
+        // Releasing, its ReleaseRetain's proposal ended without saying whether the entry was appended (timed out,
+        // cancelled): only then does a new leadership of this member end the round (on_become_leader()). One not yet
+        // proposed, or still in flight, ends with its proposal or its entry.
+        std::atomic< bool > release_unknown{false};
         // Every transfer that asked for it (start_pin_round()), guarded by pin_registry::mu: the release counts only
         // the receivers it saw, so it ends nothing a transfer admitted since relies on.
         uint64_t admissions{0};

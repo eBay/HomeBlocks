@@ -111,12 +111,17 @@ bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header
     return true;
 }
 
-// A release whose proposal's outcome was unknown keeps its round registered (run_pin_round()): a new leadership ends
-// it, its entry in this log by now if it was ever appended, so ahead of any RetainFrom this leadership proposes.
+// A release whose proposal ended with its outcome unknown keeps its round registered (run_pin_round()): a new
+// leadership ends it, its entry in this log by now if it was ever appended, so ahead of any RetainFrom this leadership
+// proposes.
+// Not a round whose release isn't proposed yet or is still in flight: it could append in this leadership, after a
+// replacement round's RetainFrom, and drop that round's pin. Its proposal's end or its entry ends it.
 void CraftGroupListener::on_become_leader(homestore::group_id_t const&) {
     {
         std::lock_guard lk{pins_->mu};
-        std::erase_if(pins_->rounds, [](auto const& e) { return e.second->st.load() == pin_round::state::releasing; });
+        std::erase_if(pins_->rounds, [](auto const& e) {
+            return e.second->st.load() == pin_round::state::releasing && e.second->release_unknown.load();
+        });
     }
     hb_->on_craft_group_leader(group_id_);
 }
@@ -757,7 +762,10 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             // A proposal that timed out or was cancelled may still append its entry: the guard stays until
             // on_pre_commit() sees it, or until a new leadership of this member, which serves no snapshot before then
             // and whose log orders this one's entries before its own (CraftGroupListener::on_become_leader()).
-            if (!r && (r.error() == std::errc::timed_out || r.error() == std::errc::operation_canceled)) co_return;
+            if (!r && (r.error() == std::errc::timed_out || r.error() == std::errc::operation_canceled)) {
+                round->release_unknown.store(true);
+                co_return;
+            }
             std::lock_guard lk{pins->mu};
             if (auto it = pins->rounds.find({lsn, digest}); it != pins->rounds.end() && it->second == round)
                 pins->rounds.erase(it);
