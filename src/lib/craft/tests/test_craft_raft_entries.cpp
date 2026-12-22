@@ -3844,9 +3844,9 @@ TEST_F(CraftRaftEntriesTest, AnInstallTakesTheDonorsOwnerPins) {
         return boost::uuids::string_generator()(std::string(1, c) + "0010203-0405-0607-0809-0a0b0c0d0e0f");
     };
     auto const a = id('a'), b = id('b'), c = id('c'), d = id('d'), e = id('e'), f = id('f');
-    dev_->pin_owner(a, 3, 12);  // released in the snapshot: the donor doesn't have it
-    dev_->pin_owner(b, 5, 150); // past L, a RetainOwner the donor's earlier pin of b wins over
-    dev_->pin_owner(f, 6, 160); // past L, the donor has none of f's
+    dev_->commit_owner_pin(a, 3, 12); // released in the snapshot: the donor doesn't have it
+    dev_->pin_owner(b, 5, 150);       // past L, appended: the donor's earlier pin of b is the one committed
+    dev_->pin_owner(f, 6, 160);       // past L, appended: the donor has none of f's
     EXPECT_FALSE(dev_->snapshot_receiving());
     auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, 100);
     ASSERT_TRUE(p) << p.error().message();
@@ -6247,8 +6247,9 @@ TEST_F(CraftRaftEntriesTest, RetainEntriesPinAndUnpin) {
 }
 
 // A member's own pin: taken by its first RetainOwner, a later one adds nothing while it holds; a ReleaseOwner naming an
-// earlier entry leaves it, one naming its entry drops it, and a RetainOwner after that pins again. A rolled-back
-// RetainOwner takes the pin only if it took it; an owner leaving the group drops its pin.
+// earlier entry leaves it, one naming its entry drops it, and a RetainOwner after that pins again. An appended
+// RetainOwner holds its W until it commits or rolls back, and its rollback takes only its own; an owner leaving the
+// group drops its pin.
 TEST_F(CraftRaftEntriesTest, OwnerPinsTakeReleaseRollBackAndDrop) {
     auto const a = boost::uuids::string_generator()("a0010203-0405-0607-0809-0a0b0c0d0e0f");
     auto const b = boost::uuids::string_generator()("b0010203-0405-0607-0809-0a0b0c0d0e0f");
@@ -6271,7 +6272,9 @@ TEST_F(CraftRaftEntriesTest, OwnerPinsTakeReleaseRollBackAndDrop) {
     cintrusive< homestore::repl_req_ctx > ctx{};
     dev_->raft_listener().on_rollback(71, sisl::blob{h.data(), static_cast< uint32_t >(h.size())},
                                       sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
-    EXPECT_EQ(dev_->owner_pin(a), (CraftOwnerPin{.owner = a, .w = 5, .entry = 70})) << "71 never took it";
+    EXPECT_EQ(dev_->owner_pin(a), (CraftOwnerPin{.owner = a, .w = 5, .entry = 70})) << "70's W still holds";
+    dev_->release_owner(a, 70, 72);
+    EXPECT_TRUE(dev_->owner_pin(a)) << "a release takes a committed pin only";
     dev_->raft_listener().on_rollback(70, sisl::blob{h.data(), static_cast< uint32_t >(h.size())},
                                       sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
     EXPECT_FALSE(dev_->owner_pin(a)) << "never committed: holds nothing";
@@ -6279,6 +6282,33 @@ TEST_F(CraftRaftEntriesTest, OwnerPinsTakeReleaseRollBackAndDrop) {
     dev_->pin_owner(b, 4, 80);
     dev_->drop_owner_pin(b);
     EXPECT_TRUE(dev_->owner_pins().empty()) << "its owner left the group";
+}
+
+// Which RetainOwner pins is decided at commit, in log order: a member that appended (pre-committed) the later of two
+// first, or only the later one, holds the same pin as one that appended both in order, so the release its owner names
+// takes it on every member. Appended, an entry holds its W on the reclaim floor and isn't in the image.
+TEST_F(CraftRaftEntriesTest, OwnerPinsAreDecidedInLogOrder) {
+    auto const a = boost::uuids::string_generator()("a0010203-0405-0607-0809-0a0b0c0d0e0f");
+    auto const h = retain_header(CraftEntryType::RetainOwner);
+    auto const run = [&](std::vector< int64_t > const& appended) {
+        for (auto const e : appended)
+            dev_->pin_owner(a, e - 65, e); // W 5 at 70, W 6 at 71
+        if (!appended.empty()) {
+            EXPECT_TRUE(dev_->owner_pin(a));
+            EXPECT_FALSE(dev_->committed_owner_pin(a)) << "appended only: may still roll back";
+            EXPECT_TRUE(dev_->durable_state().owner_pins.empty()) << "appended only: not in the image";
+        }
+        commit(70, h, serialize_retain_owner(a, 5));
+        commit(71, h, serialize_retain_owner(a, 6));
+        EXPECT_EQ(dev_->owner_pin(a), (CraftOwnerPin{.owner = a, .w = 5, .entry = 70}));
+        EXPECT_EQ(dev_->durable_state().owner_pins, dev_->owner_pins());
+        commit(72, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(a, 70));
+        EXPECT_FALSE(dev_->owner_pin(a)) << "the release names the pin every member holds";
+    };
+    run({70, 71});
+    run({71, 70});
+    run({71});
+    run({});
 }
 
 // An owner pin holds the reclaim floor at its W, whatever the client reports, and past craft_retain_max_slots (only
@@ -6293,7 +6323,7 @@ TEST_F(CraftRaftEntriesTest, AnOwnerPinHoldsTheReclaimFloorPastTheRetainLimits) 
     auto const cap = HB_DYNAMIC_CONFIG(craft_retain_max_slots);
     HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_retain_max_slots = 3; });
     auto const a = boost::uuids::string_generator()("a0010203-0405-0607-0809-0a0b0c0d0e0f");
-    dev_->pin_owner(a, 2 /* W */, 50);
+    dev_->commit_owner_pin(a, 2 /* W */, 50);
     ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
     EXPECT_EQ(dev_->reclaimed_upto(), 2) << "past the cap: kept";
     EXPECT_TRUE(dev_->owner_pin(a));

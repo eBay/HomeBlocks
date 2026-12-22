@@ -1283,10 +1283,14 @@ public:
     // them, or when its owner leaves the group (drop_owner_pin(), from the membership changes every member applies in
     // log order). Never on a timer: past craft_retain_timeout_s it is only reported. Owner pins outlive leader changes,
     // so the leader's transfer round releases its own pin once each receiver holds one.
-    // An owner's RetainOwner at log index `entry` (pre-commit, again at commit): taken if the owner has none, else
-    // ignored (its release names the entry that took it). Ignored for an owner that isn't a member.
+    // An owner's RetainOwner appended at log index `entry` (pre-commit): its W holds until the entry commits or rolls
+    // back; it decides nothing, since appends may interleave with commits differently on each member. Ignored for an
+    // owner that isn't a member.
     void pin_owner(boost::uuids::uuid const& owner, int64_t w, int64_t entry);
-    // That RetainOwner rolled back: the pin goes if that entry took it.
+    // That RetainOwner committed, in log order on every member: it becomes the owner's pin if it has none, else adds
+    // nothing (the pin's release names the entry that took it).
+    void commit_owner_pin(boost::uuids::uuid const& owner, int64_t w, int64_t entry);
+    // That RetainOwner rolled back before committing: its W no longer holds.
     void unpin_owner(boost::uuids::uuid const& owner, int64_t entry);
     // A ReleaseOwner of the pin taken at `entry`, committed at `at`: dropped only if no later RetainOwner took it
     // since.
@@ -1295,6 +1299,8 @@ public:
     void drop_owner_pin(boost::uuids::uuid const& owner);
     std::vector< CraftOwnerPin > owner_pins() const;
     std::optional< CraftOwnerPin > owner_pin(boost::uuids::uuid const& owner) const;
+    // Only as its committed RetainOwner decided it: an appended one may still roll back.
+    std::optional< CraftOwnerPin > committed_owner_pin(boost::uuids::uuid const& owner) const;
     // This member's side, run every second (HomeBlocksImpl's CRAFT sweep): pins its own slots while it still needs
     // them and has no pin, releases its pin once it doesn't. One proposal at a time; a failed one is tried again at the
     // next sweep. Not while installing: the log is the snapshot's until then.
@@ -2593,11 +2599,20 @@ private:
         int64_t entry{-1}; // CraftRetainPin::entry
     };
     std::map< std::pair< int64_t, uint32_t >, RetainPinState > retain_pins_;
+    // An owner's pin as its committed RetainOwner decided it (in log order, the same on every member), and the
+    // RetainOwners appended but not yet committed (each protects its W meanwhile, and decides nothing).
     struct OwnerPinState {
-        int64_t w{-1};
-        int64_t entry{-1};
+        std::optional< std::pair< int64_t, int64_t > > committed; // {W, entry}
+        std::map< int64_t, int64_t > appended;                    // entry -> W
         std::chrono::steady_clock::time_point since{};
         bool overdue_reported{false};
+        bool empty() const { return !committed && appended.empty(); }
+        // As reported: the committed pin, else the earliest appended.
+        std::optional< std::pair< int64_t, int64_t > > view() const {
+            if (committed) return committed;
+            if (appended.empty()) return std::nullopt;
+            return std::pair{appended.begin()->second, appended.begin()->first};
+        }
     };
     std::map< boost::uuids::uuid, OwnerPinState > owner_pins_;
     // ReleaseOwners applied while an install's barrier is up: owner, the entry released (INT64_MAX: the owner left).

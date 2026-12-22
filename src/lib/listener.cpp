@@ -926,10 +926,11 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             auto const it = std::find_if(polled->begin(), polled->end(), [&](auto const& r) { return r.member == id; });
             return it == polled->end() ? nullptr : &*it;
         };
-        // A member's own pin counts once every other member of the configuration holds it: it is taken as each appends
-        // its RetainOwner. A member missing from the status (a leadership lost since the read) gives no evidence.
+        // A member's own pin counts once committed here (an appended RetainOwner may still roll back) and every other
+        // member of the configuration holds it: each holds its W from when it appends the RetainOwner. A member missing
+        // from the status (a leadership lost since the read) gives no evidence.
         auto const owner_pinned = [&](homestore::replica_id_t const& id) {
-            auto const pin = dev->owner_pin(id);
+            auto const pin = dev->committed_owner_pin(id);
             if (!pin) return false;
             return std::all_of(members.begin(), members.end(), [&](auto const& m) {
                 if (m == me || m == id) return true;
