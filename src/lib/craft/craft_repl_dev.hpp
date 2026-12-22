@@ -526,10 +526,11 @@ struct CraftOwnerPin {
     int64_t entry{-1}; // the RetainOwner's log index; a ReleaseOwner names it
     bool operator==(CraftOwnerPin const&) const = default;
 };
-// A ReleaseOwner applied while an install's barrier was up: the owner and the release's log index.
+// A ReleaseOwner applied while an install's barrier was up: the owner and the RetainOwner entry it named (INT64_MAX:
+// the owner left the group, every pin of its goes).
 struct CraftReleasedOwner {
     boost::uuids::uuid owner{};
-    int64_t at{-1};
+    int64_t entry{-1};
     bool operator==(CraftReleasedOwner const&) const = default;
 };
 
@@ -1282,10 +1283,10 @@ public:
     // them, or when its owner leaves the group (drop_owner_pin(), from the membership changes every member applies in
     // log order). Never on a timer: past craft_retain_timeout_s it is only reported. Owner pins outlive leader changes,
     // so the leader's transfer round releases its own pin once each receiver holds one.
-    // An owner's RetainOwner at log index `entry` (pre-commit, again at commit): taken, or folded into the pin it has
-    // (the lower W, the later entry, so its release names that entry).
+    // An owner's RetainOwner at log index `entry` (pre-commit, again at commit): taken if the owner has none, else
+    // ignored (its release names the entry that took it). Ignored for an owner that isn't a member.
     void pin_owner(boost::uuids::uuid const& owner, int64_t w, int64_t entry);
-    // That RetainOwner rolled back: the pin goes back to the entry before it, or goes if none.
+    // That RetainOwner rolled back: the pin goes if that entry took it.
     void unpin_owner(boost::uuids::uuid const& owner, int64_t entry);
     // A ReleaseOwner of the pin taken at `entry`, committed at `at`: dropped only if no later RetainOwner took it
     // since.
@@ -2595,12 +2596,11 @@ private:
     struct OwnerPinState {
         int64_t w{-1};
         int64_t entry{-1};
-        int64_t prev_entry{-1}; // the entry before the latest fold, for that one's rollback (in memory)
         std::chrono::steady_clock::time_point since{};
         bool overdue_reported{false};
     };
     std::map< boost::uuids::uuid, OwnerPinState > owner_pins_;
-    // ReleaseOwners applied while an install's barrier is up: owner, release log index (durable_.install_released).
+    // ReleaseOwners applied while an install's barrier is up: owner, the entry released (INT64_MAX: the owner left).
     std::map< boost::uuids::uuid, int64_t > install_released_;
     std::atomic< bool > own_pin_in_flight_{false};
     void sync_durable_owner_pins_locked();

@@ -736,7 +736,9 @@ bool HomeBlocksImpl::finish_received_snapshot_install(volume_id_t const& group, 
             remove_craft_snapshot_receive(group);
             return true;
         }
-        if (auto r = dev->complete_snapshot_install(meta, rec.hdr.w_hi, rec.hdr.p, rec.hdr.control_only != 0, rec.pins);
+        // The record's pins as they are now: a resume saves the donor's pins again with the same header and meta.
+        if (auto r =
+                dev->complete_snapshot_install(meta, rec.hdr.w_hi, rec.hdr.p, rec.hdr.control_only != 0, now->pins);
             !r) {
             LOGW("group={}: completing the snapshot at raft lsn {} after the restart failed ({}): tried again", id,
                  rec.hdr.raft_idx, r.error().message());

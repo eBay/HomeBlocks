@@ -926,14 +926,15 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             auto const it = std::find_if(polled->begin(), polled->end(), [&](auto const& r) { return r.member == id; });
             return it == polled->end() ? nullptr : &*it;
         };
-        // A member's own pin counts once every other member holds it: it is taken as each appends its RetainOwner.
+        // A member's own pin counts once every other member of the configuration holds it: it is taken as each appends
+        // its RetainOwner. A member missing from the status (a leadership lost since the read) gives no evidence.
         auto const owner_pinned = [&](homestore::replica_id_t const& id) {
             auto const pin = dev->owner_pin(id);
             if (!pin) return false;
-            return std::all_of(status.begin(), status.end(), [&](auto const& p) {
-                return p.id_ == me || p.id_ == id ||
-                    std::find(members.begin(), members.end(), p.id_) == members.end() ||
-                    static_cast< int64_t >(p.replication_idx_) >= pin->entry;
+            return std::all_of(members.begin(), members.end(), [&](auto const& m) {
+                if (m == me || m == id) return true;
+                auto const it = std::find_if(status.begin(), status.end(), [&m](auto const& p) { return p.id_ == m; });
+                return it != status.end() && static_cast< int64_t >(it->replication_idx_) >= pin->entry;
             });
         };
         auto const caught_up = std::all_of(in_group.begin(), in_group.end(), [&](auto const& id) {
