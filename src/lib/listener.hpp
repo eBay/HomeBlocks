@@ -115,6 +115,9 @@ public:
     }
     void on_destroy(homestore::group_id_t const& group_id) override;
     void on_become_leader(homestore::group_id_t const&) override;
+    // On the leader: takes over the RetainFrom pins none of its rounds holds, and proposes again the release of a
+    // failed round's pin (no member drops a pin on a timer). Called by HomeBlocksImpl's CRAFT sweep.
+    void adopt_pins(shared< CraftReplDev > const& dev);
 
     // Membership changes come with reconfiguration: until then, one reaching the group is logged, nothing more.
     void on_start_replace_member(std::string const& task_id, homestore::replica_member_info const& member_out,
@@ -211,7 +214,8 @@ private:
     // the group's snapshot work, instead of a going-away check in each path.
     craft_snapshot::group_lifetime life_;
     // The leader's RetainFrom rounds, by transfer identity {L, digest}: pin, wait for every journal source, validate,
-    // then release once the receiver caught up (or the pin times out). Each runs on its own thread.
+    // then release once the receiver caught up; or, adopted, only the release (adopt_pins()). Each runs on its own
+    // thread.
     struct pin_round {
         // releasing: its ReleaseRetain is proposed and not yet in this member's log. The round stays registered until
         // then (on_pre_commit(), or the proposal's end), so a transfer asking meanwhile waits rather than starting a
@@ -233,6 +237,8 @@ private:
         // Every transfer that asked for it (start_pin_round()), guarded by pin_registry::mu: the release counts only
         // the receivers it saw, so it ends nothing a transfer admitted since relies on.
         uint64_t admissions{0};
+        // A failed round's release is proposed again by adopt_pins() at most this often (guarded by pin_registry::mu).
+        std::chrono::steady_clock::time_point release_retry_at{};
     };
     // Shared with the rounds' threads, which can outlive this listener (a group destroyed mid-round).
     struct pin_registry {
@@ -241,9 +247,11 @@ private:
     };
     shared< pin_registry > pins_{std::make_shared< pin_registry >()};
     shared< pin_round > start_pin_round(shared< CraftReplDev > const& dev, int64_t lsn, uint32_t digest, int64_t w);
+    // adopted: a round for a pin already in the log that this member's rounds didn't take (adopt_pins()); it starts
+    // at the release step, with every other member as a receiver.
     static void run_pin_round(HomeBlocksImpl* hb, homestore::group_id_t group_id, shared< pin_registry > pins,
                               shared< pin_round > round, shared< CraftReplDev > dev, int64_t lsn, uint32_t digest,
-                              int64_t w);
+                              int64_t w, bool adopted);
     bool load_receive_state();
     void save_receive_state();
     // The install's progress as recv_ has it, for the device's metrics (CraftReplDev::metrics_sample()).

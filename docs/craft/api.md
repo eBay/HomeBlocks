@@ -662,8 +662,13 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
 - The compaction only catches a member that lacks a Sync, once it has lacked it for `craft_log_compaction_interval_s`
   (and, when the last snapshot is at the last RAFT commit already, at the next RAFT entry). A member back before then
   is sent the Syncs it lacks and leaves the slots its peers reclaimed missing, its `commit_lsn` stopped below them:
-  nothing sends it a snapshot yet. That needs the explicit trigger of [resync.md](resync.md) §4.9 (C2, #198), and the
-  cap isn't to be enabled before it lands.
+  nothing sends it a snapshot (C2, #198). nuraft sends one only to a member behind the log start, and forcing one to a
+  member that isn't would need nuraft changes, so C2 is prevented instead: the reclaim may pass a member only once the
+  RAFT log is compacted past it. A move's joiner keeps its transfer's pin until the client swaps it in, and no member
+  drops a RetainFrom pin on a timer: only the leader's release, once no member needs the slots above W, lets one go
+  (a new leader takes over the pins it finds). The cap reclaims before the compaction instead, so it isn't to be
+  enabled until that order is reversed (a replicated compaction point that bounds the cap's reclaim). A member left
+  stuck anyway (`craft_catch_up_reclaimed_below` set) is recovered by a partition move.
 - A group whose leader stops while another member installs a snapshot it began right after its own start has no
   leader until the old one is back. nuraft skips a receiving member's election timeouts, and only its own timeout
   clears the "heard from a leader" state its start set, so it denies every pre-vote until the install ends, which needs

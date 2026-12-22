@@ -1241,9 +1241,9 @@ public:
                                                       std::chrono::steady_clock::time_point observed);
 
     // ── RetainFrom (resync.md 4.8) ──
-    // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until unpin_retain(), or until
-    // the pin is older than craft_retain_timeout_s or holds more than craft_retain_max_slots slots (then it is dropped
-    // here, logged, and that transfer may fail: journal space is never traded for it). Idempotent.
+    // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until a ReleaseRetain lets it
+    // go (release_retain()), or a rollback of its RetainFrom (unpin_retain()). Never dropped on a timer: past
+    // craft_retain_timeout_s or craft_retain_max_slots it is only reported (note_overdue_pins_locked()). Idempotent.
     // `entry`: the RetainFrom's log index; a pin already held takes the newer one.
     void pin_retain(int64_t raft_idx, uint32_t digest, int64_t w, int64_t entry = -1);
     // A RetainFrom at log index `entry` rolled back: drops the pin only if that entry took it (-1: whichever did).
@@ -2538,11 +2538,12 @@ private:
     struct RetainPinState {
         int64_t w{-1};
         std::chrono::steady_clock::time_point since{};
-        int64_t entry{-1}; // CraftRetainPin::entry
+        int64_t entry{-1};            // CraftRetainPin::entry
+        bool overdue_reported{false}; // note_overdue_pins_locked() reported it (in memory: again after a restart)
     };
     std::map< std::pair< int64_t, uint32_t >, RetainPinState > retain_pins_;
-    // Drops the pins past their age or slot cap; refreshes durable_.retain_pins. Under state_mu_.
-    void prune_retain_pins_locked();
+    // Reports, once each, the pins past their age or slot cap; drops none. Under state_mu_.
+    void note_overdue_pins_locked();
     void sync_durable_pins_locked();
 
     // ── journal reclaim (S8), all guarded by state_mu_ ──

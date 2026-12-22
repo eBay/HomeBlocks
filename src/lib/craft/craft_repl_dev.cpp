@@ -6092,7 +6092,7 @@ void CraftReplDev::note_retention_cap_locked() {
 void CraftReplDev::request_reclaim(bool release) {
     {
         std::lock_guard lk{state_mu_};
-        prune_retain_pins_locked();
+        note_overdue_pins_locked();
         note_retention_cap_locked();
         if (reclaim_running_) {
             // Released again before the runner goes idle: its own release may be past already.
@@ -6453,7 +6453,7 @@ std::optional< craft::peer_id_t > CraftReplDev::joining_outside(std::vector< cra
 //
 // A pinned snapshot holds the compaction at the pin, and the joiner isn't held for the rest: the pin keeps every
 // journal's slots above its W, which the Syncs past the pin name, and a pin left by a former leader's transfer goes
-// only at craft_retain_timeout_s.
+// once the current leader's round releases it (CraftGroupListener::adopt_pins()).
 std::optional< int64_t > CraftReplDev::joiner_trim_target_locked() {
     auto through = std::max(sync_marks_.empty() ? int64_t{-1} : sync_marks_.back().raft_idx, applied_before_restart_);
     if (!retain_pins_.empty()) through = std::min(through, retain_pins_.begin()->first.first);
@@ -8438,7 +8438,7 @@ void CraftReplDev::release_retain(int64_t raft_idx, uint32_t digest, int64_t at)
 
 bool CraftReplDev::holds_retain_pin(int64_t raft_idx, uint32_t digest) {
     std::lock_guard lk{state_mu_};
-    prune_retain_pins_locked();
+    note_overdue_pins_locked();
     return retain_pins_.contains({raft_idx, digest});
 }
 
@@ -8450,30 +8450,30 @@ std::vector< CraftRetainPin > CraftReplDev::retain_pins() const {
     return out;
 }
 
-void CraftReplDev::prune_retain_pins_locked() {
+// A pin is never dropped here: only a ReleaseRetain in the log lets one go (release_retain()), proposed by the leader
+// once no member still needs the slots above W (CraftGroupListener::run_pin_round(), adopt_pins()). Dropped on a
+// timer, it let the reclaim pass a snapshot receiver still catching up, current on the RAFT log, so nuraft would never
+// send it another snapshot and the slots it lacked were gone for good (C2). Past craft_retain_timeout_s or
+// craft_retain_max_slots a pin is only reported, once: an operator moves the member that holds it, if it is stuck.
+void CraftReplDev::note_overdue_pins_locked() {
     if (retain_pins_.empty()) return;
     auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
     auto const max_slots = static_cast< int64_t >(HB_DYNAMIC_CONFIG(craft_retain_max_slots));
     auto const now = std::chrono::steady_clock::now();
-    bool changed = false;
-    for (auto it = retain_pins_.begin(); it != retain_pins_.end();) {
-        auto const& pin = it->second;
+    for (auto& [key, pin] : retain_pins_) {
+        if (pin.overdue_reported) continue;
         char const* why = nullptr;
         if (timeout.count() > 0 && now - pin.since > timeout) {
             why = "it is older than craft_retain_timeout_s";
         } else if (max_slots > 0 && state_.last_append_lsn - pin.w > max_slots) {
             why = "it holds more than craft_retain_max_slots journal slots";
         }
-        if (!why) {
-            ++it;
-            continue;
-        }
-        LOGW("retain: dropped the pin W={} of the snapshot at raft lsn {}: {}; that transfer may not complete", pin.w,
-             it->first.first, why);
-        it = retain_pins_.erase(it);
-        changed = true;
+        if (!why) continue;
+        pin.overdue_reported = true;
+        LOGW("retain: the pin W={} of the snapshot at raft lsn {} is overdue ({}): kept, since a member may still need "
+             "the slots above W; a member stuck behind it needs a partition move",
+             pin.w, key.first, why);
     }
-    if (changed) sync_durable_pins_locked();
 }
 
 async_status CraftReplDev::propose_retain(int64_t raft_idx, uint32_t digest, int64_t w) {

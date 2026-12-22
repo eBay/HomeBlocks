@@ -858,6 +858,13 @@ TEST_F(CraftVolumeMultiTest, AnInstallWhoseLeaderStopsCompletesOnceTheGroupLeads
         }
     }
     ASSERT_TRUE(sync());
+    // No member drops a pin on a timer: the stopped leader's round ended with it, and whoever leads now takes its pin
+    // over (CraftGroupListener::adopt_pins()), releasing it once every member is past its tail.
+    if (auto const vol = hb()->get_volume(id); vol && (*vol)->craft_dev()) {
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->retain_pins().empty(); }))
+            << "the pin is released by the leader that took it over";
+    }
+    ASSERT_TRUE(sync());
     // Member 0, back just before, may not know a leader yet (NOT_LEADER): asked again until one takes it, as OM does.
     if (me() == 0) { resend_delete(id); }
     expect_deleted_here(id);

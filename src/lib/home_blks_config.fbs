@@ -100,9 +100,12 @@ table HomeBlksSettings{
     // later.
     craft_snapshot_enabled: bool = true;
     craft_snapshot_region_mb: uint32 = 1024;
-    // RetainFrom (resync.md 4.8): a pin a snapshot transfer holds on every member's journal is dropped by the member
-    // once older than this many seconds, or once it keeps more than this many journal slots, so journal space is never
-    // traded for a transfer (that transfer may then fail and start over). 0 = no limit.
+    // RetainFrom (resync.md 4.8): a pin a snapshot transfer holds on every member's journal is reported (logged once)
+    // once older than this many seconds, or once it keeps more than this many journal slots. It is not dropped: only
+    // the leader's release lets it go, once no member still needs the slots above W, because a pin dropped early
+    // strands a receiver still catching up past the reclaim, where no snapshot reaches it (C2). A member stuck behind
+    // it needs a partition move. Without a peer plane (no catch-up to protect), the pin is released at the timeout.
+    // 0 = no limit.
     craft_retain_timeout_s: uint32 = 3600;
     craft_retain_max_slots: uint64 = 10000000;
     // The journal retention cap (resync.md 4.8): a member keeps at most this many journal slots below its tail. The
@@ -113,8 +116,10 @@ table HomeBlksSettings{
     // held. A local decision, which can't tell a silent member from a slow one: set it well above the expected catch-up
     // lag. A member it passes stays behind until a partition move replaces it, unless the leader compacts its RAFT log
     // past it (craft_log_compaction_enabled). Even then, one back within craft_log_compaction_interval_s is sent the
-    // Syncs it lacks, then can't fetch the slots its peers reclaimed, and nothing sends it a snapshot (C2): not to be
-    // enabled before the explicit trigger of resync.md 4.9 lands. 0 = no cap.
+    // Syncs it lacks, then can't fetch the slots its peers reclaimed, and nothing sends it a snapshot (C2). Not to be
+    // enabled until the order is reversed: the RAFT log compacted past a member first (a replicated compaction point),
+    // and the reclaim past all_committed_lsn only up to that point, so a member the reclaim passes is always behind
+    // the log and nuraft sends it a snapshot. 0 = no cap.
     craft_journal_retention_slots: uint64 = 0;
     // With the cap, craft_snapshot_enabled and craft_log_compaction_enabled on, a leader compacts its RAFT log past a
     // member the cap left behind, so nuraft sends that member a snapshot: at most once per this many seconds, and only

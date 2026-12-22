@@ -59,6 +59,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
 #include <sisl/logging/logging.h>
 #include <sisl/options/options.h>
 
@@ -819,7 +820,8 @@ TEST_F(CraftRaftEntriesTest, BehindRejectsPeerResponseWithUnrequestedLSN) {
     dev_->set_peer_fetcher(&fetcher_);
     dev_->seed_lsns(0, {});
     fetcher_.response = {
-        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size}, JournalSlot{.lsn = 2, .is_empty = true},
+        JournalSlot{.lsn = 1, .lba_off_bytes = 10, .len_bytes = k_page_size},
+        JournalSlot{.lsn = 2, .is_empty = true},
         JournalSlot{.lsn = 99, .is_empty = true}, // never requested -- only 1 and 2 were
     };
 
@@ -6105,9 +6107,9 @@ TEST_F(CraftRaftEntriesTest, APinHoldsTheReclaimFloorUntilReleased) {
     EXPECT_TRUE(dev_->durable_state().retain_pins.empty());
 }
 
-// A pin that would keep more journal slots than craft_retain_max_slots is dropped: space is never traded for a
-// transfer.
-TEST_F(CraftRaftEntriesTest, APinPastItsSlotCapIsDropped) {
+// A pin that keeps more journal slots than craft_retain_max_slots is only reported, not dropped: a receiver may still
+// need the slots above W, and once they are reclaimed nothing gives them back (C2). Only a release lets it go.
+TEST_F(CraftRaftEntriesTest, APinPastItsSlotCapIsKept) {
     with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));
     dev_->set_checkpoint_lsn_interval(1);
@@ -6118,7 +6120,22 @@ TEST_F(CraftRaftEntriesTest, APinPastItsSlotCapIsDropped) {
     HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_retain_max_slots = 3; });
     dev_->pin_retain(100, 7, 2); // holds slots 3..10: 8 > 3
     ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
-    EXPECT_EQ(dev_->reclaimed_upto(), 10);
+    EXPECT_EQ(dev_->reclaimed_upto(), 2) << "the pin holds past its cap";
+    EXPECT_EQ(dev_->retain_pins().size(), 1u);
+    EXPECT_TRUE(dev_->holds_retain_pin(100, 7));
+
+    // Nor past its age.
+    auto const timeout = HB_DYNAMIC_CONFIG(craft_retain_timeout_s);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_retain_timeout_s = 1; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 2) << "the pin holds past its age";
+    EXPECT_TRUE(dev_->holds_retain_pin(100, 7));
+    HB_SETTINGS_FACTORY().modifiable_settings([timeout](auto& s) { s.craft_retain_timeout_s = timeout; });
+
+    dev_->release_retain(100, 7, 1000 /* at: after the pin's RetainFrom */);
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 10) << "released: the reclaim goes on";
     EXPECT_TRUE(dev_->retain_pins().empty());
     HB_SETTINGS_FACTORY().modifiable_settings([cap](auto& s) { s.craft_retain_max_slots = cap; });
 }

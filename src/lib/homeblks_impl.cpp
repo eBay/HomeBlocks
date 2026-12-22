@@ -816,6 +816,23 @@ void HomeBlocksImpl::publish_craft_metrics() {
     }
 }
 
+// On each group this member leads, the RetainFrom pins no round of its own holds are taken over (CraftGroupListener::
+// adopt_pins()): no member drops a pin on a timer, so one a former leader took, or one whose release failed, is let go
+// only by a round here.
+void HomeBlocksImpl::adopt_craft_pins() {
+    for (auto const& vol : craft_volumes()) {
+        // Counted in flight while its group is read, as in compact_craft_logs().
+        vol_io_guard const guard{vol};
+        if (vol->is_destroying()) { continue; }
+        auto const dev = vol->craft_dev_ref();
+        auto const rd = vol->rd();
+        if (!dev || !rd || is_going_away(*rd) || !rd->is_leader()) { continue; }
+        if (auto const listener = std::dynamic_pointer_cast< CraftGroupListener >(rd->get_listener())) {
+            listener->adopt_pins(dev);
+        }
+    }
+}
+
 // HomeStore's trigger_snapshot_creation() takes a snapshot at the last commit and compacts the log through `through`.
 // It blocks on two forced checkpoints, so it runs on a thread of its own, which holds off shutdown. One runs at a time:
 // checkpoints are the process's, so more at once would only wait on each other's, each on a thread of its own. A sweep
@@ -974,6 +991,7 @@ void HomeBlocksImpl::start_reaper_thread() {
                 retry_craft_reconciles();
                 settle_craft_joiners();
                 compact_craft_logs();
+                adopt_craft_pins();
                 publish_craft_metrics();
             },
             true /* wait_to_schedule */);
