@@ -751,16 +751,16 @@ void CraftGroupListener::adopt_pins(shared< CraftReplDev > const& dev) {
             // ended with its outcome unknown: only a new leadership would end that round otherwise. Its round stays
             // registered meanwhile, so no newer round of the snapshot can put a RetainFrom ahead of the release.
             auto const st = slot->st.load();
-            bool const retry = st == pin_round::state::failed ||
-                (st == pin_round::state::releasing && slot->release_unknown.load());
+            bool const retry =
+                st == pin_round::state::failed || (st == pin_round::state::releasing && slot->release_unknown.load());
             if (!retry || now < slot->release_retry_at) continue;
             slot->release_retry_at = now + std::chrono::seconds(60);
             lk.unlock();
             detail::detach([](shared< CraftReplDev > dev, int64_t lsn, uint32_t digest,
                               std::string group) -> sisl::async::task< void > {
                 if (auto r = co_await dev->propose_release_retain(lsn, digest); !r) {
-                    LOGW("group={}: releasing the pin of the snapshot at raft lsn {} failed ({}): tried again",
-                         group, lsn, r.error().message());
+                    LOGW("group={}: releasing the pin of the snapshot at raft lsn {} failed ({}): tried again", group,
+                         lsn, r.error().message());
                 }
             }(dev, pin.raft_idx, pin.digest, boost::uuids::to_string(group_id_)));
             continue;
@@ -992,8 +992,7 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
         // so the pin protects nothing a release could strand: held to craft_retain_timeout_s, then released. With one,
         // an empty poll is every member silent (the transport drops a member that doesn't answer): no evidence, so the
         // pin stays, unless there is no other member to hear from.
-        bool const alone =
-            std::none_of(members.begin(), members.end(), [&me](auto const& id) { return id != me; });
+        bool const alone = std::none_of(members.begin(), members.end(), [&me](auto const& id) { return id != me; });
         if (polled->empty() && !alone) {
             if (!dev->has_peer_fetcher() && timeout.count() > 0 && std::chrono::steady_clock::now() >= until) {
                 round->st.store(pin_round::state::releasing);
@@ -1434,9 +1433,8 @@ bool CraftGroupListener::complete_receive(int64_t lsn) {
     if (!received_all(lsn)) return false;
     auto const dev = craft_device();
     if (!dev) return false;
-    if (auto r =
-            dev->complete_snapshot_install(recv_->meta, recv_->hdr.w_hi, recv_->hdr.p, recv_->hdr.control_only != 0,
-                                           recv_->pins);
+    if (auto r = dev->complete_snapshot_install(recv_->meta, recv_->hdr.w_hi, recv_->hdr.p,
+                                                recv_->hdr.control_only != 0, recv_->pins);
         !r) {
         LOGE("group={}: completing the snapshot install at raft lsn {} failed: {}", boost::uuids::to_string(group_id_),
              lsn, r.error().message());
