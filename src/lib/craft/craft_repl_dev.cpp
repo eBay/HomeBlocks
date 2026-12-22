@@ -6462,7 +6462,9 @@ std::optional< int64_t > CraftReplDev::claim_joiner_trim(CraftRaftProposer& prop
     std::string passed;
     for (auto const& p : positions) {
         if (p.id == *trim_for_) continue;
-        if (p.idx >= frontier) {
+        // Only an index of this leadership counts as past the frontier (claim_log_compaction()): one of an earlier
+        // leadership, a late vote reply making it look fresh, may be of entries since lost.
+        if (peer_index_current_locked(p, led_for) && p.idx >= frontier) {
             through = std::min(through, p.idx); // the joiner replays a few more entries; the member needs no snapshot
             continue;
         }

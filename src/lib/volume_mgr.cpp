@@ -1956,8 +1956,14 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         leader_idx = std::max(leader_idx, p.replication_idx_);
         if (p.id_ == in) in_idx = p.replication_idx_;
     }
+    // A leader elected since the add compacts its own log for `in` too, before `in` counts as caught up: within the
+    // lag of a short log, `in` may not have its snapshot yet, and would replay this leader's log from its start.
+    if (!joiner_ready()) {
+        LOGI("vol={}: replace_member out={} in={}: compacting the RAFT log for {} before the move completes", vol_str,
+             out_str, in_str, in_str);
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+    }
     if (!in_idx || *in_idx + k_member_caught_up_lag < leader_idx) {
-        joiner_ready(); // on a leader elected since the add: compacted for `in` too
         LOGD("vol={}: replace_member out={} in={}: {} at {}, the leader at {}: still catching up", vol_str, out_str,
              in_str, in_str, in_idx.value_or(0), leader_idx);
         co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));

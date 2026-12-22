@@ -5951,6 +5951,33 @@ TEST_F(CraftRaftEntriesTest, AMoveIsntHeldByAMemberASyncBehindUnderSteadyWrites)
     dev_->set_raft_proposer(nullptr);
 }
 
+// An index of an earlier leadership doesn't count as past the frontier, though a late vote reply makes it look fresh:
+// the member is waited for until an append from this leader moves it.
+TEST_F(CraftRaftEntriesTest, AMovesFrontierCountsOnlyAnIndexOfThisLeadership) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 19), silent_at(2, 25)};
+    proposer.last_log = 19;
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    dev_->on_become_leader();
+    proposer.positions = {replied_at(1, 20), replied_at(2, 25)}; // member 1 takes appends, member 2's vote comes in
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}).has_value())
+        << "member 2's 25 is of an earlier leadership: waited for";
+
+    proposer.positions = {replied_at(1, 20), replied_at(2, 20)}; // an append from this leader moves it
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{2}), 20);
+    dev_->log_compaction_done(20, /*done=*/true, t0 + std::chrono::seconds{2});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
 // A member silent for the interval, once this member has led that long, isn't waited for: back, it is behind the log
 // and gets a snapshot, which it needs anyway.
 TEST_F(CraftRaftEntriesTest, AMoveDoesntWaitForASilentMemberPastTheInterval) {
