@@ -5694,6 +5694,352 @@ TEST_F(CraftRaftEntriesTest, NoLogCompactionWithoutTheCapOrOffTheLeader) {
     dev_->set_raft_proposer(nullptr);
 }
 
+// ── a move's joiner and the reclaim (resync-plan step 1) ──
+
+// Without the cap nothing compacts the log until a move asks: then the leader compacts it through its newest Sync,
+// before the move adds its member, which then gets a snapshot. Not only past the reclaim: the reclaim goes on after
+// the add, and a Sync the joiner would replay may name slots reclaimed by the time it asks. Once done the move goes
+// on; a later move asks again, for the Syncs committed since.
+TEST_F(CraftRaftEntriesTest, AMoveCompactsTheLogThroughItsNewestSyncBeforeItAddsItsMember) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    commit_sync(21, 6);
+    RetentionSettings const settings{/*slots=*/0, /*interval_s=*/60};
+    ASSERT_TRUE(keep_alive_with(*dev_, 6).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const joiner = test_member_id(4);
+
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value()) << "no move asked";
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_EQ(dev_->claim_log_compaction(t0), 21) << "the newest Sync";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value()) << "one claim at a time";
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner)) << "still running";
+    dev_->log_compaction_done(21, /*done=*/false, t0);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner)) << "no snapshot was taken";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{59}).has_value()) << "an interval apart";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{60}), 21);
+    dev_->log_compaction_done(21, /*done=*/true, t0 + std::chrono::seconds{60});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_TRUE(dev_->log_ready_for_joiner(test_member_id(5))) << "no Sync past the compaction";
+    dev_->set_raft_proposer(nullptr);
+
+    commit_sync(22, 10);
+    proposer.positions = {replied_at(1, 22), replied_at(2, 22)};
+    dev_->set_raft_proposer(&proposer);
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner)) << "done for it: the move isn't held again";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{120}).has_value()) << "nothing asked";
+    EXPECT_FALSE(dev_->log_ready_for_joiner(test_member_id(6))) << "another move, past the new Sync";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{120}), 22);
+    dev_->log_compaction_done(22, /*done=*/true, t0 + std::chrono::seconds{120});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(test_member_id(6)));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// The reclaim moves on after the move adds its member: a move that finds nothing reclaimed yet compacts too.
+TEST_F(CraftRaftEntriesTest, AMoveCompactsBeforeAnyReclaimToo) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 6);
+    ASSERT_LT(dev_->reclaimed_upto(), 0);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 20), replied_at(2, 20)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    EXPECT_FALSE(dev_->log_ready_for_joiner(test_member_id(4)));
+    EXPECT_EQ(dev_->claim_log_compaction(t0), 20);
+    dev_->log_compaction_done(20, /*done=*/true, t0);
+    EXPECT_TRUE(dev_->log_ready_for_joiner(test_member_id(4)));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A move that is over forgets its joiner, and so does a new leadership: the joiner added again, after Syncs the first
+// compaction didn't reach, compacts again.
+TEST_F(CraftRaftEntriesTest, AJoinerAddedAgainCompactsAgain) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 20), replied_at(2, 20)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_EQ(dev_->claim_log_compaction(t0), 20);
+    dev_->log_compaction_done(20, /*done=*/true, t0);
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+
+    commit_sync(21, 8);
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)};
+    dev_->set_raft_proposer(&proposer);
+    dev_->forget_joiner(test_member_id(5));
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner)) << "another member forgotten";
+    dev_->forget_joiner(joiner);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner)) << "its move is over: added again, past Sync 21";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{60}), 21);
+    dev_->log_compaction_done(21, /*done=*/true, t0 + std::chrono::seconds{60});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+
+    commit_sync(22, 10);
+    proposer.positions = {replied_at(1, 22), replied_at(2, 22)};
+    dev_->set_raft_proposer(&proposer);
+    dev_->on_become_leader();
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner)) << "a new leadership forgets it";
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A compaction's completion credits the joiner it was claimed for, under the leadership that claimed it: a move asking
+// while it runs, after a newer Sync, compacts again; a new leadership meanwhile credits no one.
+TEST_F(CraftRaftEntriesTest, ACompactionCreditsOnlyTheJoinerItWasClaimedFor) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 20), replied_at(2, 20)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const a = test_member_id(4);
+    auto const b = test_member_id(5);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(a));
+    EXPECT_EQ(dev_->claim_log_compaction(t0), 20);
+    dev_->set_raft_proposer(nullptr);
+
+    commit_sync(21, 8);
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)};
+    dev_->set_raft_proposer(&proposer);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(b)) << "past Sync 21";
+    dev_->log_compaction_done(20, /*done=*/true, t0);
+    EXPECT_TRUE(dev_->log_ready_for_joiner(a)) << "the claim's joiner";
+    EXPECT_FALSE(dev_->log_ready_for_joiner(b)) << "not through Sync 21";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{60}), 21) << "for b";
+    dev_->on_become_leader();
+    dev_->set_raft_proposer(nullptr);
+    commit_sync(22, 10);
+    proposer.positions = {replied_at(1, 22), replied_at(2, 22)};
+    dev_->set_raft_proposer(&proposer);
+    dev_->log_compaction_done(21, /*done=*/true, t0 + std::chrono::seconds{60});
+    EXPECT_FALSE(dev_->log_ready_for_joiner(b)) << "claimed under the earlier leadership: not credited, past Sync 22";
+    EXPECT_FALSE(dev_->log_ready_for_joiner(a)) << "the new leadership forgot it too";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{120}), 22);
+    dev_->log_compaction_done(22, /*done=*/true, t0 + std::chrono::seconds{120});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(b)) << "claimed under this leadership";
+    EXPECT_TRUE(dev_->log_ready_for_joiner(a)) << "no Sync past the compaction";
+    dev_->set_raft_proposer(nullptr);
+}
+
+// The Syncs applied before a restart left no mark: a move after it compacts through the last entry applied then.
+TEST_F(CraftRaftEntriesTest, AMoveAfterARestartCompactsThroughTheEntriesAppliedBeforeIt) {
+    with_store();
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    commit_sync(21, 6);
+    auto const image = dev_->durable_state();
+    ASSERT_EQ(image.last_applied_raft_idx, 21);
+
+    restart(image, {});
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_EQ(dev_->claim_log_compaction(t0), 21);
+    dev_->log_compaction_done(21, /*done=*/true, t0);
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A Sync the image held pending is queued again at the restart, and the log replay skips it, so it leaves no mark
+// either: a move before the next Sync compacts through it too.
+TEST_F(CraftRaftEntriesTest, AMoveAfterARestartCompactsThroughASyncTheImageHeldPending) {
+    with_store();
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    auto image = dev_->durable_state();
+    ASSERT_EQ(image.last_applied_raft_idx, 20);
+    image.pending = {pending_sync(21, 3)};
+
+    restart(image, {});
+    ASSERT_FALSE(dev_->is_faulted());
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_EQ(dev_->claim_log_compaction(t0), 21) << "through the pending Sync, not only the last entry applied";
+    dev_->log_compaction_done(21, /*done=*/true, t0);
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A member behind the target that replied within the interval is replaying the log: the compaction waits for it. The
+// joiner, also behind and replying once added, is not waited for.
+TEST_F(CraftRaftEntriesTest, AMoveWaitsForAMemberReplayingTheLog) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    commit_sync(21, 6);
+    commit_sync(22, 10);
+    RetentionSettings const settings{/*slots=*/0, /*interval_s=*/60};
+    ASSERT_TRUE(keep_alive_with(*dev_, 6).has_value());
+    MockCraftRaftProposer proposer;
+    auto const joiner = test_member_id(4);
+    proposer.positions = {replied_at(1, 22), replied_at(2, 17), replied_at(4, 0)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value()) << "member 2 is replaying";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{600}).has_value()) << "for as long as it does";
+    proposer.positions = {replied_at(1, 22), replied_at(2, 22), replied_at(4, 0)};
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{601}), 22) << "past it, the joiner not waited for";
+    dev_->log_compaction_done(22, /*done=*/true, t0 + std::chrono::seconds{601});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// Under steady writes the newest Sync moves at each try. A member replying a Sync behind it is waited for only up to
+// the frontier the move began with; past it, the compaction goes through as far as that member, which then needs no
+// snapshot.
+TEST_F(CraftRaftEntriesTest, AMoveIsntHeldByAMemberASyncBehindUnderSteadyWrites) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 20), replied_at(2, 19)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value()) << "member 2 short of the frontier, Sync 20";
+    dev_->set_raft_proposer(nullptr);
+
+    commit_sync(21, 6);
+    commit_sync(22, 8);
+    proposer.positions = {replied_at(1, 22), replied_at(2, 21)};
+    dev_->set_raft_proposer(&proposer);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner)) << "past Sync 22";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}), 21)
+        << "member 2 past the frontier: through it, not waiting for Sync 22";
+    dev_->log_compaction_done(21, /*done=*/true, t0 + std::chrono::seconds{1});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// An index of an earlier leadership doesn't count as past the frontier, though a late vote reply makes it look fresh:
+// the member is waited for until an append from this leader moves it.
+TEST_F(CraftRaftEntriesTest, AMovesFrontierCountsOnlyAnIndexOfThisLeadership) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 19), silent_at(2, 25)};
+    proposer.last_log = 19;
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    dev_->on_become_leader();
+    proposer.positions = {replied_at(1, 20), replied_at(2, 25)}; // member 1 takes appends, member 2's vote comes in
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}).has_value())
+        << "member 2's 25 is of an earlier leadership: waited for";
+
+    proposer.positions = {replied_at(1, 20), replied_at(2, 20)}; // an append from this leader moves it
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{2}), 20);
+    dev_->log_compaction_done(20, /*done=*/true, t0 + std::chrono::seconds{2});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// The leadership notice may come after the members took nuraft's election entry: their indexes, recorded then, don't
+// move on an idle partition, and count only once they do. The claim asks for an entry that moves them, once an
+// interval at most.
+TEST_F(CraftRaftEntriesTest, AMoveOnAnIdlePartitionAsksForAnEntryToMoveTheMembersIndexes) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)}; // past the election entry already
+    proposer.last_log = 21;
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    dev_->on_become_leader();
+    auto const joiner = test_member_id(4);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(joiner));
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{1}).has_value()) << "indexes not moved yet";
+    EXPECT_TRUE(dev_->take_index_nudge());
+    EXPECT_FALSE(dev_->take_index_nudge()) << "taken";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{2}).has_value());
+    EXPECT_FALSE(dev_->take_index_nudge()) << "once an interval";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{62}).has_value());
+    EXPECT_TRUE(dev_->take_index_nudge()) << "an interval later, again";
+
+    proposer.positions = {replied_at(1, 22), replied_at(2, 22)}; // the entry moved them
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{63}), 20);
+    EXPECT_FALSE(dev_->take_index_nudge());
+    dev_->log_compaction_done(20, /*done=*/true, t0 + std::chrono::seconds{63});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(joiner));
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A member silent for the interval, once this member has led that long, isn't waited for: back, it is behind the log
+// and gets a snapshot, which it needs anyway.
+TEST_F(CraftRaftEntriesTest, AMoveDoesntWaitForASilentMemberPastTheInterval) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    commit_sync(21, 6);
+    commit_sync(22, 10);
+    RetentionSettings const settings{/*slots=*/0, /*interval_s=*/60};
+    ASSERT_TRUE(keep_alive_with(*dev_, 6).has_value());
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 22), silent_at(2, 17)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+
+    EXPECT_FALSE(dev_->log_ready_for_joiner(test_member_id(4)));
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value()) << "led for less than the interval";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{59}).has_value());
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{60}), 22);
+    dev_->drop_log_compaction(t0 + std::chrono::seconds{60});
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{61}).has_value()) << "dropped: an interval later";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{120}), 22);
+    dev_->log_compaction_done(22, /*done=*/true, t0 + std::chrono::seconds{120});
+    dev_->set_raft_proposer(nullptr);
+}
+
 // Each listener commit call is counted, with the RAFT index of the last one begun: a snapshot taken off the commit path
 // checks that no call ran during its capture, and none had got past the snapshot's index (commit_calls()).
 TEST_F(CraftRaftEntriesTest, ListenerCommitCallsAreCounted) {

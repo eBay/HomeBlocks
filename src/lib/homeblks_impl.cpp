@@ -824,7 +824,7 @@ void HomeBlocksImpl::publish_craft_metrics() {
 // at a time gets through, a sweep from the first group on would leave the last ones waiting for good.
 void HomeBlocksImpl::compact_craft_logs() {
     // Either switch off stops it: with snapshots off, a member put behind the log would wait for a snapshot no leader
-    // serves. With the cap at 0 (its default), every claim is refused anyway.
+    // serves. With the cap at 0 (its default), only a move's joiner (CraftReplDev::log_ready_for_joiner()) claims.
     if (!HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) || !HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
     auto const vols = craft_volumes();
     auto const first = vols.empty() ? 0 : craft_compaction_next_.load(std::memory_order_relaxed) % vols.size();
@@ -842,6 +842,16 @@ void HomeBlocksImpl::compact_craft_logs() {
         auto const through = dev->claim_log_compaction();
         if (!through) {
             craft_log_compacting_.store(false, std::memory_order_release);
+            // A move waiting on a member whose index this leadership hasn't moved: an entry that changes nothing (the
+            // release of a pin no member holds) moves it. Not waited on, as below.
+            if (dev->take_index_nudge() && !is_going_away(*rd)) {
+                detail::detach([](shared< CraftReplDev > dev, volume_id_t id) -> sisl::async::task< void > {
+                    if (auto r = co_await dev->propose_release_retain(0, 0); !r) {
+                        LOGW("vol={}: proposing an entry to move the members' indexes failed: {}",
+                             boost::uuids::to_string(id), r.error().message());
+                    }
+                }(dev, vol->id()));
+            }
             continue;
         }
         // ponytail: the check below and the thread's calls into the group aren't atomic (docs/craft/api.md,
@@ -876,6 +886,19 @@ void HomeBlocksImpl::compact_craft_logs() {
                     LOGW("vol={}: compacting the RAFT log through {} took no snapshot to serve (one at the last commit "
                          "already, one being taken, or committing went on): tried again later",
                          boost::uuids::to_string(id), through);
+                }
+                // No new snapshot asked: HomeStore takes none at an index that has one, and compacts only after one it
+                // takes. An idle partition's commit wouldn't move, and a move waiting for this compaction would wait
+                // for good: an entry that changes nothing (the release of a pin no member holds) gives the next try
+                // a new index. Not waited on, as the listener's releases aren't: without a quorum it may never commit,
+                // and this compaction holds every volume's.
+                if (!done && !snap.attempted) {
+                    detail::detach([](shared< CraftReplDev > dev, volume_id_t id) -> sisl::async::task< void > {
+                        if (auto r = co_await dev->propose_release_retain(0, 0); !r) {
+                            LOGW("vol={}: proposing an entry for the next compaction's snapshot failed: {}",
+                                 boost::uuids::to_string(id), r.error().message());
+                        }
+                    }(dev, id));
                 }
                 dev->log_compaction_done(through, done);
                 craft_log_compacting_.store(false, std::memory_order_release); // before the hold ends: `this` lives

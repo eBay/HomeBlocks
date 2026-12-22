@@ -2519,6 +2519,230 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
     ASSERT_TRUE(sync());
 }
 
+// Case 7 after the journals reclaimed (resync-plan step 1). The client's slots are committed set-wide, so each journal
+// reclaims them; replaying the log from CreateVolume, a member the move adds would apply Syncs naming slots no journal
+// has. The member asked to move compacts its RAFT log past the reclaim before it adds member 3 (answering
+// operation_in_progress until then), so nuraft sends member 3 a snapshot: it installs it, then catches up and serves
+// every slot, the reclaimed ones included.
+//
+// Runs with a fourth member only (CraftVolumeMultiReplaceTest).
+TEST_F(CraftVolumeMultiTest, AJoinerAfterTheReclaimGetsASnapshot) {
+    if (num_members() != 4) { GTEST_SKIP() << "needs a fourth member, as CraftVolumeMultiReplaceTest runs it"; }
+    // On, on every member, and back as they were on every way out. Batches of 1 MiB in regions of 2 MiB, as above.
+    struct restore_settings {
+        bool snapshots{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        uint32_t batch_mb{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)};
+        uint32_t region_mb{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)};
+        bool compaction{HB_DYNAMIC_CONFIG(craft_log_compaction_enabled)};
+        uint32_t interval_s{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+        ~restore_settings() {
+            HB_SETTINGS_FACTORY().modifiable_settings([this](auto& s) {
+                s.craft_snapshot_enabled = snapshots;
+                s.craft_snapshot_batch_mb = batch_mb;
+                s.craft_snapshot_region_mb = region_mb;
+                s.craft_log_compaction_enabled = compaction;
+                s.craft_log_compaction_interval_s = interval_s;
+            });
+        }
+    } const restore;
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.craft_snapshot_enabled = true;
+        s.craft_snapshot_batch_mb = 1;
+        s.craft_snapshot_region_mb = 2;
+        s.craft_log_compaction_enabled = true;
+        s.craft_log_compaction_interval_s = 1;
+    });
+    auto handler = std::make_shared< test_common::FakeExposureHandler >();
+    hb()->set_craft_handler(handler);
+    struct restore {
+        ~restore() { hb()->set_craft_handler(nullptr); }
+    } const restore_handler;
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(52);
+    auto const out = member_id(0);
+    auto const in = member_id(3);
+    bool const holder = me() <= 2; // holds the partition before the move
+    bool const after = me() >= 1;  // holds it after
+    if (me() == 0) {
+        auto info = vol_info(52);
+        info.members.pop_back(); // members 0, 1 and 2
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(std::move(info)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    if (holder) {
+        ASSERT_TRUE(wait_until([&id] {
+            auto vol = hb()->get_volume(id);
+            auto rd = group(id);
+            return vol && (*vol)->craft_dev() != nullptr && rd && !rd->get_leader_id().is_nil();
+        }));
+    }
+    ASSERT_TRUE(sync());
+
+    // A session and slots the client wrote to all three, committed set-wide, then reclaimed.
+    constexpr int64_t k_w = 199;
+    auto const page_of = [](int64_t k) -> uint64_t { return static_cast< uint64_t >(k) * 1000; }; // regions apart
+    craft::client_hdr const hdr{9 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    exposure_client const client{.name = "10.9.8.6", .addr = "10.9.8.6"};
+    if (me() == 0) {
+        auto const rd = group(id);
+        ASSERT_TRUE(rd->is_leader());
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(52 /* client_token */, 9 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            make_homestore_raft_proposer(rd, member_id(0))
+                ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+        ASSERT_TRUE(homeblocks::detail::sync_get(hb()->expose_volume(id, client)));
+    }
+    if (holder) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 9; }));
+        for (int64_t k = 0; k <= k_w; ++k) {
+            auto const w = write_slot(*vol, hdr, k, page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_w));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_w);
+    }
+    ASSERT_TRUE(sync());
+    // The client's next write tells each member that every member committed them (all_committed_lsn, the reclaim's
+    // floor without the cap); the commit crosses the checkpoint interval, so each member reclaims them.
+    constexpr int64_t k_j = k_w + 1; // the client's last write to the old set
+    craft::client_hdr const committed_hdr{9 /* term */, k_w /* commit_lsn */, k_w /* all_committed_lsn */};
+    if (holder) {
+        auto vol = hb()->get_volume(id);
+        auto const w = write_slot(*vol, committed_hdr, k_j, page_of(k_j));
+        ASSERT_TRUE(w) << w.error().message();
+        auto const dev = (*vol)->craft_dev();
+        EXPECT_TRUE(wait_until([dev] { return dev->reclaimed_upto() >= 0; }))
+            << "every member committed the slots: the journals reclaim them";
+        LOGINFO("member {} reclaimed through {}", me(), dev->reclaimed_upto());
+    }
+    ASSERT_TRUE(sync());
+
+    // The move, asked of member 1 until it answers OK.
+    if (me() == 1) {
+        auto const asked = wait_until([&] {
+            auto const st = homeblocks::detail::sync_get(hb()->replace_member(id, out, in));
+            if (!st) LOGINFO("replace_member: {}", st.error().message());
+            return st.has_value();
+        });
+        ASSERT_TRUE(asked) << "the move never completed";
+        auto const members = group(id)->get_replication_quorum();
+        EXPECT_EQ(std::ranges::find(members, out), members.end()) << "member 0 left";
+        EXPECT_NE(std::ranges::find(members, in), members.end()) << "member 3 joined";
+    }
+    if (me() == 0) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }))
+            << "the member that left keeps its replica";
+    }
+    if (me() == 3) {
+        ASSERT_TRUE(wait_until([&id] {
+            auto vol = hb()->get_volume(id);
+            return vol && (*vol)->craft_dev() != nullptr && !(*vol)->craft_dev()->snapshot_installing();
+        }));
+        auto const impl = std::dynamic_pointer_cast< HomeBlocksImpl >(hb());
+        using namespace sisl; // the metric's name literal
+        EXPECT_GT(COUNTER_VALUE(impl->metrics(), craft_snapshot_installs), 0) << "it came through a snapshot";
+        EXPECT_TRUE(wait_until([&id] { return (*hb()->get_volume(id))->craft_dev()->term() == 9; })) << "the session";
+    }
+    ASSERT_TRUE(sync());
+    if (after) {
+        EXPECT_TRUE(wait_until([&id, &out, &in, &client] {
+            auto const s = hb()->get_exposure(id);
+            return s && s->client == client && s->endpoints.size() == 3 && !s->endpoints.contains(out) &&
+                s->endpoints.contains(in);
+        }));
+    }
+    ASSERT_TRUE(sync());
+
+    // The client swaps member 3 in at J = k_j and writes to the new set; member 3 then serves every slot.
+    constexpr int64_t k_next = k_j + 1;
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        auto const swapped = homeblocks::detail::sync_get(homeblocks::swap_point(*vol, hdr, k_j));
+        ASSERT_TRUE(swapped) << swapped.error().message();
+    }
+    if (after) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        auto const w = write_slot(*vol, hdr, k_next, page_of(k_next));
+        ASSERT_TRUE(w) << w.error().message();
+    }
+    ASSERT_TRUE(sync());
+    if (after && group(id)->is_leader()) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_next));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_next);
+        EXPECT_TRUE(res->empty_slots.empty()) << "nothing the client wrote is voided";
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 3) {
+        auto vol = hb()->get_volume(id);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->commit_lsn() >= k_next; }))
+            << "caught up, the reclaimed slots through the snapshot";
+        EXPECT_FALSE((*vol)->craft_dev()->pending_joiner()) << "it holds every slot up to the swap point";
+        craft::client_hdr const read_hdr{9 /* term */, k_next /* commit_lsn */, -1 /* all_committed_lsn */};
+        for (int64_t k = 0; k <= k_next; ++k) {
+            EXPECT_TRUE(reads_back(*vol, read_hdr, k_next, k, page_of(k))) << "slot " << k;
+        }
+    }
+    ASSERT_TRUE(sync());
+
+    // The move back, asked of member 2, a follower: it takes the leadership, compacts its own log and adds member 0,
+    // which gets a snapshot too. No answer is NO_QUORUM: a leader this call elected waits for its peers.
+    if (me() == 2) {
+        bool no_quorum = false;
+        auto const asked = wait_until([&] {
+            auto const st = homeblocks::detail::sync_get(hb()->replace_member(id, in, out));
+            if (!st) {
+                LOGINFO("replace_member back: {}", st.error().message());
+                no_quorum |= st.error() == craft::make_error_condition(craft::craft_error::NO_QUORUM);
+            }
+            return st.has_value();
+        });
+        ASSERT_TRUE(asked) << "the move back never completed";
+        EXPECT_FALSE(no_quorum);
+        auto const members = group(id)->get_replication_quorum();
+        EXPECT_NE(std::ranges::find(members, out), members.end()) << "member 0 is back";
+        EXPECT_EQ(std::ranges::find(members, in), members.end()) << "member 3 left";
+    }
+    if (me() == 0) {
+        EXPECT_TRUE(wait_until([&id] {
+            auto vol = hb()->get_volume(id);
+            return vol && (*vol)->craft_dev() != nullptr && !(*vol)->craft_dev()->snapshot_installing() &&
+                (*vol)->craft_dev()->commit_lsn() >= k_next;
+        })) << "member 0 caught up through a snapshot";
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        craft::client_hdr const read_hdr{9 /* term */, k_next /* commit_lsn */, -1 /* all_committed_lsn */};
+        for (int64_t k = 0; k <= k_next; ++k) {
+            EXPECT_TRUE(reads_back(*vol, read_hdr, k_next, k, page_of(k))) << "slot " << k;
+        }
+    }
+    if (me() == 3) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }))
+            << "member 3 left: its replica goes";
+    }
+    ASSERT_TRUE(sync());
+
+    if (me() == 2) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    if (me() <= 2) {
+        EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    }
+    ASSERT_TRUE(sync());
+}
+
 #ifdef _PRERELEASE
 // A move whose new member can't be added (HomeStore's replace_member_add_member_failure flip, once) is rolled back:
 // the answer is INTERNAL, the task is gone, `out` votes again and `in` isn't a member, so the group runs on its three

@@ -1830,6 +1830,11 @@ void CraftReplDev::on_become_leader() {
         for (auto const& p : positions)
             elected_peer_idx_[p.id] = p.idx;
         needs_compaction_since_.clear();
+        // A compaction done for a joiner under an earlier leadership says nothing of this one's log; one claimed then
+        // and done after credits no joiner (log_compaction_done()).
+        trim_for_.reset();
+        trimmed_for_.reset();
+        ++leadership_gen_;
     }
     try_unfinished_login_cleanup();
 }
@@ -5369,6 +5374,12 @@ void CraftReplDev::requeue_pending(std::vector< CraftPendingEntry > pending) {
                                                 .empty_slots = p.empty_slots});
             restored_raft_idx_ = p.raft_idx; // the log replay delivers it too
         }
+        {
+            // The entries queued or held again here are decided before the restart too: the log replay skips them, so
+            // their Syncs leave no mark either, and a move's compaction reaches them through applied_before_restart_.
+            std::lock_guard sl{state_mu_};
+            applied_before_restart_ = std::max(applied_before_restart_, restored_raft_idx_);
+        }
         start = !apply_queue_.empty() && !apply_paused_ && !std::exchange(apply_running_, true);
     }
     if (start) detail::detach(drain_apply());
@@ -6020,6 +6031,10 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
         std::lock_guard lk{apply_mu_};
         restored_raft_idx_ = d.last_applied_raft_idx;
     }
+    {
+        std::lock_guard lk{state_mu_};
+        applied_before_restart_ = d.last_applied_raft_idx;
+    }
     LOGI("restore_state: term={} commit_lsn={} journal tail={} sync_watermark={} empties={} logins={} "
          "last_applied_raft_idx={} pending={}",
          d.term, d.durable_commit_lsn, *tail, d.sync_watermark, d.empty_lsns.size(), d.logins.size(),
@@ -6267,10 +6282,11 @@ craft_status CraftReplDev::status_of(MetricsSample const& m) const {
 
 std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_clock::time_point now) {
     auto const started = std::chrono::steady_clock::now(); // `now` may be a test's
-    if (HB_DYNAMIC_CONFIG(craft_journal_retention_slots) == 0) return std::nullopt;
     auto* const proposer = raft_proposer_;
     if (!proposer || !proposer->is_leader() || !proposer->is_ready_for_traffic()) return std::nullopt;
     if (faulted_.load(std::memory_order_acquire) || recovering_.load(std::memory_order_acquire)) return std::nullopt;
+    if (auto const trim = claim_joiner_trim(*proposer, now)) return trim;
+    if (HB_DYNAMIC_CONFIG(craft_journal_retention_slots) == 0) return std::nullopt;
     auto const interval = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
     // The first Sync a member must have, and the index to compact through for it. Only the cap reclaims past the
     // set-wide committed prefix: below it, every member the client counts has the slots. A member needs the compaction
@@ -6364,16 +6380,149 @@ std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_
     return through;
 }
 
+// The joiner's side of the reclaim (resync-plan step 1). Asked for by the move, not run every interval: each compaction
+// forces two checkpoints, and only a member a move adds replays the log from its start; a member that was in the group
+// holds the reclaim (all_committed_lsn) until it has the slots, unless the cap reclaims past it, and then the cap's own
+// compaction puts it behind the log.
+bool CraftReplDev::log_ready_for_joiner(craft::peer_id_t const& joiner) {
+    std::lock_guard lk{state_mu_};
+    if (trimmed_for_ == joiner) return true;
+    if (!joiner_trim_target_locked()) {
+        trim_for_.reset();
+        return true;
+    }
+    if (trim_for_ != joiner) {
+        trim_for_ = joiner;
+        trim_frontier_ = *joiner_trim_target_locked();
+        LOGI("member {} joins: compacting the RAFT log through its newest Sync first (journals reclaimed through {}), "
+             "so that it gets a snapshot rather than the log",
+             boost::uuids::to_string(joiner), reclaimed_upto_);
+    }
+    return false;
+}
+
+void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
+    std::lock_guard lk{state_mu_};
+    if (trimmed_for_ == joiner) trimmed_for_.reset();
+    if (trim_for_ == joiner) trim_for_.reset();
+}
+
+// Through the newest Sync, not the first at or above the reclaim: the reclaim goes on after the move adds its member
+// (it follows the client's all_committed_lsn, which each write raises), so a joiner replaying a Sync the journals hold
+// now may find its slots reclaimed by the time it asks for them. A move that found nothing reclaimed yet would race it
+// the same way. Through the newest, the joiner replays only the Syncs proposed after the snapshot. A member a few
+// appends short of it holds the compaction there (claim_joiner_trim()), rather than getting a snapshot: the joiner
+// replays those few Syncs too.
+//
+// The marks are this process's: the entries applied before a restart aren't replayed, so their Syncs left no mark.
+// Those are at or below the last entry applied then, or the last one the image held pending (applied_before_restart_),
+// which the compaction reaches too.
+//
+// A pinned snapshot holds the compaction at the pin, and the joiner isn't held for the rest: the pin keeps every
+// journal's slots above its W, which the Syncs past the pin name, and a pin left by a former leader's transfer goes
+// only at craft_retain_timeout_s.
+std::optional< int64_t > CraftReplDev::joiner_trim_target_locked() {
+    auto through = std::max(sync_marks_.empty() ? int64_t{-1} : sync_marks_.back().raft_idx, applied_before_restart_);
+    if (!retain_pins_.empty()) through = std::min(through, retain_pins_.begin()->first.first);
+    if (through < 1 || through <= log_compacted_through_) return std::nullopt;
+    return through;
+}
+
+std::optional< int64_t > CraftReplDev::claim_joiner_trim(CraftRaftProposer& proposer,
+                                                         std::chrono::steady_clock::time_point now) {
+    auto const started = std::chrono::steady_clock::now(); // `now` may be a test's
+    auto const interval = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+    auto const due_locked = [this, now]() -> std::optional< int64_t > {
+        if (!trim_for_ || log_compaction_claimed_ >= 0 || now < next_log_compaction_) return std::nullopt;
+        return joiner_trim_target_locked();
+    };
+    {
+        std::lock_guard lk{state_mu_};
+        if (!due_locked()) return std::nullopt;
+    }
+    // Into HomeStore: outside the lock, as claim_log_compaction() reads them.
+    auto const log_idx = proposer.last_log_index();
+    auto const positions = proposer.peer_log_positions();
+    auto const read = now + (std::chrono::steady_clock::now() - started);
+    std::lock_guard lk{state_mu_};
+    auto const target = due_locked(); // again: a claim, or a snapshot pinned, meanwhile
+    if (!target) return std::nullopt;
+    if (led_since_ == std::chrono::steady_clock::time_point{}) {
+        led_since_ = now;
+        elected_log_idx_ = log_idx;
+    }
+    // The members are waited for up to the frontier the move began with, not the target: under steady writes the
+    // target is a newer Sync at each try, and a member a Sync behind it, replying, would hold the move forever. A
+    // compaction since (the cap's) past the frontier made it moot: the target now is the new one.
+    if (trim_frontier_ <= log_compacted_through_) trim_frontier_ = *target;
+    auto const frontier = std::min(trim_frontier_, *target); // a snapshot pinned since bounds both
+    // In microseconds, as since_reply is (claim_log_compaction()).
+    auto const led_for = std::chrono::duration_cast< std::chrono::microseconds >(read - led_since_);
+    auto through = *target;
+    std::string passed;
+    bool wait = false;
+    bool unmoved = false; // a member waited for only because this leadership hasn't moved its index
+    for (auto const& p : positions) {
+        if (p.id == *trim_for_) continue;
+        // Only an index of this leadership counts as past the frontier (claim_log_compaction()): one of an earlier
+        // leadership, a late vote reply making it look fresh, may be of entries since lost.
+        bool const current = peer_index_current_locked(p, led_for);
+        if (current && p.idx >= frontier) {
+            through = std::min(through, p.idx); // the joiner replays a few more entries; the member needs no snapshot
+            continue;
+        }
+        if (p.since_reply <= interval) { // replaying, or not appended to since the election: waited for
+            wait = true;
+            unmoved |= !current;
+            continue;
+        }
+        if (led_for < interval) { // silent, or not heard from since the election only
+            wait = true;
+            continue;
+        }
+        passed += (passed.empty() ? "" : ", ") + boost::uuids::to_string(p.id);
+    }
+    if (wait) {
+        // The leadership notice may come after the members took nuraft's election entry: on an idle partition no
+        // append would move their indexes again. An entry that changes nothing does, once an interval at most.
+        if (unmoved && now >= next_index_nudge_) {
+            index_nudge_due_ = true;
+            next_index_nudge_ = now + interval;
+        }
+        return std::nullopt;
+    }
+    log_compaction_claimed_ = through;
+    trim_claimed_for_ = *trim_for_;
+    trim_claimed_gen_ = leadership_gen_;
+    LOGI("compacting the RAFT log through {} (newest Sync {}, journals reclaimed through {}) for joining member {}{}",
+         through, *target, reclaimed_upto_, boost::uuids::to_string(*trim_for_),
+         passed.empty() ? std::string{} : fmt::format("; silent members {} behind it get a snapshot too", passed));
+    return through;
+}
+
 void CraftReplDev::log_compaction_done(int64_t through, bool done, std::chrono::steady_clock::time_point now) {
     std::lock_guard lk{state_mu_};
+    // The joiner the claim was for, under the leadership that claimed it: a move asking meanwhile (trim_for_ another
+    // member's) may need the Syncs committed since, and a new leadership forgot the claim's joiner.
+    if (auto const joiner = std::exchange(trim_claimed_for_, std::nullopt);
+        joiner && done && trim_claimed_gen_ == leadership_gen_) {
+        trimmed_for_ = joiner;
+        if (trim_for_ == joiner) trim_for_.reset();
+    }
     log_compaction_claimed_ = -1;
     next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
     log_compaction_ran_through_ = std::max(log_compaction_ran_through_, through);
     if (done) log_compacted_through_ = std::max(log_compacted_through_, through);
 }
 
+bool CraftReplDev::take_index_nudge() {
+    std::lock_guard lk{state_mu_};
+    return std::exchange(index_nudge_due_, false);
+}
+
 void CraftReplDev::drop_log_compaction(std::chrono::steady_clock::time_point now) {
     std::lock_guard lk{state_mu_};
+    trim_claimed_for_.reset();
     log_compaction_claimed_ = -1;
     next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
 }

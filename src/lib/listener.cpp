@@ -348,6 +348,7 @@ homestore::async_status CraftGroupListener::create_snapshot(std::shared_ptr< hom
     if (!life) co_return homestore::ok(); // the group is leaving: its record is being removed
     std::lock_guard lk{snapshot_mu_};
     if (auto const last = last_snapshot_locked(); last && lsn <= last->get_lsn()) { co_return homestore::ok(); }
+    if (manual) manual->attempted = true;
     // Captured now, while the local state is L's: nuraft is still on L's commit (see capture_snapshot_tuple()).
     std::vector< uint8_t > meta;
     if (!manual) {
@@ -1003,6 +1004,12 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             // was taken isn't in the definition, which validate_craft_volume() would then refuse here every time.
             if (auto const rd = device(); rd && !is_going_away(*rd)) {
                 if (auto members = rd->get_replication_quorum(); !members.empty()) def->members = std::move(members);
+            }
+            // A member a move is adding gets the snapshot before the configuration naming it commits: nuraft commits
+            // that only once this member caught up. Its group's configuration lacks it until then, so it's added here:
+            // this member receives the group's snapshot, so it is joining it.
+            if (std::find(def->members.begin(), def->members.end(), hb_->our_uuid()) == def->members.end()) {
+                def->members.push_back(hb_->our_uuid());
             }
             // The install's intent, saved before the volume's first record: a restart that finds the volume finds this
             // too, and holds the empty replica behind the barrier before publishing it

@@ -1627,7 +1627,10 @@ homestore::replica_member_info member_info(peer_id_t const& id) {
 // Case 7 (resync.md), a short serial sequence on HomeStore's API, as access_mgr's migrateVolume is, each step safe to
 // repeat, since the caller (block_mgr2's MigrateVolume, for OM) resends until OK:
 //   1. this member takes the group's leadership (HomeStore starts a move only on the leader, and doesn't forward);
-//   2. HomeStore's replace_member adds `in` as a voter, `out` turned learner (idempotent for the same task id);
+//   2. HomeStore's replace_member adds `in` as a voter, `out` turned learner (idempotent for the same task id), once
+//      this member's RAFT log is compacted through its newest Sync (CraftReplDev::log_ready_for_joiner()): `in`
+//      then gets a snapshot, not the log's Syncs for slots the journals reclaimed or reclaim before it asks. Until
+//      then the answer is operation_in_progress, nothing done;
 //   3. once `in` is within k_member_caught_up_lag entries of the leader's log, `out` is removed, best effort, and the
 //      answer is OK. Until then the answer is operation_in_progress, and the resend does this step. nuraft may commit
 //      `in`'s configuration before `in` caught up, and removing `out` then would leave a lagging voter.
@@ -1814,7 +1817,8 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     if (!rd || is_going_away(**rd)) { co_return std::unexpected(make_error_condition(volume_error::UNKNOWN_VOLUME)); }
     // 1. Leadership: a move is started and reported only on the leader, and a follower seeing `out` gone and `in`
     // present can't tell a finished move from one HomeStore is still completing.
-    if (!(*rd)->is_leader()) {
+    bool const took_leadership = !(*rd)->is_leader();
+    if (took_leadership) {
         if (auto const led = co_await (*rd)->become_leader(); !led || !(*rd)->is_leader()) {
             LOGW("vol={}: replace_member: this member couldn't take leadership: {}", vol_str,
                  led ? std::string{"another member was elected"} : led.error().message());
@@ -1837,10 +1841,21 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     // Every failure past a fresh start is one retryable answer: the move may be half done, and the caller resends.
     auto const retry_later = [] { return std::unexpected(craft::make_error_condition(craft::craft_error::INTERNAL)); };
 
+    // The move is over: a later one adding `in`, or `out`, again compacts again (CraftReplDev::forget_joiner()).
+    auto const forget = [this, &id](peer_id_t const& member) {
+        auto const vol = get_volume(id);
+        if (auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr) dev->forget_joiner(member);
+    };
+    auto const done = [&] {
+        forget(in);
+        forget(out);
+        return ok();
+    };
+
     bool fresh = false;
     switch (svc.get_replace_member_status(id, task_id, out_info, in_info, {})) {
     case homestore::ReplaceMemberStatus::COMPLETED: // `out` gone, `in` a member, no task left: a resend
-        co_return ok();
+        co_return done();
     case homestore::ReplaceMemberStatus::TASK_ID_MISMATCH:
         LOGW("vol={}: replace_member out={} in={}: another move of this partition is running", vol_str, out_str,
              in_str);
@@ -1873,23 +1888,57 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         break;
     }
 
+    // A joiner replaying the log from CreateVolume would apply Syncs naming slots the journals reclaimed (or reclaim
+    // before it asks), and find them nowhere: this member's log is compacted through them first, so that nuraft sends
+    // `in` a snapshot. Asked again at each resend, so a leader elected meanwhile compacts its own log too. Without
+    // compaction or snapshots (compact_craft_logs()), nothing would run it: the move goes on as before. A leader with
+    // no volume or CRAFT device here (one still being opened, or handing its leadership off) can't compact: not ready,
+    // and the caller resends, to it once the device is open or to the member it handed off to.
+    auto const joiner_ready = [this, &id, &in, &vol_str] {
+        if (!HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) || !HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) return true;
+        auto const vol = get_volume(id);
+        auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr;
+        if (!dev) {
+            LOGW("vol={}: replace_member: no CRAFT device on this member to compact its RAFT log with", vol_str);
+            return false;
+        }
+        return dev->log_ready_for_joiner(in);
+    };
+
     // 2. `in` added: a fresh start, or a resend of a move whose START committed while adding `in` failed (HomeStore's
     // check completes a move only once `in` is a member, and waits for the caller to start it again).
     if (fresh || !has(in)) {
+        if (!joiner_ready()) {
+            LOGI("vol={}: replace_member out={} in={}: compacting the RAFT log before adding {}", vol_str, out_str,
+                 in_str, in_str);
+            co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+        }
         LOGI("vol={}: replacing member {} with {} (task {}){}", vol_str, out_str, in_str, task_id,
              fresh ? "" : ": adding it again");
         if (auto const started = co_await svc.replace_member(id, task_id, out_info, in_info); !started) {
             LOGW("vol={}: replace_member out={} in={}: adding {} failed: {}", vol_str, out_str, in_str, in_str,
                  started.error().message());
+            // A fresh start refused: no move began, and the caller may not resend. One started later, after more
+            // Syncs, compacts again (CraftReplDev::forget_joiner()).
+            auto const refused = [&](std::error_condition e) {
+                forget(in);
+                return std::unexpected(e);
+            };
             if (fresh && started.error() == homestore::ReplServiceError::NOT_LEADER) {
-                co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+                co_return refused(craft::make_error_condition(craft::craft_error::NOT_LEADER));
             }
-            // Safe to answer only while nothing was done: HomeStore checks the quorum before it changes anything.
+            // Safe to answer only while nothing was done: HomeStore checks the quorum before it changes anything. A
+            // leader elected by this call hasn't heard from its peers yet: HomeStore counts a peer active once its
+            // log is known to reach the leader's start index, which a compacted log has raised past 0. The resend,
+            // a heartbeat later, gets the real answer.
             if (fresh && started.error() == homestore::ReplServiceError::QUORUM_NOT_MET) {
-                co_return std::unexpected(craft::make_error_condition(craft::craft_error::NO_QUORUM));
+                if (took_leadership) {
+                    co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+                }
+                co_return refused(craft::make_error_condition(craft::craft_error::NO_QUORUM));
             }
             if (fresh && started.error() == homestore::ReplServiceError::REPLACE_MEMBER_TASK_MISMATCH) {
-                co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
+                co_return refused(std::make_error_condition(std::errc::device_or_resource_busy));
             }
             if (!co_await rollback_replace(id, task_id, out_info, in_info)) {
                 co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
@@ -1907,6 +1956,13 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         leader_idx = std::max(leader_idx, p.replication_idx_);
         if (p.id_ == in) in_idx = p.replication_idx_;
     }
+    // A leader elected since the add compacts its own log for `in` too, before `in` counts as caught up: within the
+    // lag of a short log, `in` may not have its snapshot yet, and would replay this leader's log from its start.
+    if (!joiner_ready()) {
+        LOGI("vol={}: replace_member out={} in={}: compacting the RAFT log for {} before the move completes", vol_str,
+             out_str, in_str, in_str);
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+    }
     if (!in_idx || *in_idx + k_member_caught_up_lag < leader_idx) {
         LOGD("vol={}: replace_member out={} in={}: {} at {}, the leader at {}: still catching up", vol_str, out_str,
              in_str, in_str, in_idx.value_or(0), leader_idx);
@@ -1919,7 +1975,7 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         }
     }
     LOGI("vol={}: member {} replaced with {}", vol_str, out_str, in_str);
-    co_return ok();
+    co_return done();
 }
 
 void HomeBlocksImpl::drop_craft_endpoint(volume_id_t const& group_id, peer_id_t const& member) {

@@ -1197,11 +1197,26 @@ public:
                              std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     // Ends a claim HomeStore wasn't asked to compact for (shutting down, no thread): claimed again after the interval.
     void drop_log_compaction(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    // Whether a move's compaction waits on a replying member whose index hasn't moved since the election (a peer's
+    // index counts only once this leadership moved it): an idle partition appends nothing that would. True at most
+    // once an interval, and cleared by the call; the caller then proposes an entry that changes nothing.
+    bool take_index_nudge();
     // Whether the RAFT log may be compacted past `raft_idx`, by a compaction that ran or the one a claim runs: a
     // snapshot at that index would be installed and then find no entry after it in this member's log, so the listener
     // serves none (read_snapshot_obj()). A claim keeps the log for a snapshot pinned before it; one pinned after it
     // finds it here.
     bool log_compacted_past(int64_t raft_idx) const;
+    // Whether a member a move adds (HomeBlocksImpl::replace_member()) finds this leader's RAFT log compacted through
+    // its newest Sync, so that nuraft sends it a snapshot: replaying the log from CreateVolume, it would apply Syncs
+    // naming slots every journal reclaimed, or reclaims before it asks, and find them nowhere (resync-plan step 1).
+    // True once a compaction asked for `joiner` is done, or if the log holds no Sync past its compaction. Else asks
+    // claim_log_compaction() for one and returns false: the move waits for it. The cap's compaction (above)
+    // covers only members the cap left behind, and nuraft compacts on its own only far past the size CRAFT's log of
+    // control entries grows to.
+    bool log_ready_for_joiner(craft::peer_id_t const& joiner);
+    // A move adding or removing `joiner` is over (HomeBlocksImpl::replace_member() answered OK): a later move adding it
+    // again, after Syncs the compaction for this one didn't reach, compacts again. A new leadership forgets it too.
+    void forget_joiner(craft::peer_id_t const& joiner);
 
     // ── RetainFrom (resync.md 4.8) ──
     // Pins a transfer's W on this member's journal: nothing at or above it is reclaimed until unpin_retain(), or until
@@ -2563,6 +2578,35 @@ private:
     int64_t elected_log_idx_{-1};
     std::map< craft::peer_id_t, int64_t > elected_peer_idx_;
     std::map< craft::peer_id_t, std::chrono::steady_clock::time_point > needs_compaction_since_; // seen at each claim
+    // A compaction a move asked for (log_ready_for_joiner()): for which member, whether the claim running is it, and
+    // the member the last one done was for.
+    std::optional< craft::peer_id_t > trim_for_;
+    // The target when trim_for_ was set: the index the members claim_joiner_trim() waits for must reach. Fixed for the
+    // move, so that a member one Sync behind under steady writes isn't waited for forever as the target moves.
+    int64_t trim_frontier_{-1};
+    // take_index_nudge()'s: due, and not again before.
+    bool index_nudge_due_{false};
+    std::chrono::steady_clock::time_point next_index_nudge_{};
+    // The joiner a running compaction was claimed for, and the leadership (counted by on_become_leader()) that claimed
+    // it: log_compaction_done() credits only that joiner, only under that leadership.
+    std::optional< craft::peer_id_t > trim_claimed_for_;
+    uint64_t trim_claimed_gen_{0};
+    uint64_t leadership_gen_{0};
+    std::optional< craft::peer_id_t > trimmed_for_;
+    // The last RAFT entry decided before this process started (the image's last_applied_raft_idx, or the last entry it
+    // held pending, which requeue_pending() queues again): their Syncs left no mark in sync_marks_, as the log replay
+    // skips them. Under state_mu_; -1 = none.
+    int64_t applied_before_restart_{-1};
+    // The index to compact through for a joiner: the newest Sync (or the last entry applied before a restart, whose
+    // Syncs left no mark), kept below a pinned snapshot; nullopt if there is none or the log is compacted through it
+    // already. Under state_mu_.
+    std::optional< int64_t > joiner_trim_target_locked();
+    // claim_log_compaction()'s claim for log_ready_for_joiner(). A member behind the move's frontier (trim_frontier_)
+    // that replied within the interval is replaying the log and is waited for; one silent that long, once this member
+    // has led that long, isn't: back, it is behind the log and gets a snapshot. The joiner is never waited for. Once
+    // every other member is past the frontier, the compaction goes through the target, but not past a member short of
+    // it: that one would get a snapshot only for lagging an append or two.
+    std::optional< int64_t > claim_joiner_trim(CraftRaftProposer& proposer, std::chrono::steady_clock::time_point now);
     // Whether `p`'s index is of this leadership (claim_log_compaction() explains why), `led_for` after led_since_:
     // the member replied since and, if the election recorded its index, the index moved since. Under state_mu_.
     bool peer_index_current_locked(CraftRaftProposer::PeerLogPosition const& p,
