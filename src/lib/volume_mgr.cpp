@@ -1842,12 +1842,13 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     auto const retry_later = [] { return std::unexpected(craft::make_error_condition(craft::craft_error::INTERNAL)); };
 
     // The move is over: a later one adding `in`, or `out`, again compacts again (CraftReplDev::forget_joiner()).
-    auto const done = [this, &id, &in, &out] {
+    auto const forget = [this, &id](peer_id_t const& member) {
         auto const vol = get_volume(id);
-        if (auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr) {
-            dev->forget_joiner(in);
-            dev->forget_joiner(out);
-        }
+        if (auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr) dev->forget_joiner(member);
+    };
+    auto const done = [&] {
+        forget(in);
+        forget(out);
         return ok();
     };
 
@@ -1911,8 +1912,14 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         if (auto const started = co_await svc.replace_member(id, task_id, out_info, in_info); !started) {
             LOGW("vol={}: replace_member out={} in={}: adding {} failed: {}", vol_str, out_str, in_str, in_str,
                  started.error().message());
+            // A fresh start refused: no move began, and the caller may not resend. One started later, after more
+            // Syncs, compacts again (CraftReplDev::forget_joiner()).
+            auto const refused = [&](std::error_condition e) {
+                forget(in);
+                return std::unexpected(e);
+            };
             if (fresh && started.error() == homestore::ReplServiceError::NOT_LEADER) {
-                co_return std::unexpected(craft::make_error_condition(craft::craft_error::NOT_LEADER));
+                co_return refused(craft::make_error_condition(craft::craft_error::NOT_LEADER));
             }
             // Safe to answer only while nothing was done: HomeStore checks the quorum before it changes anything. A
             // leader elected by this call hasn't heard from its peers yet: HomeStore counts a peer active once its
@@ -1922,10 +1929,10 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
                 if (took_leadership) {
                     co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
                 }
-                co_return std::unexpected(craft::make_error_condition(craft::craft_error::NO_QUORUM));
+                co_return refused(craft::make_error_condition(craft::craft_error::NO_QUORUM));
             }
             if (fresh && started.error() == homestore::ReplServiceError::REPLACE_MEMBER_TASK_MISMATCH) {
-                co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
+                co_return refused(std::make_error_condition(std::errc::device_or_resource_busy));
             }
             if (!co_await rollback_replace(id, task_id, out_info, in_info)) {
                 co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));

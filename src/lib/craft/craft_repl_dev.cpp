@@ -6407,6 +6407,10 @@ void CraftReplDev::forget_joiner(craft::peer_id_t const& joiner) {
 //
 // The marks are this process's: the entries applied before a restart aren't replayed, so their Syncs left no mark.
 // Those are at or below the last entry applied then (applied_before_restart_), which the compaction reaches too.
+//
+// A pinned snapshot holds the compaction at the pin, and the joiner isn't held for the rest: the pin keeps every
+// journal's slots above its W, which the Syncs past the pin name, and a pin left by a former leader's transfer goes
+// only at craft_retain_timeout_s.
 std::optional< int64_t > CraftReplDev::joiner_trim_target_locked() {
     auto through = std::max(sync_marks_.empty() ? int64_t{-1} : sync_marks_.back().raft_idx, applied_before_restart_);
     if (!retain_pins_.empty()) through = std::min(through, retain_pins_.begin()->first.first);
