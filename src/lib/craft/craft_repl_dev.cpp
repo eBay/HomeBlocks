@@ -1830,9 +1830,11 @@ void CraftReplDev::on_become_leader() {
         for (auto const& p : positions)
             elected_peer_idx_[p.id] = p.idx;
         needs_compaction_since_.clear();
-        // A compaction done for a joiner under an earlier leadership says nothing of this one's log.
+        // A compaction done for a joiner under an earlier leadership says nothing of this one's log; one claimed then
+        // and done after credits no joiner (log_compaction_done()).
         trim_for_.reset();
         trimmed_for_.reset();
+        ++leadership_gen_;
     }
     try_unfinished_login_cleanup();
 }
@@ -6445,7 +6447,8 @@ std::optional< int64_t > CraftReplDev::claim_joiner_trim(CraftRaftProposer& prop
         passed += (passed.empty() ? "" : ", ") + boost::uuids::to_string(p.id);
     }
     log_compaction_claimed_ = *through;
-    trim_claimed_ = true;
+    trim_claimed_for_ = *trim_for_;
+    trim_claimed_gen_ = leadership_gen_;
     LOGI("compacting the RAFT log through {} (its newest Sync; journals reclaimed through {}) for joining member {}{}",
          *through, reclaimed_upto_, boost::uuids::to_string(*trim_for_),
          passed.empty() ? std::string{} : fmt::format("; silent members {} behind it get a snapshot too", passed));
@@ -6454,7 +6457,13 @@ std::optional< int64_t > CraftReplDev::claim_joiner_trim(CraftRaftProposer& prop
 
 void CraftReplDev::log_compaction_done(int64_t through, bool done, std::chrono::steady_clock::time_point now) {
     std::lock_guard lk{state_mu_};
-    if (std::exchange(trim_claimed_, false) && done && trim_for_) trimmed_for_ = std::exchange(trim_for_, std::nullopt);
+    // The joiner the claim was for, under the leadership that claimed it: a move asking meanwhile (trim_for_ another
+    // member's) may need the Syncs committed since, and a new leadership forgot the claim's joiner.
+    if (auto const joiner = std::exchange(trim_claimed_for_, std::nullopt);
+        joiner && done && trim_claimed_gen_ == leadership_gen_) {
+        trimmed_for_ = joiner;
+        if (trim_for_ == joiner) trim_for_.reset();
+    }
     log_compaction_claimed_ = -1;
     next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
     log_compaction_ran_through_ = std::max(log_compaction_ran_through_, through);
@@ -6463,7 +6472,7 @@ void CraftReplDev::log_compaction_done(int64_t through, bool done, std::chrono::
 
 void CraftReplDev::drop_log_compaction(std::chrono::steady_clock::time_point now) {
     std::lock_guard lk{state_mu_};
-    trim_claimed_ = false;
+    trim_claimed_for_.reset();
     log_compaction_claimed_ = -1;
     next_log_compaction_ = now + std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
 }

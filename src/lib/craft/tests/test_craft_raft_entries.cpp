@@ -5801,6 +5801,47 @@ TEST_F(CraftRaftEntriesTest, AJoinerAddedAgainCompactsAgain) {
     dev_->set_raft_proposer(nullptr);
 }
 
+// A compaction's completion credits the joiner it was claimed for, under the leadership that claimed it: a move asking
+// while it runs, after a newer Sync, compacts again; a new leadership meanwhile credits no one.
+TEST_F(CraftRaftEntriesTest, ACompactionCreditsOnlyTheJoinerItWasClaimedFor) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 20), replied_at(2, 20)};
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+    auto const a = test_member_id(4);
+    auto const b = test_member_id(5);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(a));
+    EXPECT_EQ(dev_->claim_log_compaction(t0), 20);
+    dev_->set_raft_proposer(nullptr);
+
+    commit_sync(21, 8);
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)};
+    dev_->set_raft_proposer(&proposer);
+    EXPECT_FALSE(dev_->log_ready_for_joiner(b)) << "past Sync 21";
+    dev_->log_compaction_done(20, /*done=*/true, t0);
+    EXPECT_TRUE(dev_->log_ready_for_joiner(a)) << "the claim's joiner";
+    EXPECT_FALSE(dev_->log_ready_for_joiner(b)) << "not through Sync 21";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{60}), 21) << "for b";
+    dev_->on_become_leader();
+    dev_->set_raft_proposer(nullptr);
+    commit_sync(22, 10);
+    proposer.positions = {replied_at(1, 22), replied_at(2, 22)};
+    dev_->set_raft_proposer(&proposer);
+    dev_->log_compaction_done(21, /*done=*/true, t0 + std::chrono::seconds{60});
+    EXPECT_FALSE(dev_->log_ready_for_joiner(b)) << "claimed under the earlier leadership: not credited, past Sync 22";
+    EXPECT_FALSE(dev_->log_ready_for_joiner(a)) << "the new leadership forgot it too";
+    EXPECT_EQ(dev_->claim_log_compaction(t0 + std::chrono::seconds{120}), 22);
+    dev_->log_compaction_done(22, /*done=*/true, t0 + std::chrono::seconds{120});
+    EXPECT_TRUE(dev_->log_ready_for_joiner(b)) << "claimed under this leadership";
+    EXPECT_TRUE(dev_->log_ready_for_joiner(a)) << "no Sync past the compaction";
+    dev_->set_raft_proposer(nullptr);
+}
+
 // The Syncs applied before a restart left no mark: a move after it compacts through the last entry applied then.
 TEST_F(CraftRaftEntriesTest, AMoveAfterARestartCompactsThroughTheEntriesAppliedBeforeIt) {
     with_store();

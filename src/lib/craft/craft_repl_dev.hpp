@@ -1210,8 +1210,8 @@ public:
     // covers only members the cap left behind, and nuraft compacts on its own only far past the size CRAFT's log of
     // control entries grows to.
     bool log_ready_for_joiner(craft::peer_id_t const& joiner);
-    // The move adding `joiner` is over (HomeBlocksImpl::replace_member() answered OK): a later move adding it again,
-    // after Syncs the compaction for this one didn't reach, compacts again. A new leadership forgets it too.
+    // A move adding or removing `joiner` is over (HomeBlocksImpl::replace_member() answered OK): a later move adding it
+    // again, after Syncs the compaction for this one didn't reach, compacts again. A new leadership forgets it too.
     void forget_joiner(craft::peer_id_t const& joiner);
 
     // ── RetainFrom (resync.md 4.8) ──
@@ -2577,7 +2577,11 @@ private:
     // A compaction a move asked for (log_ready_for_joiner()): for which member, whether the claim running is it, and
     // the member the last one done was for.
     std::optional< craft::peer_id_t > trim_for_;
-    bool trim_claimed_{false};
+    // The joiner a running compaction was claimed for, and the leadership (counted by on_become_leader()) that claimed
+    // it: log_compaction_done() credits only that joiner, only under that leadership.
+    std::optional< craft::peer_id_t > trim_claimed_for_;
+    uint64_t trim_claimed_gen_{0};
+    uint64_t leadership_gen_{0};
     std::optional< craft::peer_id_t > trimmed_for_;
     // The last RAFT entry applied before this process started (the image's last_applied_raft_idx): its Syncs left no
     // mark in sync_marks_. Under state_mu_; -1 = none.

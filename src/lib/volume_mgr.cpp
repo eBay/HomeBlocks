@@ -1841,10 +1841,13 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     // Every failure past a fresh start is one retryable answer: the move may be half done, and the caller resends.
     auto const retry_later = [] { return std::unexpected(craft::make_error_condition(craft::craft_error::INTERNAL)); };
 
-    // The move is over: a later one adding `in` again compacts again (CraftReplDev::forget_joiner()).
-    auto const done = [this, &id, &in] {
+    // The move is over: a later one adding `in`, or `out`, again compacts again (CraftReplDev::forget_joiner()).
+    auto const done = [this, &id, &in, &out] {
         auto const vol = get_volume(id);
-        if (auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr) dev->forget_joiner(in);
+        if (auto const dev = vol ? (*vol)->craft_dev_ref() : nullptr) {
+            dev->forget_joiner(in);
+            dev->forget_joiner(out);
+        }
         return ok();
     };
 
