@@ -1222,6 +1222,182 @@ TEST_F(CraftVolumeMultiTest, AMemberSilencedPastTheRetentionCapCatchesUpThroughA
     EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
     ASSERT_TRUE(sync());
 }
+// The retention cap's gate (docs/craft/api.md, Retention cap): a round compacts every member's RAFT log, not the
+// leader's alone. Member 2 is silenced past the cap and the cut commits; then member 1, a follower during the round,
+// takes leadership. HomeStore keeps a follower's entries for a member that lags, so had member 1 not compacted its own
+// log, it would send member 2 the Syncs it lacks, and member 2 would fetch slots no journal holds (C2: its catch-up
+// reporting them reclaimed, its commit stopped below them). It gets a snapshot instead, and catches up.
+TEST_F(CraftVolumeMultiTest, AMemberPastTheRetentionCutGetsASnapshotFromANewLeader) {
+    struct restore_settings {
+        bool snapshots{HB_DYNAMIC_CONFIG(craft_snapshot_enabled)};
+        uint32_t batch_mb{HB_DYNAMIC_CONFIG(craft_snapshot_batch_mb)};
+        uint32_t region_mb{HB_DYNAMIC_CONFIG(craft_snapshot_region_mb)};
+        bool compaction{HB_DYNAMIC_CONFIG(craft_log_compaction_enabled)};
+        uint32_t interval_s{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};
+        uint64_t cap{HB_DYNAMIC_CONFIG(craft_journal_retention_slots)};
+        ~restore_settings() {
+            HB_SETTINGS_FACTORY().modifiable_settings([this](auto& s) {
+                s.craft_snapshot_enabled = snapshots;
+                s.craft_snapshot_batch_mb = batch_mb;
+                s.craft_snapshot_region_mb = region_mb;
+                s.craft_log_compaction_enabled = compaction;
+                s.craft_log_compaction_interval_s = interval_s;
+                s.craft_journal_retention_slots = cap;
+            });
+        }
+    } const restore;
+    // As AMemberSilencedPastTheRetentionCapCatchesUpThroughASnapshot: the first Sync commits slots 0..k_w, the cut is
+    // k_cap below them; the second, under member 1's leadership, commits k_w + 1..k_last.
+    constexpr uint64_t k_cap = 64;
+    constexpr int64_t k_w = 199;
+    constexpr int64_t k_last = k_w + 40;
+    constexpr int64_t k_reclaim = k_w - static_cast< int64_t >(k_cap);
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) {
+        s.craft_snapshot_enabled = true;
+        s.craft_snapshot_batch_mb = 1;
+        s.craft_snapshot_region_mb = 2;
+        s.craft_log_compaction_enabled = true;
+        s.craft_log_compaction_interval_s = 1;
+        s.craft_journal_retention_slots = k_cap;
+    });
+    auto const page_of = [](int64_t k) -> uint64_t { return static_cast< uint64_t >(k) * 1000; }; // regions apart
+    auto const impl = [] { return std::dynamic_pointer_cast< HomeBlocksImpl >(hb()); };
+    ASSERT_TRUE(sync());
+    auto const id = test_volume_id(32);
+    if (me() == 0) {
+        auto vol = homeblocks::detail::sync_get(hb()->create_volume(vol_info(32)));
+        ASSERT_TRUE(vol) << vol.error().message();
+    }
+    ASSERT_TRUE(wait_until([&id] {
+        auto vol = hb()->get_volume(id);
+        return vol && (*vol)->craft_dev() != nullptr;
+    }));
+    ASSERT_TRUE(sync());
+    if (me() == 2) { g_helper->stop(); }
+    ASSERT_TRUE(sync());
+
+    // While member 2 is down: a session, slots 0..k_w on members 0 and 1, and their Sync.
+    craft::client_hdr const hdr{3 /* term */, -1 /* commit_lsn */, -1 /* all_committed_lsn */};
+    if (me() == 0) {
+        auto const rd = group(id);
+        ASSERT_TRUE(rd->is_leader());
+        CraftEntryHeader login_hdr{CraftEntryType::InternalLogin};
+        auto login = login_key(32 /* client_token */, 3 /* term */);
+        auto const st = homeblocks::detail::sync_get(
+            make_homestore_raft_proposer(rd, member_id(0))
+                ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
+        ASSERT_TRUE(st) << st.error().message();
+    }
+    ASSERT_TRUE(sync());
+    if (me() != 2) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        ASSERT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->term() == 3; }));
+        for (int64_t k = 0; k <= k_w; ++k) {
+            auto const w = write_slot(*vol, hdr, k, page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 0) {
+        auto vol = hb()->get_volume(id);
+        auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr, k_w));
+        ASSERT_TRUE(res) << res.error().message();
+        EXPECT_EQ(res->resolved_upto, k_w);
+    }
+    ASSERT_TRUE(sync());
+
+    // The round: both members compact their logs past member 2, then the cut commits and their reclaim passes it.
+    if (me() != 2) {
+        auto const dev = (*hb()->get_volume(id))->craft_dev();
+        EXPECT_TRUE(wait_until([dev] { return dev->retention_cut() >= k_reclaim; }))
+            << "the cut, at " << dev->retention_cut();
+        EXPECT_TRUE(wait_until([dev] { return dev->reclaimed_upto() >= k_reclaim; }))
+            << "reclaimed to " << dev->reclaimed_upto();
+        auto const marks = dev->sync_marks_for_test();
+        auto const mark = std::ranges::find_if(marks, [](auto const& m) { return m.first == k_w; });
+        if (mark != marks.end()) {
+            EXPECT_GE(dev->metrics_sample().log_compacted_through, mark->second)
+                << "this member's own log, compacted through the Sync";
+        }
+    }
+    ASSERT_TRUE(sync());
+
+    // Member 1, a follower through the round, takes leadership: asked until it leads (become_leader() fails when nuraft
+    // elects it while it asks).
+    if (me() == 1) {
+        auto const rd = group(id);
+        ASSERT_NE(rd, nullptr);
+        ASSERT_TRUE(wait_until([&rd] {
+            return rd->is_leader() || (homeblocks::detail::sync_get(rd->become_leader()) && rd->is_leader());
+        }));
+    }
+    ASSERT_TRUE(sync());
+
+    // Slots k_w + 1..k_last and their Sync, resolved by member 1 once it serves.
+    craft::client_hdr const hdr_w{3 /* term */, k_w /* commit_lsn */, -1 /* all_committed_lsn */};
+    if (me() != 2) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        for (int64_t k = k_w + 1; k <= k_last; ++k) {
+            auto const w = write_slot(*vol, hdr_w, k, page_of(k));
+            ASSERT_TRUE(w) << "slot " << k << ": " << w.error().message();
+        }
+    }
+    ASSERT_TRUE(sync());
+    if (me() == 1) {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(wait_until([&vol, &hdr_w] {
+            auto const res = homeblocks::detail::sync_get(homeblocks::request_resolution(*vol, hdr_w, k_last));
+            return res && res->resolved_upto == k_last;
+        })) << "resolved by the new leader";
+        EXPECT_TRUE(group(id)->is_leader());
+        g_barrier->publish(group(id)->get_last_commit_lsn());
+    }
+    ASSERT_TRUE(sync());
+
+    // Member 2 comes back behind every member's compacted log: whichever leads sends it a snapshot. It installs slots
+    // up to the snapshot's W from it, fetches the rest from its peers, and no slot it needs was reclaimed.
+    if (me() == 2) {
+        g_helper->start();
+        EXPECT_TRUE(wait_until([&id] { return group(id)->get_last_commit_lsn() >= g_barrier->published(); }))
+            << "caught up past the compaction";
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        auto const dev = (*vol)->craft_dev();
+        ASSERT_NE(dev, nullptr);
+        EXPECT_TRUE(wait_until([dev] { return !dev->snapshot_installing() && dev->commit_lsn() == k_last; }))
+            << "commit_lsn " << dev->commit_lsn();
+        {
+            using namespace sisl;
+            EXPECT_GT(COUNTER_VALUE(impl()->metrics(), craft_snapshot_installs), 0) << "a snapshot, not the log";
+            auto const s = dev->metrics_sample();
+            EXPECT_EQ(s.catch_up_reclaimed_below, -1) << "no slot it needed was reclaimed (C2)";
+            EXPECT_EQ(s.missing_slots, 0);
+        }
+        craft::client_hdr const read_hdr{3 /* term */, k_last /* commit_lsn */, -1 /* all_committed_lsn */};
+        for (int64_t k = 0; k <= k_last; ++k) {
+            EXPECT_TRUE(reads_back(*vol, read_hdr, k_last, k, page_of(k))) << "slot " << k << " at page " << page_of(k);
+        }
+    }
+    ASSERT_TRUE(sync());
+
+    {
+        auto vol = hb()->get_volume(id);
+        ASSERT_TRUE(vol);
+        EXPECT_TRUE(wait_until([&vol] { return (*vol)->craft_dev()->retain_pins().empty(); }))
+            << "the transfer's pin released once the receiver caught up";
+    }
+    ASSERT_TRUE(sync());
+
+    // Deleted, so the tests after this one have its chunks.
+    if (me() == 1) {
+        auto const deleted = homeblocks::detail::sync_get(hb()->remove_volume(id));
+        ASSERT_TRUE(deleted) << deleted.error().message();
+    }
+    EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }));
+    ASSERT_TRUE(sync());
+}
 #endif
 
 // Every member's device proposes through its own RAFT group: a follower refuses a resolution as not the leader, and the
