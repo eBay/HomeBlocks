@@ -2746,6 +2746,12 @@ private:
         std::chrono::steady_clock::time_point at{}; // applied here
     };
     std::optional< CompletedBehind > completed_behind_;
+    // The cut this member proposed last, and the leadership it proposed it in (tend_retention()).
+    struct CutProposed {
+        int64_t round{-1};
+        uint64_t gen{0};
+    };
+    std::optional< CutProposed > cut_proposed_;
     // Whether this leadership's last completed round named `m` behind, at or before `through`, and it hasn't said it
     // compacted since.
     bool recorded_behind_locked(craft::peer_id_t const& m, int64_t through) const;

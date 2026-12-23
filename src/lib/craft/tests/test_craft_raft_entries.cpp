@@ -5361,8 +5361,8 @@ TEST_F(CraftRaftEntriesTest, TheSyncsKeptAreThinnedPastTheirCap) {
 }
 
 // A snapshot install replaces the log the kept Syncs at or below it were in. One above it stays in the log
-// (AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApplied). The log counts as compacted through the snapshot: a member
-// a retention round named behind then says it compacted (tend_retention()).
+// (AnInstallKeepsTheVerdictsAndWatermarkOfASyncThatApplied). The log doesn't count as compacted through the snapshot:
+// NuRaft compacts it only once the install returns, so a retention round's compaction runs here as on any member.
 TEST_F(CraftRaftEntriesTest, ASnapshotInstallForgetsTheSyncsItCovers) {
     with_store();
     journal_->slots = page_slots({0, 1, 2, 3, 4, 5});
@@ -5377,7 +5377,7 @@ TEST_F(CraftRaftEntriesTest, ASnapshotInstallForgetsTheSyncsItCovers) {
     auto const st = dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true);
     ASSERT_TRUE(st) << st.error().message();
     EXPECT_TRUE(dev_->sync_marks_for_test().empty());
-    EXPECT_EQ(dev_->metrics_sample().log_compacted_through, 100);
+    EXPECT_LT(dev_->metrics_sample().log_compacted_through, 100);
 }
 
 // The member-lag metric trusts a member's index as claim_log_compaction() does. One accepted from an earlier leadership
@@ -6221,7 +6221,7 @@ TEST_F(CraftRetentionRoundTest, AReleaseWithNoPinKeepsTheOwnerUnrecorded) {
 }
 
 // A snapshot install forgets the last completed round's record, and a round it covers; a round after it is kept, and
-// the member says it compacted for it, its log starting past `through`.
+// the member compacts for it and says so, as any member does.
 TEST_F(CraftRetentionRoundTest, AnInstallDropsTheRecordAndACoveredRound) {
     RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
     capped();
@@ -6244,6 +6244,10 @@ TEST_F(CraftRetentionRoundTest, AnInstallDropsTheRecordAndACoveredRound) {
     EXPECT_EQ(dev_->retention_round_for_test(), r2) << "a round after the snapshot is kept";
     auto const n = proposer_.proposed.size();
     dev_->tend_retention();
+    EXPECT_EQ(proposer_.proposed.size(), n) << "its log isn't compacted until NuRaft or the round does it";
+    EXPECT_EQ(dev_->claim_log_compaction(), 22);
+    dev_->log_compaction_done(22, /*done=*/true);
+    dev_->tend_retention();
     ASSERT_EQ(proposer_.proposed.size(), n + 1);
     auto const ack = proposed_ack(n);
     ASSERT_TRUE(ack);
@@ -6252,6 +6256,20 @@ TEST_F(CraftRetentionRoundTest, AnInstallDropsTheRecordAndACoveredRound) {
     auto const r3 = commit_entry(CraftEntryType::CompactThrough, serialize_compact_through(22, 9, {test_member_id(2)}));
     install(r3);
     EXPECT_EQ(dev_->retention_round_for_test(), -1) << "a round the snapshot covers is dropped";
+}
+
+// A member elected before it applies an earlier leader's cut didn't place the members that cut passed: it records none.
+TEST_F(CraftRetentionRoundTest, ALeaderRecordsOnlyACutItProposed) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    auto const entry =
+        commit_entry(CraftEntryType::CompactThrough, serialize_compact_through(21, 6, {test_member_id(2)}));
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(0), entry, 10));
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    dev_->on_become_leader();
+    commit_entry(CraftEntryType::RetentionCut, serialize_retention_cut(entry, 6));
+    ASSERT_EQ(dev_->retention_cut(), 6);
+    EXPECT_FALSE(dev_->known_behind_for_test(test_member_id(2), 22));
 }
 
 // ── a move's joiner and the reclaim (resync-plan step 1) ──

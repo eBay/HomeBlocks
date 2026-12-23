@@ -6630,6 +6630,7 @@ void CraftReplDev::tend_retention() {
             if (complete && cut > std::max(retention_cut_, state_.all_committed_lsn)) {
                 hdr.type = CraftEntryType::RetentionCut;
                 key = serialize_retention_cut(r->entry, cut);
+                cut_proposed_ = CutProposed{.round = r->entry, .gen = leadership_gen_};
             }
         }
     }
@@ -6722,9 +6723,11 @@ void CraftReplDev::apply_retention_cut(int64_t round, int64_t cut) {
                 LOGE("retention round at {} complete, naming this member behind its RAFT index {}: past it now "
                      "(commit_lsn {}), it may lack slots the others reclaim; if reads fail, move this partition",
                      round, retention_round_->through, state_.commit_lsn);
-            // Only the leader keeps it: a follower's may lack what cleared a member (an install, an image a restart
-            // replays under), and it would exempt that member once it leads.
-            if (leading) {
+            // Only the leader that proposed the cut keeps it, in the leadership it proposed it in: a follower's may
+            // lack what cleared a member (an install, an image a restart replays under), and it would exempt that
+            // member once it leads; a leader elected before applying an earlier leader's cut didn't place the members
+            // itself.
+            if (leading && cut_proposed_ && cut_proposed_->round == round && cut_proposed_->gen == leadership_gen_) {
                 completed_behind_ = std::move(done);
             } else {
                 completed_behind_.reset();
@@ -8541,9 +8544,8 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         // committed behind the barrier, stays in the log and keeps its effects (above), so it is kept too.
         while (!sync_marks_.empty() && sync_marks_.front().raft_idx <= meta.raft_idx)
             sync_marks_.pop_front();
-        // Nor does its log hold any entry at or below L: a retention round compacting through L or before needs no
-        // compaction of this member (tend_retention()).
-        log_compacted_through_ = std::max(log_compacted_through_, meta.raft_idx);
+        // Its log is NuRaft's to compact once the install returns: a round's compaction runs here as on any member
+        // (claim_round_compaction_locked()), and confirms it.
         installed_through_ = std::max(installed_through_, meta.raft_idx);
         // The snapshot may cover a LogCompacted or RetainOwner that cleared a member the last completed round named
         // behind, which this member then never applies: it forgets them all. A member it can't place holds its plans.

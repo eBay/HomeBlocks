@@ -545,12 +545,13 @@ each decided as it commits:
   `through` (HomeStore's `trigger_snapshot_creation()`, waiting for the commit, so that the checkpoint it forces bounds
   the compaction there) and, once a snapshot taken then says it did, proposes this entry with its `commit_lsn`. A
   member named behind that committed the round is past `through` on RAFT by then, and says so too; so does one a
-  snapshot brought past `through`. Every member takes part, whatever its own cap; only a leader's cap plans a round.
+  snapshot brought past `through`, once its own compaction for the round ran (NuRaft compacts an installed member's
+  log only after the install returns). Every member takes part, whatever its own cap; only a leader's cap plans a round.
 - **`RetentionCut{round, cut}`** (15). Once every member has said it compacted, but the ones still behind, the leader
   proposes the cut: the round's, at most the lowest `commit_lsn` the members said, so it passes no member current on
   RAFT. Still behind takes evidence: an index the leader trusts below `through`, or, with no index trusted, being
   named behind in this leadership's last completed round and silent since its cut. That record is the leader's own,
-  kept from the cut it applied while leading and dropped at any election: another member's may lack what cleared a
+  kept from a cut it proposed and applied in the same leadership, and dropped at any election: another member's may lack what cleared a
   member (a snapshot it installed, an image a restart replays the log under). A member leaves it once it says it
   compacted for that round or a later one, or pins a snapshot since. A member named behind that pinned a snapshot
   before the round or during it isn't recorded; past `through` it still says it compacted, as the snapshot may be from
@@ -695,6 +696,10 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
   partition move) after every election.
 - A retention round has a narrow window it doesn't close (ponytail): a member that installs a snapshot past `through`
   and goes silent before its own pin (`RetainOwner`) commits can be passed with slots to fetch below the cut.
+- A member acknowledges its compaction once HomeStore's `trigger_snapshot_creation()` took a snapshot at or past
+  `through`. If NuRaft's own compaction ran at the same moment, HomeStore skips the manual compact as already done while
+  NuRaft's truncation may still be under way; a crash before that truncation completes can leave the member's log
+  holding the Syncs after the cut. HomeStore exposes no log start to confirm against (a HomeStore change).
 - A trusted index is the last one a member replied with: a reply delayed in the network can show a member below
   `through` that has the Syncs since. The cut then passes it with no snapshot coming, and it may lack slots the others
   reclaim. It logs an error as it commits a cut whose round named it behind; a partition move rebuilds it.
