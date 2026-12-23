@@ -1003,10 +1003,12 @@ TEST_F(CraftVolumeMultiTest, AMemberWithoutAReplicaGetsOneFromASnapshot) {
 
 #ifdef _PRERELEASE
 // The retention cap (resync.md 4.8, Case 6). The peers of a member silenced past the cap stop keeping the slots it
-// lacks: their reclaim goes past the set-wide committed prefix its stale commit_lsn holds back. The leader then
-// compacts its RAFT log past the member (compact_craft_logs(), every second), so that nuraft sends it a snapshot once
-// it is back. The member installs it, fetches the slots above the snapshot's W from its peers' journals (the transfer
-// pinned them at W), and its reads open at the group's commit. The pin is then released on every member.
+// lacks: compact first, then reclaim. The leader compacts its RAFT log past the member (compact_craft_logs(), every
+// second) and proposes a retention round; member 1 compacts its own log too and says so; the leader then proposes the
+// cut, and the peers' reclaim goes past the set-wide committed prefix the member's stale commit_lsn holds back. No log
+// holds the Syncs the member lacks, so nuraft sends it a snapshot once it is back. The member installs it, fetches the
+// slots above the snapshot's W from its peers' journals (the transfer pinned them at W), and its reads open at the
+// group's commit. The pin is then released on every member.
 TEST_F(CraftVolumeMultiTest, AMemberSilencedPastTheRetentionCapCatchesUpThroughASnapshot) {
     // On, on every member, and back as they were on every way out. Batches of 1 MiB in regions of 2 MiB, as above.
     struct restore_settings {
@@ -1095,18 +1097,19 @@ TEST_F(CraftVolumeMultiTest, AMemberSilencedPastTheRetentionCapCatchesUpThroughA
     }
     ASSERT_TRUE(sync());
 
-    // The commit crosses the checkpoint interval, so the peers' durable commit reaches k_w; the cap lets their reclaim
-    // pass all_committed_lsn, to k_cap slots below the tail.
+    // The commit crosses the checkpoint interval, so the peers' durable commit reaches k_w; once the round's cut
+    // commits, the cap lets their reclaim pass all_committed_lsn, to k_cap slots below the tail.
     if (me() != 2) {
         auto const dev = (*hb()->get_volume(id))->craft_dev();
         EXPECT_TRUE(wait_until([dev] { return dev->reclaimed_upto() >= k_reclaim; }))
             << "reclaimed to " << dev->reclaimed_upto();
         EXPECT_EQ(dev->reclaimed_upto(), k_reclaim) << "no further than the cap lets it";
+        EXPECT_EQ(dev->retention_cut(), k_reclaim) << "the round's cut";
     }
     ASSERT_TRUE(sync());
 
-    // Member 2 lacks the Sync, and its peers no longer hold every slot the Sync commits. Once member 2 has counted as
-    // behind for an interval, the leader compacts its RAFT log through the Sync, on a snapshot it can serve: W is k_w.
+    // Member 2 lacks the Sync, and its peers no longer hold every slot the Sync commits: the round compacted the
+    // leader's RAFT log through the Sync before the cut, on a snapshot it can serve: W is k_w.
     if (me() == 0) {
         auto const dev = (*hb()->get_volume(id))->craft_dev();
         auto const marks = dev->sync_marks_for_test();

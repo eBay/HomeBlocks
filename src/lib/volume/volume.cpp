@@ -1024,6 +1024,7 @@ void volume::publish_craft_metrics() {
     GAUGE_UPDATE(m, craft_owner_pins_pruned, s.owner_pins_pruned);
     GAUGE_UPDATE(m, craft_journal_floor, s.journal_floor);
     GAUGE_UPDATE(m, craft_log_compacted_through, s.log_compacted_through);
+    GAUGE_UPDATE(m, craft_retention_cut, s.retention_cut);
     GAUGE_UPDATE(m, craft_member_lag_raft_entries, s.member_lag_raft_entries);
     GAUGE_UPDATE(m, craft_snapshot_installing, s.snapshot_installing ? 1 : 0);
     GAUGE_UPDATE(m, craft_snapshot_regions_installed, s.snapshot_regions_installed);
