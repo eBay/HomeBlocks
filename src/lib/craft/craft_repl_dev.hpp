@@ -2615,8 +2615,8 @@ private:
     int64_t owner_pins_pruned_{0};
     std::atomic< bool > own_pin_in_flight_{false};
     void sync_durable_owner_pins_locked();
-    // Drops the committed owner pins that hold more than craft_retain_max_slots journal slots; refreshes
-    // durable_.owner_pins. Under state_mu_.
+    // Drops the owner pins, committed or only appended, that hold more than craft_retain_max_slots journal slots;
+    // refreshes durable_.owner_pins. Under state_mu_.
     void prune_owner_pins_locked();
     void save_state_detached(char const* what);
     // Drops the pins past their age or slot cap; refreshes durable_.retain_pins. Under state_mu_.

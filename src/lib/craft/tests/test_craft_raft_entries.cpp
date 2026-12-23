@@ -6352,7 +6352,8 @@ TEST_F(CraftRaftEntriesTest, OwnerPinsAreDecidedInLogOrder) {
 }
 
 // An owner pin holds the reclaim floor at its W, whatever the client reports, until it is released, or until it holds
-// more than craft_retain_max_slots journal slots: then it is dropped, as a transfer's pin is, and counted.
+// more than craft_retain_max_slots journal slots: then it is dropped, as a transfer's pin is, and counted. One only
+// appended is capped too.
 TEST_F(CraftRaftEntriesTest, AnOwnerPinHoldsTheReclaimFloorUntilItsSlotCap) {
     with_store();
     dev_->set_checkpoint_trigger(std::ref(trigger_));
@@ -6377,6 +6378,18 @@ TEST_F(CraftRaftEntriesTest, AnOwnerPinHoldsTheReclaimFloorUntilItsSlotCap) {
     EXPECT_FALSE(dev_->owner_pin(b)) << "past the cap: dropped";
     EXPECT_TRUE(dev_->durable_state().owner_pins.empty()) << "and out of the image";
     EXPECT_EQ(dev_->metrics_sample().owner_pins_pruned, 1);
+
+    // Only appended (its RetainOwner neither committed nor rolled back yet): capped alike.
+    auto const c = boost::uuids::string_generator()("c0010203-0405-0607-0809-0a0b0c0d0e0f");
+    dev_->pin_owner(c, 2 /* W */, 70);
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_FALSE(dev_->owner_pin(c)) << "appended past the cap: dropped";
+    EXPECT_EQ(dev_->reclaimed_upto(), 10) << "nothing holds the floor";
+    EXPECT_EQ(dev_->metrics_sample().owner_pins_pruned, 2);
+    dev_->commit_owner_pin(c, 2, 70); // committing later: the pin it takes goes at the next prune
+    ASSERT_TRUE(keep_alive_with(*dev_, 20).has_value());
+    EXPECT_FALSE(dev_->owner_pin(c));
+    EXPECT_EQ(dev_->metrics_sample().owner_pins_pruned, 3);
     HB_SETTINGS_FACTORY().modifiable_settings([cap](auto& s) { s.craft_retain_max_slots = cap; });
 }
 

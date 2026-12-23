@@ -8655,21 +8655,41 @@ std::optional< CraftOwnerPin > CraftReplDev::owner_pin(boost::uuids::uuid const&
 void CraftReplDev::prune_owner_pins_locked() {
     auto const max_slots = static_cast< int64_t >(HB_DYNAMIC_CONFIG(craft_retain_max_slots));
     if (max_slots <= 0 || owner_pins_.empty()) return;
+    auto const past_cap = [this, max_slots](int64_t w) { return state_.last_append_lsn - w > max_slots; };
     bool changed = false;
     for (auto it = owner_pins_.begin(); it != owner_pins_.end();) {
         auto& pin = it->second;
-        if (!pin.committed || state_.last_append_lsn - pin.committed->first <= max_slots) {
+        int64_t dropped = -1; // the highest W dropped for this owner
+        bool any = false;
+        if (pin.committed && past_cap(pin.committed->first)) {
+            dropped = pin.committed->first;
+            any = true;
+            pin.committed.reset();
+            changed = true; // in the image
+        }
+        // An appended RetainOwner holds its W on the floor too (reclaim_floor_locked()) until it commits or rolls back,
+        // which a stalled log may not do soon: capped alike. Should it commit later, the pin it takes is past the cap
+        // and goes at the next prune; its rollback finds nothing to remove.
+        for (auto a = pin.appended.begin(); a != pin.appended.end();) {
+            if (!past_cap(a->second)) {
+                ++a;
+                continue;
+            }
+            dropped = std::max(dropped, a->second);
+            any = true;
+            a = pin.appended.erase(a);
+        }
+        if (!any) {
             ++it;
             continue;
         }
         LOGE(
             "owner pin: dropped member {}'s pin W={}: it holds more than craft_retain_max_slots={} journal slots; that "
             "member may now miss slots this one reclaims, and need a snapshot or a partition move",
-            boost::uuids::to_string(it->first), pin.committed->first, max_slots);
-        owner_pins_pruned_at_[it->first] = pin.committed->first;
+            boost::uuids::to_string(it->first), dropped, max_slots);
+        if (auto const [at, added] = owner_pins_pruned_at_.try_emplace(it->first, dropped); !added)
+            at->second = std::max(at->second, dropped);
         ++owner_pins_pruned_;
-        pin.committed.reset();
-        changed = true;
         if (pin.empty()) {
             it = owner_pins_.erase(it);
         } else {
