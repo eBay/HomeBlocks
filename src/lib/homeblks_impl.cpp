@@ -807,6 +807,19 @@ void HomeBlocksImpl::tick_craft_watchdogs() {
     }
 }
 
+// Each member pins the slots it still needs itself, and releases its pin once it doesn't
+// (CraftReplDev::tend_own_pin()): local, cheap when there is nothing to do, and the proposal, when there is, runs
+// detached.
+void HomeBlocksImpl::tend_craft_own_pins() {
+    for (auto const& vol : craft_volumes()) {
+        // Counted in flight while its device is read, as in compact_craft_logs().
+        vol_io_guard const guard{vol};
+        if (vol->is_destroying()) { continue; }
+        if (auto const rd = vol->rd(); !rd || is_going_away(*rd)) { continue; }
+        if (auto const dev = vol->craft_dev_ref()) dev->tend_own_pin();
+    }
+}
+
 void HomeBlocksImpl::publish_craft_metrics() {
     for (auto const& vol : craft_volumes()) {
         // Counted in flight while its group is read, as in compact_craft_logs().
@@ -974,6 +987,7 @@ void HomeBlocksImpl::start_reaper_thread() {
                 retry_craft_reconciles();
                 settle_craft_joiners();
                 compact_craft_logs();
+                tend_craft_own_pins();
                 publish_craft_metrics();
             },
             true /* wait_to_schedule */);

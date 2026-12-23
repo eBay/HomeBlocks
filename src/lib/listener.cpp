@@ -98,6 +98,12 @@ bool CraftGroupListener::on_pre_commit(int64_t lsn, sisl::blob const& msg_header
                 it->second->entry_idx.store(lsn);
         }
     }
+    // A member's own pin, as a RetainFrom's: taken as soon as the entry is in this member's log, so the leader's round
+    // sees the sources hold it by their replicated index (run_pin_round()).
+    if (craft_entry_type(header) == CraftEntryType::RetainOwner) {
+        auto const r = parse_retain_owner(key);
+        if (auto const vol = hb_->get_volume(group_id_); r && vol) (*vol)->pin_craft_owner(r->owner, r->w, lsn);
+    }
     // A round's ReleaseRetain is in this member's log: a RetainFrom this leader proposes from now on follows it, so a
     // transfer of the same snapshot may start a round of its own.
     if (craft_entry_type(header) == CraftEntryType::ReleaseRetain && !replaying_.load()) {
@@ -186,6 +192,10 @@ void CraftGroupListener::on_rollback(int64_t lsn, sisl::blob const& msg_header, 
         if (auto const r = parse_retain_from(key)) {
             if (auto const vol = hb_->get_volume(group_id_)) (*vol)->unpin_craft_retain(r->raft_idx, r->digest, lsn);
         }
+    } else if (craft_entry_type(header) == CraftEntryType::RetainOwner) {
+        if (auto const r = parse_retain_owner(key)) {
+            if (auto const vol = hb_->get_volume(group_id_)) (*vol)->unpin_craft_owner(r->owner, lsn);
+        }
     }
 }
 
@@ -236,6 +246,8 @@ void CraftGroupListener::on_complete_replace_member(std::string const& task_id,
                                                     homestore::trace_id_t) {
     log_member_change(group_id_, "replace member completed", task_id, member_out, member_in);
     hb_->drop_craft_endpoint(group_id_, member_out.id);
+    // A member's own pin goes with it where the configuration no longer lists it (CraftReplDev::drop_owner_pin()).
+    if (auto const vol = hb_->get_volume(group_id_)) (*vol)->drop_craft_owner(member_out.id);
 }
 
 void CraftGroupListener::on_clean_replace_member_task(std::string const& task_id,
@@ -243,11 +255,19 @@ void CraftGroupListener::on_clean_replace_member_task(std::string const& task_id
                                                       homestore::replica_member_info const& member_in,
                                                       homestore::trace_id_t) {
     log_member_change(group_id_, "replace member task cleaned", task_id, member_out, member_in);
+    // A move rolled back: its joiner, which may have pinned its slots after its install, never joined. A completed
+    // move's task is cleaned too, with its joiner in the configuration: that pin stays.
+    auto const rd = homestore::hs()->repl_service().get_repl_dev(group_id_);
+    if (!rd || is_going_away(**rd)) return;
+    auto const members = (*rd)->get_replication_quorum();
+    if (std::find(members.begin(), members.end(), member_in.id) != members.end()) return;
+    if (auto const vol = hb_->get_volume(group_id_)) (*vol)->drop_craft_owner(member_in.id);
 }
 
 void CraftGroupListener::on_remove_member(homestore::replica_id_t const& member, homestore::trace_id_t) {
     LOGI("group={}: member {} removed", boost::uuids::to_string(group_id_), boost::uuids::to_string(member));
     hb_->drop_craft_endpoint(group_id_, member);
+    if (auto const vol = hb_->get_volume(group_id_)) (*vol)->drop_craft_owner(member);
 }
 
 // ─── snapshots (docs/craft/resync.md 4.9) ───────────────────────────────────
@@ -839,12 +859,14 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
     LOGI("group={}: W={} pinned on every journal source for the snapshot at raft lsn {} ({} receiver(s))", group, w,
          lsn, receivers.size());
 
-    // 4. Release once every receiver installed the snapshot, committed past its W_hi and no member reports itself
-    // receiving; or at the pin's timeout. A move's joiner reports itself receiving until it reaches the client's swap
-    // point: the client's all_committed_lsn counts only the members it writes to until then, so without the pin the
+    // 4. Release once every receiver installed the snapshot and either committed past its W_hi or holds its own pin
+    // (RetainOwner, CraftReplDev::tend_own_pin()) on every journal source, and every member reporting itself receiving
+    // holds one; or at the pin's timeout. A move's joiner reports itself receiving until it reaches the client's swap
+    // point: the client's all_committed_lsn counts only the members it writes to until then, so without a pin the
     // other members reclaim slots the joiner's catch-up hasn't fetched yet, and those come back only with a snapshot
-    // (C2). A receiver that left the group needs nothing more. A member that stops leading leaves the round: every
-    // member's pin expires on its own.
+    // (C2). Its own pin holds them from then on, past this round, a leader change and any timer (up to
+    // craft_retain_max_slots): so this round's pin only bridges the transfer to it. A receiver that left the group
+    // needs nothing more. A member that stops leading leaves the round: every member's transfer pin expires on its own.
     auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
     auto const until = std::chrono::steady_clock::now() + timeout;
     bool held_logged = false;
@@ -900,9 +922,21 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             auto const it = std::find_if(polled->begin(), polled->end(), [&](auto const& r) { return r.member == id; });
             return it == polled->end() ? nullptr : &*it;
         };
+        // A member's own pin counts once committed here (an appended RetainOwner may still roll back) and every other
+        // member of the configuration holds it: each holds its W from when it appends the RetainOwner. A member missing
+        // from the status (a leadership lost since the read) gives no evidence.
+        auto const owner_pinned = [&](homestore::replica_id_t const& id) {
+            auto const pin = dev->committed_owner_pin(id);
+            if (!pin) return false;
+            return std::all_of(members.begin(), members.end(), [&](auto const& m) {
+                if (m == me || m == id) return true;
+                auto const it = std::find_if(status.begin(), status.end(), [&m](auto const& p) { return p.id_ == m; });
+                return it != status.end() && static_cast< int64_t >(it->replication_idx_) >= pin->entry;
+            });
+        };
         auto const caught_up = std::all_of(in_group.begin(), in_group.end(), [&](auto const& id) {
             auto const r = reply_of(id);
-            return r != nullptr && r->reply.lsns.commit_lsn >= w_hi;
+            return r != nullptr && (r->reply.lsns.commit_lsn >= w_hi || owner_pinned(id));
         });
         if (!caught_up) continue;
         // Nor while a move this member leads is adding a member the configuration doesn't name yet: nuraft serves a
@@ -925,15 +959,19 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
             return id != me && std::find(sources.begin(), sources.end(), id) == sources.end() && !reply_of(id);
         });
         if (unheard != members.end()) continue;
+        // Nor while this member is receiving itself without its own pin: the poll reaches only the others.
+        if (dev->snapshot_receiving() && !owner_pinned(me)) continue;
         auto const receiving = std::find_if(polled->begin(), polled->end(), [&](auto const& r) {
-            return r.reply.snapshot_receiving && std::find(members.begin(), members.end(), r.member) != members.end();
+            return r.reply.snapshot_receiving && std::find(members.begin(), members.end(), r.member) != members.end() &&
+                !owner_pinned(r.member);
         });
         if (receiving != polled->end()) {
             if (!held_logged) {
                 held_logged = true;
-                LOGI("group={}: W={} of the snapshot at raft lsn {} held: member {} is still receiving (a joiner short "
-                     "of the client's swap point), the receivers committed past W_hi={}",
-                     group, w, lsn, boost::uuids::to_string(receiving->member), w_hi);
+                LOGI(
+                    "group={}: W={} of the snapshot at raft lsn {} held: member {} is still receiving and holds no pin "
+                    "of its own yet, the receivers committed past W_hi={} or pinned",
+                    group, w, lsn, boost::uuids::to_string(receiving->member), w_hi);
             }
             continue;
         }

@@ -321,6 +321,15 @@ size_t volume::publish_craft_dev(shared< CraftReplDev > const& dev, bool recover
             case held_craft_entry::kind::unpin:
                 dev->unpin_retain(e.lsn, e.digest, e.entry);
                 break;
+            case held_craft_entry::kind::owner_pin:
+                dev->pin_owner(e.owner, e.w, e.entry);
+                break;
+            case held_craft_entry::kind::owner_unpin:
+                dev->unpin_owner(e.owner, e.entry);
+                break;
+            case held_craft_entry::kind::owner_drop:
+                dev->drop_owner_pin(e.owner);
+                break;
             case held_craft_entry::kind::commit:
                 dev->note_raft_term(e.raft_term);
                 dev->raft_listener().on_commit(
@@ -366,6 +375,49 @@ void volume::unpin_craft_retain(int64_t raft_idx, uint32_t digest, int64_t entry
         dev = craft_dev_;
     }
     dev->unpin_retain(raft_idx, digest, entry);
+}
+
+// As pin_craft_retain(): handed to the device, or held for one expected, in order with the commits held.
+void volume::pin_craft_owner(boost::uuids::uuid const& owner, int64_t w, int64_t entry) {
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            if (craft_dev_expected_ && !is_destroying())
+                craft_held_.push_back(held_owner(held_craft_entry::kind::owner_pin, owner, w, entry));
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->pin_owner(owner, w, entry);
+}
+
+void volume::unpin_craft_owner(boost::uuids::uuid const& owner, int64_t entry) {
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            if (craft_dev_expected_ && !is_destroying())
+                craft_held_.push_back(held_owner(held_craft_entry::kind::owner_unpin, owner, -1, entry));
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->unpin_owner(owner, entry);
+}
+
+void volume::drop_craft_owner(boost::uuids::uuid const& owner) {
+    shared< CraftReplDev > dev;
+    {
+        std::lock_guard lk{craft_hold_mu_};
+        if (!craft_dev_) {
+            if (craft_dev_expected_ && !is_destroying())
+                craft_held_.push_back(held_owner(held_craft_entry::kind::owner_drop, owner, -1, -1));
+            return;
+        }
+        dev = craft_dev_;
+    }
+    dev->drop_owner_pin(owner);
 }
 
 void volume::fault_unreplayed_craft() {
@@ -969,6 +1021,7 @@ void volume::publish_craft_metrics() {
     GAUGE_UPDATE(m, craft_missing_slots, s.missing_slots);
     GAUGE_UPDATE(m, craft_catch_up_target, s.catch_up_target);
     GAUGE_UPDATE(m, craft_catch_up_reclaimed_below, s.catch_up_reclaimed_below);
+    GAUGE_UPDATE(m, craft_owner_pins_pruned, s.owner_pins_pruned);
     GAUGE_UPDATE(m, craft_journal_floor, s.journal_floor);
     GAUGE_UPDATE(m, craft_log_compacted_through, s.log_compacted_through);
     GAUGE_UPDATE(m, craft_member_lag_raft_entries, s.member_lag_raft_entries);

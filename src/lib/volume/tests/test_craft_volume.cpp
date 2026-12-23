@@ -60,7 +60,11 @@ SISL_OPTION_GROUP(test_craft_volume_setup,
                   (crash_repl_port, "", "crash_repl_port", "the RAFT port of the crash case's child processes",
                    ::cxxopts::value< uint16_t >()->default_value("47453"), "port"),
                   (crash_phase, "", "crash_phase", "internal: runs as the crash case's child, before (1) or after (2)",
-                   ::cxxopts::value< uint32_t >()->default_value("0"), "phase"));
+                   ::cxxopts::value< uint32_t >()->default_value("0"), "phase"),
+                  (gc_timer_nsecs, "", "gc_timer_nsecs",
+                   "the volume reaper's interval in seconds (HomeBlocksImpl::vol_gc()); reaper_thread_timer_secs if "
+                   "unset",
+                   ::cxxopts::value< uint32_t >(), "seconds"));
 
 // `config`: --config_path / --override_config, used to shorten HomeStore's repl dev reaper interval.
 SISL_OPTIONS_ENABLE(logging, test_common_setup, test_craft_volume_setup, config)
@@ -370,6 +374,8 @@ TEST_F(CraftVolumeTest, StatusIsSafeWhileThePartitionIsDeleted) {
             polls.fetch_add(1);
         }
     });
+    // Each poll counts as a request in flight, so the removal the group's destroy starts may find one and back off; the
+    // volume reaper (every second here, --gc_timer_nsecs) then removes it.
     remove(id);
     // Past the reaper's interval (1 s here), which frees the RAFT server.
     std::this_thread::sleep_for(std::chrono::seconds(3));
