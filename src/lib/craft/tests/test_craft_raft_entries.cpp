@@ -6099,9 +6099,10 @@ TEST_F(CraftRetentionRoundTest, ATrustedIndexOverridesTheLastCompletedRound) {
     EXPECT_EQ(cut->cut, 8);
 }
 
-// A member named behind that pins a snapshot at or past the round's cut before the cut commits needs nothing below it:
-// the cut passes it, and the completed round doesn't record it behind, though its pin is released meanwhile.
-TEST_F(CraftRetentionRoundTest, AMemberPinningPastTheCutBeforeItCommitsIsntRecordedBehind) {
+// A member named behind that pins a snapshot at or past the cut applied isn't recorded behind in the completed round,
+// though its pin is released before the cut; nor is one that pinned before the round. The pin doesn't exempt it from
+// saying it compacted: the snapshot may be from before `through`.
+TEST_F(CraftRetentionRoundTest, AMemberPinningPastTheCutIsntRecordedBehind) {
     RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
     capped();
     auto const entry = leader_round();
@@ -6109,11 +6110,29 @@ TEST_F(CraftRetentionRoundTest, AMemberPinningPastTheCutBeforeItCommitsIsntRecor
     commit_entry(CraftEntryType::ReleaseOwner, serialize_release_owner(test_member_id(2), pinned));
     commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
     proposer_.positions = {replied_at(1, 40), replied_at(2, 40)};
+    auto const n = proposer_.proposed.size();
     dev_->tend_retention();
-    ASSERT_EQ(dev_->retention_cut(), 6) << "member 2 returned by a snapshot past the cut";
+    EXPECT_EQ(proposer_.proposed.size(), n) << "past `through`, member 2 says it compacted first";
+    proposer_.positions = {replied_at(1, 40), replied_at(2, 18)};
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6);
     RetentionSettings::set(/*slots=*/2, /*interval_s=*/0);
     proposer_.positions = {replied_at(1, 40), silent_at(2, 17)};
     EXPECT_FALSE(dev_->claim_log_compaction()) << "member 2 isn't recorded behind: it may be anywhere now";
+}
+
+// A pin committed before the round counts as one since.
+TEST_F(CraftRetentionRoundTest, AMemberPinnedBeforeTheRoundIsntRecordedBehind) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    commit_entry(CraftEntryType::RetainOwner, serialize_retain_owner(test_member_id(2), /*w=*/6));
+    auto const entry = leader_round();
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6);
+    RetentionSettings::set(/*slots=*/2, /*interval_s=*/0);
+    proposer_.positions = {replied_at(1, 40), silent_at(2, 17)};
+    EXPECT_FALSE(dev_->claim_log_compaction()) << "member 2 isn't recorded behind";
 }
 
 // The last completed round's record exempts only a member silent since the election: one that replies is back, maybe by

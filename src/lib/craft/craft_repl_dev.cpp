@@ -6596,10 +6596,10 @@ void CraftReplDev::tend_retention() {
                 auto const p = std::ranges::find(positions, m, &CraftRaftProposer::PeerLogPosition::id);
                 bool const trusted = p != positions.end() && peer_index_current_locked(*p, led_for);
                 bool const silent = p == positions.end() || p->since_reply > led_for;
-                // One that pinned a snapshot at or past the cut needs nothing below it: the cut may pass it too.
+                // A return pin isn't one: the snapshot may be from before `through`, and the member may hold the Sync
+                // since. Past it, the member compacts for the round and says so.
                 bool const still_behind = m != me && r->behind.contains(m) &&
-                    (r->returned.contains(m) ||
-                     (trusted ? p->idx < r->through : silent && was_behind_locked(m, r->through)));
+                    (trusted ? p->idx < r->through : silent && was_behind_locked(m, r->through));
                 if (!still_behind) {
                     complete = false;
                     break;
@@ -6650,6 +6650,10 @@ void CraftReplDev::begin_retention_round(int64_t entry, CompactThroughEntry cons
                                       .returned = {},
                                       .since = std::chrono::steady_clock::now(),
                                       .cut_applied = false};
+    // A member named behind may have pinned a snapshot already (commit_owner_pin()).
+    for (auto const& m : retention_round_->behind)
+        if (auto const pin = owner_pins_.find(m); pin != owner_pins_.end() && pin->second.committed)
+            retention_round_->returned.emplace(m, pin->second.committed->first);
     retention_plan_.reset();
     LOGI("retention round at {}: every member but {} behind compacts its RAFT log through {}, then the cap may reclaim "
          "up to {}",
@@ -6680,9 +6684,13 @@ void CraftReplDev::apply_retention_cut(int64_t round, int64_t cut) {
             retention_round_->cut_applied = true;
             CompletedBehind done{
                 .entry = retention_round_->entry, .through = retention_round_->through, .cut = cut, .members = {}};
-            for (auto const& m : retention_round_->behind)
-                if (!retention_round_->compacted.contains(m) && !retention_round_->returned.contains(m))
+            // Nor one that pinned a snapshot at or past the cut applied: it needs nothing below it.
+            for (auto const& m : retention_round_->behind) {
+                auto const w = retention_round_->returned.find(m);
+                if (!retention_round_->compacted.contains(m) &&
+                    (w == retention_round_->returned.end() || w->second < cut))
                     done.members.insert(m);
+            }
             // The leader took this member as behind, yet it commits the cut, with no snapshot past the round: from a
             // log compacted past it, or a reply the leader read late (its index trails the member's own). In the latter
             // the other logs may not hold the slots it lacks above its commit_lsn, and no snapshot comes: a partition
@@ -8511,6 +8519,9 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         // The snapshot may cover a LogCompacted or RetainOwner that cleared a member the last completed round named
         // behind, which this member then never applies: it forgets them all. A member it can't place holds its plans.
         completed_behind_.reset();
+        // So too a round the snapshot covers: the acks and pins for it it covers aren't applied here, and the cut
+        // after it would record members behind on them. A later round is applied in full.
+        if (retention_round_ && retention_round_->entry <= meta.raft_idx) retention_round_.reset();
         // This member keeps its own committed owner pins. A ReleaseOwner it missed (it was behind the log) leaves a
         // pin that holds the journal at most up to craft_retain_max_slots (prune_owner_pins_locked()); a RetainOwner
         // it missed leaves this member's journal unpinned for that owner, and the install drops it below L anyway. A
@@ -8827,11 +8838,11 @@ void CraftReplDev::commit_owner_pin(boost::uuids::uuid const& owner, int64_t w, 
         if (completed_behind_ && w >= completed_behind_->cut && completed_behind_->members.erase(owner))
             LOGI("retention: member {} pinned W={} past the last completed round's cut {}: no longer known behind",
                  boost::uuids::to_string(owner), w, completed_behind_->cut);
-        // So too for the round under way: kept with the round, a release of the pin before the cut doesn't undo it.
-        if (retention_round_ && !retention_round_->cut_applied && retention_round_->behind.contains(owner) &&
-            w >= retention_round_->cut && retention_round_->returned.insert(owner).second)
-            LOGI("retention: member {} pinned W={} past round {}'s cut {}: not taken as behind it",
-                 boost::uuids::to_string(owner), w, retention_round_->entry, retention_round_->cut);
+        // For the round under way, its highest W, kept with the round: a release before the cut doesn't undo it.
+        if (retention_round_ && !retention_round_->cut_applied && retention_round_->behind.contains(owner)) {
+            auto const [it, added] = retention_round_->returned.try_emplace(owner, w);
+            if (!added) it->second = std::max(it->second, w);
+        }
         auto& pin = owner_pins_[owner];
         pin.appended.erase(entry);
         if (pin.committed && pin.committed->second >= entry) return;

@@ -2709,7 +2709,9 @@ private:
         int64_t cut{-1};
         std::set< craft::peer_id_t > behind;
         std::map< craft::peer_id_t, int64_t > compacted;
-        std::set< craft::peer_id_t > returned; // named behind, pinned a snapshot at or past `cut` (commit_owner_pin())
+        // Named behind, the highest W of a snapshot it pinned since (commit_owner_pin()), or before: one at or past the
+        // cut applied isn't recorded behind.
+        std::map< craft::peer_id_t, int64_t > returned;
         std::chrono::steady_clock::time_point since; // committed here
         bool cut_applied{false};
     };

@@ -550,9 +550,10 @@ each decided as it commits:
   proposes the cut: the round's, at most the lowest `commit_lsn` the members said, so it passes no member current on
   RAFT. Still behind takes evidence: an index the leader trusts below `through`, or, with no index trusted and no
   reply since the leader's election, being named behind in the last completed round without saying it compacted since
-  or pinning a snapshot at or past its cut. A member named behind that pins a snapshot at or past the round's cut
-  before the cut is passed too: it needs nothing below it. A member that installs a snapshot forgets the last completed
-  round's record (the snapshot may cover what cleared it). The leader itself always says it compacted. A round is
+  or pinning a snapshot at or past its cut. A member named behind with a snapshot pinned at or past the cut applied,
+  before the round or during it, isn't recorded behind; past `through` it still says it compacted, as the snapshot may
+  be from before it. A member that installs a snapshot forgets the last completed round's record and a round the
+  snapshot covers (it may cover what cleared or acknowledged it). The leader itself always says it compacted. A round is
   planned at most once per interval. Each member applies
   the cut as it commits; a cut only rises, and passes no member while `craft_snapshot_enabled` or
   `craft_log_compaction_enabled` is off.
