@@ -8729,10 +8729,14 @@ void CraftReplDev::drop_owner_pin(boost::uuids::uuid const& owner) {
     if (!raft_proposer_) return;
     auto const members = raft_proposer_->config_members();
     if (members.empty() || std::ranges::find(members, owner) != members.end()) return;
+    auto const committed = committed_raft_position();
     {
         std::lock_guard lk{state_mu_};
         auto const it = owner_pins_.find(owner);
         if (it == owner_pins_.end() || !it->second.committed) return;
+        // A pin an install brought from past this member's log (the donor's image reflects entries above L) may be a
+        // rejoined owner's whose addition this configuration doesn't have yet: left to the sweep.
+        if (it->second.committed->second > committed) return;
         // Its pin goes. Appended RetainOwners are ordered after the removal: each pins at its commit, for the owner
         // rejoined by then, or as an orphan the sweep releases; its W holds meanwhile.
         it->second.committed.reset();
@@ -8756,6 +8760,10 @@ std::optional< CraftOwnerPin > CraftReplDev::committed_owner_pin(boost::uuids::u
     auto const it = owner_pins_.find(owner);
     if (it == owner_pins_.end() || !it->second.committed) return std::nullopt;
     return CraftOwnerPin{.owner = owner, .w = it->second.committed->first, .entry = it->second.committed->second};
+}
+
+int64_t CraftReplDev::committed_raft_position() const {
+    return std::max(last_commit_call_lsn_.load(std::memory_order_acquire), last_applied_raft_idx());
 }
 
 craft_snapshot::snapshot_pins CraftReplDev::owner_pin_image(int64_t at_least) const {
@@ -8836,10 +8844,16 @@ void CraftReplDev::tend_own_pin() {
         // releases it, by the entry that took it; an owner the configuration takes back (its removal rolled back) pins
         // again while it still receives.
         auto const members = raft_proposer_->config_members();
+        // Only a pin whose RetainOwner this member's log has committed: the configuration then has every membership
+        // change before it. One an install brought from past its log (the donor's image reflects entries above L) may
+        // be an owner's that joined there, which this configuration doesn't list yet.
+        auto const committed = committed_raft_position();
         if (!members.empty()) {
             std::lock_guard lk{state_mu_};
             for (auto const& [owner, pin] : owner_pins_) {
-                if (!pin.committed || std::ranges::find(members, owner) != members.end()) continue;
+                if (!pin.committed || pin.committed->second > committed ||
+                    std::ranges::find(members, owner) != members.end())
+                    continue;
                 hdr.type = CraftEntryType::ReleaseOwner;
                 key = serialize_release_owner(owner, pin.committed->second);
                 LOGI("owner pin: releasing {}'s pin of {}: not a member", boost::uuids::to_string(owner),

@@ -3929,6 +3929,17 @@ TEST_F(CraftRaftEntriesTest, AnOrphanOwnerPinIsReleasedByTheSweep) {
     proposer.proposed.clear();
     dev_->tend_own_pin();
     EXPECT_TRUE(proposer.proposed.empty()) << "nothing more to release";
+
+    // A pin past what this member's log has committed (an install's donor image reflects entries above L) may be an
+    // owner's that joined there, which this configuration doesn't list yet: neither released nor dropped until then.
+    dev_->commit_owner_pin(gone, 6, 90);
+    dev_->tend_own_pin();
+    EXPECT_TRUE(proposer.proposed.empty()) << "its RetainOwner isn't committed in this member's log yet";
+    dev_->drop_owner_pin(gone);
+    EXPECT_TRUE(dev_->owner_pin(gone));
+    commit(95, retain_header(CraftEntryType::ReleaseOwner), serialize_release_owner(member, 1)); // the log moves on
+    dev_->tend_own_pin();
+    EXPECT_EQ(proposer.proposed.size(), 1u) << "committed past it: an orphan";
     dev_->set_raft_proposer(nullptr);
 }
 
@@ -6386,7 +6397,7 @@ TEST_F(CraftRaftEntriesTest, OwnerPinsTakeReleaseRollBackAndDrop) {
                                       sisl::blob{k.data(), static_cast< uint32_t >(k.size())}, ctx);
     EXPECT_FALSE(dev_->owner_pin(a)) << "never committed: holds nothing";
 
-    dev_->commit_owner_pin(b, 4, 80);
+    commit(80, retain_header(CraftEntryType::RetainOwner), serialize_retain_owner(b, 4));
     dev_->drop_owner_pin(b);
     EXPECT_TRUE(dev_->owner_pin(b)) << "the configuration unknown: left to the sweep";
     MockCraftRaftProposer proposer;

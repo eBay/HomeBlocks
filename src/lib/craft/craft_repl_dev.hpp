@@ -2634,6 +2634,9 @@ private:
     std::atomic< bool > own_pin_in_flight_{false};
     void sync_durable_owner_pins_locked();
     void note_overdue_owner_pins_locked();
+    // The last of this device's RAFT entries this member has committed (or an install covered): its configuration has
+    // every membership change before it. Takes state_mu_.
+    int64_t committed_raft_position() const;
     void save_state_detached(char const* what);
     // Drops the pins past their age or slot cap; refreshes durable_.retain_pins. Under state_mu_.
     void prune_retain_pins_locked();

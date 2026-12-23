@@ -184,7 +184,7 @@ TEST(CraftSnapshotFormat, AMetaWithItsExposureIsVersion3) {
 TEST(CraftSnapshotFormat, AMetaWithItsPinsIsVersion4) {
     auto m = sample_meta();
     m.donor = boost::uuids::string_generator()("10010203-0405-0607-0809-0a0b0c0d0e15");
-    m.pins.emplace();
+    m.pins = snapshot_pins{.pins = {}, .upto = m.raft_idx};
     auto const none = encode(m);
     object_header h;
     std::memcpy(&h, none.data(), sizeof(h));
