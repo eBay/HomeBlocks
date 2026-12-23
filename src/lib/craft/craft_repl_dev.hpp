@@ -2709,11 +2709,13 @@ private:
         int64_t cut{-1};
         std::set< craft::peer_id_t > behind;
         std::map< craft::peer_id_t, int64_t > compacted;
+        std::set< craft::peer_id_t > returned; // named behind, pinned a snapshot at or past `cut` (commit_owner_pin())
         std::chrono::steady_clock::time_point since; // committed here
         bool cut_applied{false};
     };
     std::optional< RetentionRound > retention_round_;
-    int64_t retention_cut_{-1}; // apply_retention_cut()
+    int64_t retention_cut_{-1};     // apply_retention_cut()
+    int64_t installed_through_{-1}; // the highest RAFT index a snapshot installed here covered
     // The last round whose cut applied: its CompactThrough's log index, its `through` and cut, and the members it named
     // behind that didn't say they compacted for it. Kept apart from retention_round_, which a newer round replaces
     // before it completes: such a member is known behind until it says it compacted for this round or a newer one

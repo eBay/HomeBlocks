@@ -6099,6 +6099,41 @@ TEST_F(CraftRetentionRoundTest, ATrustedIndexOverridesTheLastCompletedRound) {
     EXPECT_EQ(cut->cut, 8);
 }
 
+// A member named behind that pins a snapshot at or past the round's cut before the cut commits needs nothing below it:
+// the cut passes it, and the completed round doesn't record it behind, though its pin is released meanwhile.
+TEST_F(CraftRetentionRoundTest, AMemberPinningPastTheCutBeforeItCommitsIsntRecordedBehind) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    auto const entry = leader_round();
+    auto const pinned = commit_entry(CraftEntryType::RetainOwner, serialize_retain_owner(test_member_id(2), /*w=*/6));
+    commit_entry(CraftEntryType::ReleaseOwner, serialize_release_owner(test_member_id(2), pinned));
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    proposer_.positions = {replied_at(1, 40), replied_at(2, 40)};
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6) << "member 2 returned by a snapshot past the cut";
+    RetentionSettings::set(/*slots=*/2, /*interval_s=*/0);
+    proposer_.positions = {replied_at(1, 40), silent_at(2, 17)};
+    EXPECT_FALSE(dev_->claim_log_compaction()) << "member 2 isn't recorded behind: it may be anywhere now";
+}
+
+// The last completed round's record exempts only a member silent since the election: one that replies is back, maybe by
+// a snapshot that left no evidence. Its index unmoved, it holds the plan and is nudged.
+TEST_F(CraftRetentionRoundTest, AMemberRecordedBehindThatRepliesIsntTakenAsBehind) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    auto const entry = leader_round();
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6);
+    dev_->on_become_leader(); // member 2's 17 is from before it
+    RetentionSettings::set(/*slots=*/2, /*interval_s=*/0);
+    proposer_.positions = {replied_at(1, 40), replied_at(2, 17)};
+    EXPECT_FALSE(dev_->claim_log_compaction()) << "replying: not taken as behind";
+    EXPECT_TRUE(dev_->take_index_nudge());
+    proposer_.positions = {replied_at(1, 40), silent_at(2, 17)};
+    EXPECT_EQ(dev_->claim_log_compaction(), 22) << "silent since the election: behind still";
+}
+
 // ── a move's joiner and the reclaim (resync-plan step 1) ──
 
 // Without the cap nothing compacts the log until a move asks: then the leader compacts it through its newest Sync,
