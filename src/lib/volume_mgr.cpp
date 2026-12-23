@@ -587,6 +587,11 @@ void HomeBlocksImpl::save_craft_snapshot_receive(craft_snapshot_receive const& r
     auto* const tail = sb.raw_buf()->bytes() + sizeof(snapshot_receive_sb_t);
     std::memcpy(tail, rec.meta.data(), rec.meta.size());
     if (!pins.empty()) std::memcpy(tail + rec.meta.size(), pins.data(), pins.size());
+    // The buffer is rounded up to the meta blk alignment, and its tail is read as the pins block: zeroed, so an earlier
+    // record's pins left there aren't read back for this one (a record without pins reads as none).
+    auto const used = sizeof(snapshot_receive_sb_t) + rec.meta.size() + pins.size();
+    auto* const buf = sb.raw_buf()->bytes();
+    if (auto const size = sb.raw_buf()->size(); size > used) std::memset(buf + used, 0, size - used);
     sb.write();
 }
 

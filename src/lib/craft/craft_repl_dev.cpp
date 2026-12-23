@@ -8671,14 +8671,17 @@ void CraftReplDev::commit_owner_pin(boost::uuids::uuid const& owner, int64_t w, 
         // commit, in log order, so every member holds the same entry, which the owner's release names.
         if (pin.committed) {
             sync_durable_owner_pins_locked();
-            return;
+        } else {
+            pin.committed = std::pair{w, entry};
+            pin.since = std::chrono::steady_clock::now();
+            pin.overdue_reported = false;
+            sync_durable_owner_pins_locked();
+            LOGI("owner pin: member {} pins W={} at {}", boost::uuids::to_string(owner), w, entry);
         }
-        pin.committed = std::pair{w, entry};
-        pin.since = std::chrono::steady_clock::now();
-        pin.overdue_reported = false;
-        sync_durable_owner_pins_locked();
     }
-    LOGI("owner pin: member {} pins W={} at {}", boost::uuids::to_string(owner), w, entry);
+    // Saved now: the entry goes through no apply, so nothing else writes the image before a RAFT checkpoint may cover
+    // it, after which the log replay wouldn't apply it again (the frontier advances with a redundant one too).
+    save_state_detached("an owner pin's RetainOwner");
 }
 
 void CraftReplDev::unpin_owner(boost::uuids::uuid const& owner, int64_t entry) {
@@ -8714,7 +8717,9 @@ void CraftReplDev::release_owner(boost::uuids::uuid const& owner, int64_t entry,
         sync_durable_owner_pins_locked();
     }
     if (released) LOGI("owner pin: member {} released its pin (at {})", boost::uuids::to_string(owner), at);
-    if (recorded) save_state_detached("an owner pin's release behind the install");
+    // Saved now, as a RetainOwner is (commit_owner_pin()): behind the barrier too, where a restart's completion merges
+    // the donor's pins against it.
+    save_state_detached(recorded ? "an owner pin's release behind the install" : "an owner pin's release");
 }
 
 // Only a shortcut for the orphan sweep (tend_own_pin()), which releases a pin whose owner is outside the configuration
