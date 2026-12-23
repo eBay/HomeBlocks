@@ -1021,6 +1021,7 @@ void volume::publish_craft_metrics() {
     GAUGE_UPDATE(m, craft_missing_slots, s.missing_slots);
     GAUGE_UPDATE(m, craft_catch_up_target, s.catch_up_target);
     GAUGE_UPDATE(m, craft_catch_up_reclaimed_below, s.catch_up_reclaimed_below);
+    GAUGE_UPDATE(m, craft_owner_pins_pruned, s.owner_pins_pruned);
     GAUGE_UPDATE(m, craft_journal_floor, s.journal_floor);
     GAUGE_UPDATE(m, craft_log_compacted_through, s.log_compacted_through);
     GAUGE_UPDATE(m, craft_member_lag_raft_entries, s.member_lag_raft_entries);

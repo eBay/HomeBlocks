@@ -5435,8 +5435,7 @@ constexpr uint64_t k_durable_magic = 0x31425354'46415243ull; // "CRAFTSB1" littl
 // v8 adds hold_superseded_from: a v7 or older image decodes with it unknown (CraftDurableState::k_hold_unknown).
 // v9 adds the held blocks no record names, counted in the header and stored at the image's end; older images hold none.
 // v10 adds the joiner flag and its first target at the header's end; an older image is no joiner's.
-// v11 adds the members' own pins and the ReleaseOwners applied behind an install barrier, counted at the header's end
-// and stored at the image's end; an older image holds none.
+// v11 adds the members' own pins, counted at the header's end and stored at the image's end; an older image holds none.
 constexpr uint32_t k_durable_version = 11;
 constexpr uint32_t k_durable_version_v10 = 10;
 constexpr uint32_t k_durable_version_v9 = 9;
@@ -5490,16 +5489,10 @@ struct DurableHeaderV10 : DurableHeaderV9 {
 };
 struct DurableHeader : DurableHeaderV10 {
     uint32_t n_owner_pins;
-    uint32_t n_released;
-    int64_t owner_applied_upto;
 };
 struct OwnerPinRecord {
     uint8_t owner[16];
     int64_t w;
-    int64_t entry;
-};
-struct ReleasedOwnerRecord {
-    uint8_t owner[16];
     int64_t entry;
 };
 struct HeldRecord {
@@ -5517,8 +5510,7 @@ static_assert(sizeof(DurableHeaderV8) == sizeof(DurableHeaderV7) + sizeof(int64_
 static_assert(sizeof(DurableHeaderV9) == sizeof(DurableHeaderV8) + sizeof(uint32_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV10) == sizeof(DurableHeaderV9) + sizeof(uint8_t) + sizeof(int64_t),
               "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV10) + 2 * sizeof(uint32_t) + sizeof(int64_t),
-              "the image header is packed");
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV10) + sizeof(uint32_t), "the image header is packed");
 static_assert(sizeof(HeldRecord) == 24, "the image's held records are packed");
 struct PinRecord {
     int64_t raft_idx;
@@ -5585,14 +5577,11 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
     h.joiner = s.joiner;
     h.first_target = s.first_target;
     h.n_owner_pins = static_cast< uint32_t >(s.owner_pins.size());
-    h.n_released = static_cast< uint32_t >(s.install_released.size());
-    h.owner_applied_upto = s.owner_applied_upto;
     std::vector< uint8_t > out(sizeof(h) + s.empty_lsns.size() * sizeof(int64_t) +
                                s.logins.size() * sizeof(LoginRecord) + s.pending.size() * sizeof(PendingRecordV6) +
                                frees * sizeof(int64_t) + s.retain_pins.size() * sizeof(PinRecord) +
                                s.install_voided.size() * sizeof(int64_t) + s.held_blocks.size() * sizeof(HeldRecord) +
-                               s.owner_pins.size() * sizeof(OwnerPinRecord) +
-                               s.install_released.size() * sizeof(ReleasedOwnerRecord));
+                               s.owner_pins.size() * sizeof(OwnerPinRecord));
     std::memcpy(out.data(), &h, sizeof(h));
     size_t off = sizeof(h);
     for (int64_t lsn : s.empty_lsns) {
@@ -5644,12 +5633,6 @@ std::vector< uint8_t > encode_durable_state(CraftDurableState const& s) {
         std::memcpy(out.data() + off, &r, sizeof(r));
         off += sizeof(r);
     }
-    for (auto const& rel : s.install_released) {
-        ReleasedOwnerRecord r{.owner = {}, .entry = rel.entry};
-        std::copy(rel.owner.begin(), rel.owner.end(), r.owner);
-        std::memcpy(out.data() + off, &r, sizeof(r));
-        off += sizeof(r);
-    }
     return out;
 }
 
@@ -5671,8 +5654,6 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
     h.joiner = 0;                                               // its members all predate joining
     h.first_target = -1;
     h.n_owner_pins = 0; // no member's own pin
-    h.n_released = 0;
-    h.owner_applied_upto = -1;
     size_t hsize;
     if (h.version == k_durable_version) {
         hsize = sizeof(DurableHeader);
@@ -5801,8 +5782,6 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
                                                .chunk = static_cast< homestore::chunk_num_t >(r.chunk),
                                                .blk = static_cast< homestore::blk_num_t >(r.blk)});
     }
-    if (h.owner_applied_upto < -1) return std::nullopt;
-    s.owner_applied_upto = h.owner_applied_upto;
     if ((len - off) / sizeof(OwnerPinRecord) < h.n_owner_pins) return std::nullopt;
     for (uint32_t i = 0; i < h.n_owner_pins; ++i) {
         OwnerPinRecord r;
@@ -5813,18 +5792,6 @@ std::optional< CraftDurableState > decode_durable_state(uint8_t const* buf, size
         bool const dup = std::ranges::any_of(s.owner_pins, [&pin](auto const& e) { return e.owner == pin.owner; });
         if (dup || pin.owner.is_nil() || pin.entry < 1 || pin.w < -1) return std::nullopt; // one per member
         s.owner_pins.push_back(pin);
-    }
-    if ((len - off) / sizeof(ReleasedOwnerRecord) < h.n_released) return std::nullopt;
-    for (uint32_t i = 0; i < h.n_released; ++i) {
-        ReleasedOwnerRecord r;
-        std::memcpy(&r, buf + off, sizeof(r));
-        off += sizeof(r);
-        CraftReleasedOwner rel{.owner = {}, .entry = r.entry};
-        std::copy(std::begin(r.owner), std::end(r.owner), rel.owner.begin());
-        bool const dup =
-            std::ranges::any_of(s.install_released, [&rel](auto const& e) { return e.owner == rel.owner; });
-        if (dup || rel.owner.is_nil() || rel.entry < 1) return std::nullopt;
-        s.install_released.push_back(rel);
     }
     if (off != len) return std::nullopt;
     // A logout ends a committed session: the applied one, or a login in the history that hasn't applied yet.
@@ -6110,20 +6077,7 @@ async_result< std::vector< CraftPendingEntry > > CraftReplDev::restore_state() {
                 RetainPinState{.w = pin.w, .since = std::chrono::steady_clock::now(), .entry = pin.entry};
         owner_pins_.clear();
         for (auto const& pin : d.owner_pins)
-            owner_pins_[pin.owner] = OwnerPinState{.committed = std::pair{pin.w, pin.entry},
-                                                   .appended = {},
-                                                   .since = std::chrono::steady_clock::now(),
-                                                   .overdue_reported = false};
-        // Only an install still in progress needs the releases behind its barrier: a completed one's image may still
-        // list some (saved while its completion's own save ran), which would only refuse a rejoined member's pin later.
-        owner_applied_upto_ = d.owner_applied_upto;
-        install_released_.clear();
-        if (d.read_gate == k_install_in_progress) {
-            for (auto const& rel : d.install_released)
-                install_released_[rel.owner] = rel.entry;
-        } else {
-            durable_.install_released.clear();
-        }
+            owner_pins_[pin.owner] = OwnerPinState{.committed = std::pair{pin.w, pin.entry}, .appended = {}};
     }
     if (d.read_gate == k_install_in_progress) {
         // A snapshot install was in progress: the journal and the index are partly replaced, so the partition takes
@@ -6209,7 +6163,7 @@ void CraftReplDev::request_reclaim(bool release) {
     {
         std::lock_guard lk{state_mu_};
         prune_retain_pins_locked();
-        note_overdue_owner_pins_locked();
+        prune_owner_pins_locked();
         note_retention_cap_locked();
         if (reclaim_running_) {
             // Released again before the runner goes idle: its own release may be past already.
@@ -6357,6 +6311,7 @@ CraftReplDev::MetricsSample CraftReplDev::metrics_sample() const {
         s.missing_slots = static_cast< int64_t >(missing_lsns_.size());
         s.catch_up_target = catch_up_target_;
         s.catch_up_reclaimed_below = catch_up_reclaimed_below_;
+        s.owner_pins_pruned = owner_pins_pruned_;
         s.journal_floor = reclaimed_upto_;
         s.log_compacted_through = log_compacted_through_;
         // No leadership notice yet: no index is known to be this leadership's (as claim_log_compaction() takes it).
@@ -7989,15 +7944,7 @@ result< int64_t > CraftReplDev::begin_snapshot_install(std::chrono::milliseconds
             apply_paused_ = false;
         }
         note_install_progress(0, 0);
-        {
-            // The releases and departures recorded behind this barrier, which no completion will merge against: one
-            // kept would refuse an owner's pin a later install's donor serves (a departed owner may rejoin). Each is
-            // applied to the owner pins already. The barrier wasn't saved, so no image needs them.
-            std::lock_guard lk{state_mu_};
-            installing_.store(false);
-            install_released_.clear();
-            durable_.install_released.clear();
-        }
+        installing_.store(false);
         release_install_held_commits(); // decided on the state the barrier kept
         resume_apply_if_queued();
         release_catch_up_hold(false);
@@ -8202,8 +8149,7 @@ void CraftReplDev::release_snapshot_frees() {
 }
 
 status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p,
-                                               bool control_only,
-                                               std::optional< craft_snapshot::snapshot_pins > const& donor_pins) {
+                                               bool control_only) {
     if (!installing_.load()) return std::unexpected(make_error_condition(std::errc::operation_not_permitted));
     auto const& t = meta.tuple;
     // This member's own commit_lsn as the barrier saved it (begin_snapshot_install()), not as memory has it: a
@@ -8309,42 +8255,14 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         // committed behind the barrier, stays in the log and keeps its effects (above), so it is kept too.
         while (!sync_marks_.empty() && sync_marks_.front().raft_idx <= meta.raft_idx)
             sync_marks_.pop_front();
-        // The owner pins are the donor's, as they stood after the owner entries up to `upto` (at least L): this
-        // member's may include one whose ReleaseOwner it never applied (it was behind the log), which nothing would
-        // release again. They replace its committed pins whole, and it applies no owner entry up to `upto` again (the
-        // log replay included); an appended one there is the snapshot's. Those appended above stay: they commit or roll
-        // back as this member applies the log. None the donor served that a ReleaseOwner applied here behind the
-        // barrier released.
-        //
-        // This member installs only a snapshot past its whole log, so whatever owner entry it committed is at or below
-        // L, which the donor's pins reflect. Were it past what they reflect, its own pins are kept: adopting the
-        // donor's would lose the effect of entries this member won't apply again.
-        if (donor_pins && donor_pins->upto < owner_applied_upto_) {
-            LOGW("snapshot install: the donor's owner pins reflect the log to {}, this member's to {}: its own kept",
-                 donor_pins->upto, owner_applied_upto_);
-        } else if (donor_pins) {
-            for (auto& [_, pin] : owner_pins_) {
-                pin.committed.reset();
-                pin.appended.erase(pin.appended.begin(), pin.appended.upper_bound(donor_pins->upto));
-            }
-            auto const now = std::chrono::steady_clock::now();
-            for (auto const& d : donor_pins->pins) {
-                // Released behind the barrier (by an entry naming it or a later one): not taken.
-                if (auto const r = install_released_.find(d.owner);
-                    r != install_released_.end() && r->second >= d.entry)
-                    continue;
-                auto& pin = owner_pins_[d.owner];
-                pin.committed = std::pair{d.w, d.entry};
-                pin.since = now;
-                pin.overdue_reported = false;
-            }
-            std::erase_if(owner_pins_, [](auto const& e) { return e.second.empty(); });
-            owner_applied_upto_ = donor_pins->upto;
-        }
-        // The releases recorded behind the barrier are kept in memory until the completion is durable: one retried
-        // after its save failed merges the donor's pins again. The image drops them with this completion.
+        // This member keeps its own committed owner pins. A ReleaseOwner it missed (it was behind the log) leaves a
+        // pin that holds the journal at most up to craft_retain_max_slots (prune_owner_pins_locked()); a RetainOwner
+        // it missed leaves this member's journal unpinned for that owner, and the install drops it below L anyway. A
+        // RetainOwner appended at or below L is the snapshot's: it neither commits nor rolls back here any more.
+        for (auto& [_, pin] : owner_pins_)
+            pin.appended.erase(pin.appended.begin(), pin.appended.upper_bound(meta.raft_idx));
+        std::erase_if(owner_pins_, [](auto const& e) { return e.second.empty(); });
         sync_durable_owner_pins_locked();
-        durable_.install_released.clear();
         read_gate_ = gate;
         last_periodic_sync_lsn_ = std::min(last_periodic_sync_lsn_, last_append);
         last_checkpoint_lsn_ = commit;
@@ -8422,8 +8340,7 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
             durable_.held_blocks = std::move(held);
             durable_.install_gate_floor = floor;
             durable_.raft_term = std::max(durable_.raft_term, raft_term_.load(std::memory_order_acquire)); // only rises
-            // The owner pins and the releases behind the barrier as they are now, not the barrier's: one may have
-            // committed while this save ran, and the retry merges the donor's pins against them again.
+            // The owner pins as they are now, not the barrier's: an owner entry may have committed while this save ran.
             sync_durable_owner_pins_locked();
             install_barrier_durable_ = false;
         }
@@ -8472,18 +8389,12 @@ status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta con
         std::lock_guard lk{apply_mu_};
         apply_paused_ = false;
     }
-    note_install_progress(0, 0);
     {
-        // The completion is durable, its merge done for good: the releases recorded behind the barrier, up to its
-        // lowering (one may come during the reclaim and frees above), are applied to the merged pins already. Cleared
-        // with the lowering, under the lock release_owner() and drop_owner_pin() record them under, so none outlives
-        // it, and the next image drops them too.
         std::lock_guard lk{state_mu_};
         install_barrier_durable_ = false;
-        installing_.store(false);
-        install_released_.clear();
-        durable_.install_released.clear();
     }
+    note_install_progress(0, 0);
+    installing_.store(false);
     resume_apply_if_queued();
     release_catch_up_hold(true);
     LOGI("snapshot install complete at raft lsn {}: {} commit_lsn={} last_append_lsn={} read gate={} term={}",
@@ -8624,15 +8535,11 @@ std::vector< CraftRetainPin > CraftReplDev::retain_pins() const {
 // ── owner pins ──
 
 void CraftReplDev::sync_durable_owner_pins_locked() {
-    durable_.owner_applied_upto = owner_applied_upto_;
     durable_.owner_pins.clear();
     for (auto const& [owner, pin] : owner_pins_)
         if (pin.committed)
             durable_.owner_pins.push_back(
                 CraftOwnerPin{.owner = owner, .w = pin.committed->first, .entry = pin.committed->second});
-    durable_.install_released.clear();
-    for (auto const& [owner, entry] : install_released_)
-        durable_.install_released.push_back(CraftReleasedOwner{.owner = owner, .entry = entry});
 }
 
 // A pin's change saved now, not with the next image: the entries or membership changes that made it may be covered by a
@@ -8647,40 +8554,27 @@ void CraftReplDev::save_state_detached(char const* what) {
 
 void CraftReplDev::pin_owner(boost::uuids::uuid const& owner, int64_t w, int64_t entry) {
     std::lock_guard lk{state_mu_};
-    if (entry <= owner_applied_upto_) return; // a replay: its commit is in the pins already
-    auto const [it, added] = owner_pins_.try_emplace(owner,
-                                                     OwnerPinState{.committed = std::nullopt,
-                                                                   .appended = {},
-                                                                   .since = std::chrono::steady_clock::now(),
-                                                                   .overdue_reported = false});
-    if (it->second.committed && it->second.committed->second == entry) return;
-    it->second.appended.emplace(entry, w);
+    auto& pin = owner_pins_[owner];
+    if (pin.committed && pin.committed->second >= entry) return; // a replay: its commit is in the pin already
+    pin.appended.emplace(entry, w);
 }
 
-// Taken whatever the membership: every member decides it alike, in log order. One for an owner outside the
-// configuration (a RetainOwner its owner proposed as it was leaving, ordered after its removal) is released by the
-// orphan sweep (tend_own_pin()), and an owner still in it pins again if it lost one it needs.
+// Decided at commit, in log order, so every member holds the same entry, which the owner's release names: the latest
+// committed RetainOwner's. An owner proposes one only while it holds no pin (tend_own_pin()), so a later one replaces a
+// pin only where it was pruned (prune_owner_pins_locked()) or repeats it. One replayed below the pin (the log replay
+// after a restart starts at HomeStore's checkpoint) changes nothing.
 void CraftReplDev::commit_owner_pin(boost::uuids::uuid const& owner, int64_t w, int64_t entry) {
     {
         std::lock_guard lk{state_mu_};
-        if (entry <= owner_applied_upto_) return; // a replay below what the pins reflect
-        owner_applied_upto_ = entry;
         auto& pin = owner_pins_[owner];
         pin.appended.erase(entry);
-        // One pin per owner, the first committed RetainOwner's: a later one adds nothing while it holds. Decided at
-        // commit, in log order, so every member holds the same entry, which the owner's release names.
-        if (pin.committed) {
-            sync_durable_owner_pins_locked();
-        } else {
-            pin.committed = std::pair{w, entry};
-            pin.since = std::chrono::steady_clock::now();
-            pin.overdue_reported = false;
-            sync_durable_owner_pins_locked();
-            LOGI("owner pin: member {} pins W={} at {}", boost::uuids::to_string(owner), w, entry);
-        }
+        if (pin.committed && pin.committed->second >= entry) return;
+        pin.committed = std::pair{w, entry};
+        sync_durable_owner_pins_locked();
+        LOGI("owner pin: member {} pins W={} at {}", boost::uuids::to_string(owner), w, entry);
     }
     // Saved now: the entry goes through no apply, so nothing else writes the image before a RAFT checkpoint may cover
-    // it, after which the log replay wouldn't apply it again (the frontier advances with a redundant one too).
+    // it, after which the log replay wouldn't apply it again.
     save_state_detached("an owner pin's RetainOwner");
 }
 
@@ -8693,57 +8587,34 @@ void CraftReplDev::unpin_owner(boost::uuids::uuid const& owner, int64_t entry) {
 }
 
 void CraftReplDev::release_owner(boost::uuids::uuid const& owner, int64_t entry, int64_t at) {
-    bool recorded;
-    bool released = false;
     {
         std::lock_guard lk{state_mu_};
-        if (at <= owner_applied_upto_) return; // a replay below what the pins reflect
-        owner_applied_upto_ = at;
-        // Applied at once, behind an install barrier too: the install's completion, which takes the donor's pins as it
-        // served them before this release, must not bring this one's pin back (complete_snapshot_install()).
-        recorded = installing_.load(std::memory_order_acquire);
-        if (recorded) {
-            // By the entry it names: the donor's pin of that entry, or an earlier one, is gone; a later one isn't.
-            auto const [r, added] = install_released_.try_emplace(owner, entry);
-            if (!added) r->second = std::max(r->second, entry);
-        }
         auto const it = owner_pins_.find(owner);
         // A pin a later RetainOwner took isn't this release's: its owner releases that one in turn.
-        if (it != owner_pins_.end() && it->second.committed && it->second.committed->second <= entry) {
-            it->second.committed.reset();
-            if (it->second.empty()) owner_pins_.erase(it);
-            released = true;
-        }
+        if (it == owner_pins_.end() || !it->second.committed || it->second.committed->second > entry) return;
+        it->second.committed.reset();
+        if (it->second.empty()) owner_pins_.erase(it);
         sync_durable_owner_pins_locked();
     }
-    if (released) LOGI("owner pin: member {} released its pin (at {})", boost::uuids::to_string(owner), at);
-    // Saved now, as a RetainOwner is (commit_owner_pin()): behind the barrier too, where a restart's completion merges
-    // the donor's pins against it.
-    save_state_detached(recorded ? "an owner pin's release behind the install" : "an owner pin's release");
+    LOGI("owner pin: member {} released its pin (at {})", boost::uuids::to_string(owner), at);
+    // Saved now, as a RetainOwner is (commit_owner_pin()).
+    save_state_detached("an owner pin's release");
 }
 
-// Only a shortcut for the orphan sweep (tend_own_pin()), which releases a pin whose owner is outside the configuration
-// through the log: dropped here only while this member's configuration doesn't list the owner. A removal HomeStore's
-// recovery replays may be followed by the owner's rejoin, whose pin the restored state holds: the configuration lists
-// it then, so the pin stays. Unknown (no proposer yet, or the group going away): left to the sweep.
-//
-// An install needs no record of it: the donor served its pins at a commit past this removal (a member installs only a
-// snapshot past its whole log), with the removal applied. One the donor took again is the rejoined owner's, or an
-// orphan the sweep releases.
+// Dropped only while this member's configuration doesn't list the owner: a removal HomeStore's recovery replays may be
+// followed by the owner's rejoin, whose pin the restored state holds. Unknown (no proposer yet, or the group going
+// away): kept. A pin left behind, by this or a RetainOwner ordered after its owner's removal, holds the journal at most
+// up to craft_retain_max_slots (prune_owner_pins_locked()).
 void CraftReplDev::drop_owner_pin(boost::uuids::uuid const& owner) {
     if (!raft_proposer_) return;
     auto const members = raft_proposer_->config_members();
     if (members.empty() || std::ranges::find(members, owner) != members.end()) return;
-    auto const committed = committed_raft_position();
     {
         std::lock_guard lk{state_mu_};
         auto const it = owner_pins_.find(owner);
         if (it == owner_pins_.end() || !it->second.committed) return;
-        // A pin an install brought from past this member's log (the donor's image reflects entries above L) may be a
-        // rejoined owner's whose addition this configuration doesn't have yet: left to the sweep.
-        if (it->second.committed->second > committed) return;
-        // Its pin goes. Appended RetainOwners are ordered after the removal: each pins at its commit, for the owner
-        // rejoined by then, or as an orphan the sweep releases; its W holds meanwhile.
+        // Its pin goes. Appended RetainOwners are ordered after the removal: each pins at its commit; its W holds
+        // meanwhile.
         it->second.committed.reset();
         if (it->second.empty()) owner_pins_.erase(it);
         sync_durable_owner_pins_locked();
@@ -8767,19 +8638,6 @@ std::optional< CraftOwnerPin > CraftReplDev::committed_owner_pin(boost::uuids::u
     return CraftOwnerPin{.owner = owner, .w = it->second.committed->first, .entry = it->second.committed->second};
 }
 
-int64_t CraftReplDev::committed_raft_position() const {
-    return std::max(last_commit_call_lsn_.load(std::memory_order_acquire), last_applied_raft_idx());
-}
-
-craft_snapshot::snapshot_pins CraftReplDev::owner_pin_image(int64_t at_least) const {
-    std::lock_guard lk{state_mu_};
-    craft_snapshot::snapshot_pins image{.pins = {}, .upto = std::max(owner_applied_upto_, at_least)};
-    for (auto const& [owner, pin] : owner_pins_)
-        if (pin.committed)
-            image.pins.push_back({.owner = owner, .w = pin.committed->first, .entry = pin.committed->second});
-    return image;
-}
-
 std::optional< CraftOwnerPin > CraftReplDev::owner_pin(boost::uuids::uuid const& owner) const {
     std::lock_guard lk{state_mu_};
     auto const it = owner_pins_.find(owner);
@@ -8789,24 +8647,36 @@ std::optional< CraftOwnerPin > CraftReplDev::owner_pin(boost::uuids::uuid const&
     return CraftOwnerPin{.owner = owner, .w = v->first, .entry = v->second};
 }
 
-void CraftReplDev::note_overdue_owner_pins_locked() {
-    auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
+// As a transfer's pin past its slot cap (prune_retain_pins_locked()), but never for its age: a receiver that catches up
+// slowly keeps its pin while it costs no more journal than the cap. Past it, the journal wins: the owner may then lack
+// slots this member reclaims (catch-up reports them, craft_catch_up_reclaimed_below), which only a snapshot or a
+// partition move brings back. Saved with the next image, as a transfer pin's drop is: a restart that brings it back
+// drops it again.
+void CraftReplDev::prune_owner_pins_locked() {
     auto const max_slots = static_cast< int64_t >(HB_DYNAMIC_CONFIG(craft_retain_max_slots));
-    auto const now = std::chrono::steady_clock::now();
-    for (auto& [owner, pin] : owner_pins_) {
-        if (pin.overdue_reported || !pin.committed) continue;
-        char const* why = nullptr;
-        if (timeout.count() > 0 && now - pin.since > timeout) {
-            why = "it is older than craft_retain_timeout_s";
-        } else if (max_slots > 0 && state_.last_append_lsn - pin.committed->first > max_slots) {
-            why = "it holds more than craft_retain_max_slots journal slots";
+    if (max_slots <= 0 || owner_pins_.empty()) return;
+    bool changed = false;
+    for (auto it = owner_pins_.begin(); it != owner_pins_.end();) {
+        auto& pin = it->second;
+        if (!pin.committed || state_.last_append_lsn - pin.committed->first <= max_slots) {
+            ++it;
+            continue;
         }
-        if (!why) continue;
-        pin.overdue_reported = true;
-        LOGW("owner pin: member {}'s pin W={} is overdue ({}): kept, since that member still needs the slots above it; "
-             "a member stuck behind it needs a partition move",
-             boost::uuids::to_string(owner), pin.committed->first, why);
+        LOGE(
+            "owner pin: dropped member {}'s pin W={}: it holds more than craft_retain_max_slots={} journal slots; that "
+            "member may now miss slots this one reclaims, and need a snapshot or a partition move",
+            boost::uuids::to_string(it->first), pin.committed->first, max_slots);
+        owner_pins_pruned_at_[it->first] = pin.committed->first;
+        ++owner_pins_pruned_;
+        pin.committed.reset();
+        changed = true;
+        if (pin.empty()) {
+            it = owner_pins_.erase(it);
+        } else {
+            ++it;
+        }
     }
+    if (changed) sync_durable_owner_pins_locked();
 }
 
 bool CraftReplDev::snapshot_receiving() {
@@ -8834,37 +8704,16 @@ void CraftReplDev::tend_own_pin() {
         bool const receiving = snapshot_receiving_locked();
         auto const it = owner_pins_.find(me);
         bool const any = it != owner_pins_.end() && !it->second.empty();
-        if (receiving && !any) {
+        // Not again at a W this member's own pin was pruned at: a member stuck there would only pin and lose it again.
+        auto const pruned = owner_pins_pruned_at_.find(me);
+        bool const progressed = pruned == owner_pins_pruned_at_.end() || state_.commit_lsn > pruned->second;
+        if (receiving && !any && progressed) {
             key = serialize_retain_owner(me, state_.commit_lsn); // everything above what it holds
         } else if (!receiving && any && it->second.committed) {
             // Released by the entry that took it, once committed: one still only appended commits first (then this
             // runs again), or rolls back.
             hdr.type = CraftEntryType::ReleaseOwner;
             key = serialize_release_owner(me, it->second.committed->second);
-        }
-    }
-    if (key.empty()) {
-        // An orphan: a committed pin whose owner isn't in the configuration this member's log has, which it can no
-        // longer release (a RetainOwner ordered after its owner's removal, or one an install brought back). Any member
-        // releases it, by the entry that took it; an owner the configuration takes back (its removal rolled back) pins
-        // again while it still receives.
-        auto const members = raft_proposer_->config_members();
-        // Only a pin whose RetainOwner this member's log has committed: the configuration then has every membership
-        // change before it. One an install brought from past its log (the donor's image reflects entries above L) may
-        // be an owner's that joined there, which this configuration doesn't list yet.
-        auto const committed = committed_raft_position();
-        if (!members.empty()) {
-            std::lock_guard lk{state_mu_};
-            for (auto const& [owner, pin] : owner_pins_) {
-                if (!pin.committed || pin.committed->second > committed ||
-                    std::ranges::find(members, owner) != members.end())
-                    continue;
-                hdr.type = CraftEntryType::ReleaseOwner;
-                key = serialize_release_owner(owner, pin.committed->second);
-                LOGI("owner pin: releasing {}'s pin of {}: not a member", boost::uuids::to_string(owner),
-                     pin.committed->second);
-                break;
-            }
         }
     }
     if (key.empty()) {

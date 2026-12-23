@@ -86,25 +86,6 @@ struct control_tuple {
 // two leaders can hold different tuples at the same L.
 uint32_t tuple_digest(control_tuple const& t);
 
-// A member's own pin the donor holds (CraftReplDev's owner pins), as served with the meta.
-struct snapshot_pin {
-    boost::uuids::uuid owner{};
-    int64_t w{-1};
-    int64_t entry{-1}; // the RetainOwner's log index: at or below `upto` (snapshot_pins)
-
-    bool operator==(snapshot_pin const&) const = default;
-};
-
-// The donor's owner pins as they stood when it served the meta: every committed one, and the last log index whose owner
-// entries (RetainOwner, ReleaseOwner) they reflect, at or above L. A receiver adopts them and applies no owner entry at
-// or below `upto` again (CraftReplDev::complete_snapshot_install()): the state is the donor's after those entries.
-struct snapshot_pins {
-    std::vector< snapshot_pin > pins{};
-    int64_t upto{-1};
-
-    bool operator==(snapshot_pins const&) const = default;
-};
-
 // Object 0 | 0.
 struct snapshot_meta {
     int64_t raft_idx{-1}; // L
@@ -127,11 +108,6 @@ struct snapshot_meta {
     // exposure entries the snapshot covers (a joiner, or one behind the compaction) gets its auth and publishes its
     // endpoint. Like the donor, never in a record. Empty in a version-1 or version-2 object.
     std::vector< uint8_t > exposure{};
-    // The donor's owner pins as it serves the meta (nullopt in a version 1 to 3 object), with the owner entries they
-    // reflect: the receiver replaces its own with them at install (CraftReplDev::complete_snapshot_install()), one that
-    // missed a release would otherwise hold its journal for good, since no timer drops an owner pin. Like the donor,
-    // never in a record.
-    std::optional< snapshot_pins > pins{};
 
     bool operator==(snapshot_meta const&) const = default;
 };
@@ -177,9 +153,6 @@ inline constexpr uint16_t k_version_meta_donor = 2;
 // A meta with a donor and an exposure (6.0.59 and later), on the wire only, as version 2. A receiver on an older
 // version asks for it again.
 inline constexpr uint16_t k_version_meta_exposure = 3;
-// A meta with a donor, its exposure (possibly empty) and its owner pins (6.0.65 and later), on the wire only, as
-// version 2. Every served meta is this version. A receiver on an older version asks for it again.
-inline constexpr uint16_t k_version_meta_pins = 4;
 
 enum class msg_type : uint8_t { meta = 1, region_batch = 2, trailer = 3 };
 

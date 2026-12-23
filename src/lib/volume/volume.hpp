@@ -129,6 +129,9 @@ public:
         REGISTER_GAUGE(craft_catch_up_reclaimed_below,
                        "CRAFT: in this member's current catch-up, a responder had reclaimed the dLSNs below this: a "
                        "snapshot brings them, not a fetch (-1: none)");
+        REGISTER_GAUGE(craft_owner_pins_pruned,
+                       "CRAFT: members' own journal pins this member dropped past craft_retain_max_slots since it "
+                       "started: each such member may need a snapshot or a partition move");
         REGISTER_GAUGE(craft_journal_floor, "CRAFT: this member's journal holds nothing at or below this dLSN");
         REGISTER_GAUGE(craft_log_compacted_through,
                        "CRAFT: the RAFT index this member, leading, compacted the log through (-1: none)");

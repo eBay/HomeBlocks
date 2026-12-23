@@ -231,8 +231,9 @@ struct ReleaseRetainPayload {
     int64_t raft_idx;
     uint32_t digest;
 };
-// A member's own pin: nothing above W is reclaimed on any member until its owner releases it or leaves the group. The
-// owner is a member id's raw bytes, as CreateVolumeHeader holds its members.
+// A member's own pin: nothing above W is reclaimed on any member until its owner releases it or leaves the group, or
+// the pin holds more than craft_retain_max_slots journal slots there. The owner is a member id's raw bytes, as
+// CreateVolumeHeader holds its members.
 struct RetainOwnerPayload {
     static constexpr uint8_t VERSION{1};
     uint8_t version;

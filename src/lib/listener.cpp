@@ -246,8 +246,7 @@ void CraftGroupListener::on_complete_replace_member(std::string const& task_id,
                                                     homestore::trace_id_t) {
     log_member_change(group_id_, "replace member completed", task_id, member_out, member_in);
     hb_->drop_craft_endpoint(group_id_, member_out.id);
-    // A member's own pin goes with it where the configuration no longer lists it, else through the orphan sweep
-    // (CraftReplDev::drop_owner_pin()).
+    // A member's own pin goes with it where the configuration no longer lists it (CraftReplDev::drop_owner_pin()).
     if (auto const vol = hb_->get_volume(group_id_)) (*vol)->drop_craft_owner(member_out.id);
 }
 
@@ -532,9 +531,6 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         auto const digest = meta.digest;
         meta.donor = hb_->our_uuid(); // this member serves it, whoever took it
         meta.exposure = hb_->craft_exposure_image(group_id_);
-        // Its committed owner pins and the owner entries they reflect, which the receiver takes in place of its own
-        // (snapshot_meta::pins).
-        meta.pins = dev->owner_pin_image(lsn);
         t = new snapshot_transfer{
             lsn, digest, round, std::move(source),
             craft_snapshot::snapshot_reader{std::move(meta), src, batch_bytes, k_craft_crc16_seed}};
@@ -868,9 +864,9 @@ void CraftGroupListener::run_pin_round(HomeBlocksImpl* hb_, homestore::group_id_
     // holds one; or at the pin's timeout. A move's joiner reports itself receiving until it reaches the client's swap
     // point: the client's all_committed_lsn counts only the members it writes to until then, so without a pin the
     // other members reclaim slots the joiner's catch-up hasn't fetched yet, and those come back only with a snapshot
-    // (C2). Its own pin holds them from then on, past this round, a leader change and any timer: so this round's pin
-    // only bridges the transfer to it. A receiver that left the group needs nothing more. A member that stops leading
-    // leaves the round: every member's transfer pin expires on its own.
+    // (C2). Its own pin holds them from then on, past this round, a leader change and any timer (up to
+    // craft_retain_max_slots): so this round's pin only bridges the transfer to it. A receiver that left the group
+    // needs nothing more. A member that stops leading leaves the round: every member's transfer pin expires on its own.
     auto const timeout = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_retain_timeout_s)};
     auto const until = std::chrono::steady_clock::now() + timeout;
     bool held_logged = false;
@@ -1034,14 +1030,13 @@ bool CraftGroupListener::load_receive_state() {
     if (!rec) { return false; }
     auto obj = craft_snapshot::decode(rec->meta.data(), rec->meta.size());
     if (!obj || !std::holds_alternative< craft_snapshot::snapshot_meta >(*obj)) { return false; }
-    recv_ = receive_state{
-        .hdr = rec->hdr, .meta = std::get< craft_snapshot::snapshot_meta >(std::move(*obj)), .pins = rec->pins};
+    recv_ = receive_state{.hdr = rec->hdr, .meta = std::get< craft_snapshot::snapshot_meta >(std::move(*obj))};
     return true;
 }
 
 void CraftGroupListener::save_receive_state() {
-    hb_->save_craft_snapshot_receive(HomeBlocksImpl::craft_snapshot_receive{
-        .hdr = recv_->hdr, .meta = craft_snapshot::encode(recv_->meta), .pins = recv_->pins});
+    hb_->save_craft_snapshot_receive(
+        HomeBlocksImpl::craft_snapshot_receive{.hdr = recv_->hdr, .meta = craft_snapshot::encode(recv_->meta)});
 }
 
 void CraftGroupListener::note_install_progress(CraftReplDev& dev) const {
@@ -1168,9 +1163,6 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         }
         // Kept out of the receive record, as the donor is below: a resume compares the rest of the meta.
         meta.exposure = {};
-        // So are the donor's pins: kept with the receive state, after the meta in the record (so a restart's completion
-        // takes them too), and stamped again on every serve, a resume's included.
-        auto const served_pins = std::exchange(meta.pins, std::nullopt);
         // The member serving it, as it stamped the meta. A donor on an older version stamps none: then the leader, if
         // nuraft knows it, which a member behind the log learns only from an append it accepted.
         boost::uuids::uuid donor = meta.donor;
@@ -1201,7 +1193,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
             intent.raft_idx = lsn;
             intent.donor = donor;
             intent.next_region = craft_snapshot::snapshot_receive_sb_t::k_volume_pending;
-            recv_ = receive_state{.hdr = intent, .meta = meta, .pins = served_pins};
+            recv_ = receive_state{.hdr = intent, .meta = meta};
             save_receive_state();
             if (auto r = hb_->create_craft_volume_from_snapshot(std::move(*def)); !r) {
                 LOGE("group={}: creating the volume for the snapshot failed: {}", group, r.error().message());
@@ -1228,8 +1220,6 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
                 : recv_->hdr.next_region <= regions   ? id_of(recv_->hdr.next_region, 1)
                                                       : id_of(regions + 1, 0);
             recv_->next_batch = 1;
-            recv_->pins = served_pins;
-            save_receive_state();
             note_install_progress(*dev);
             LOGI("group={}: resuming the snapshot at raft lsn {} from region {}", group, lsn, recv_->hdr.next_region);
             return;
@@ -1260,7 +1250,7 @@ void CraftGroupListener::write_snapshot_obj(std::shared_ptr< homestore::snapshot
         hdr.p = *p;
         // Never roll back data this member certified (requirement 4): below its commit_lsn, control only.
         hdr.control_only = meta.tuple.data_watermark < dev->commit_lsn() ? 1 : 0;
-        recv_ = receive_state{.hdr = hdr, .meta = meta, .pins = served_pins};
+        recv_ = receive_state{.hdr = hdr, .meta = meta};
         save_receive_state();
         note_install_progress(*dev);
         snp_obj->offset = hdr.control_only ? craft_snapshot::LAST_OBJ_ID : regions > 0 ? id_of(1, 1) : id_of(1, 0);
@@ -1364,8 +1354,8 @@ bool CraftGroupListener::complete_receive(int64_t lsn) {
     if (!received_all(lsn)) return false;
     auto const dev = craft_device();
     if (!dev) return false;
-    if (auto r = dev->complete_snapshot_install(recv_->meta, recv_->hdr.w_hi, recv_->hdr.p,
-                                                recv_->hdr.control_only != 0, recv_->pins);
+    if (auto r =
+            dev->complete_snapshot_install(recv_->meta, recv_->hdr.w_hi, recv_->hdr.p, recv_->hdr.control_only != 0);
         !r) {
         LOGE("group={}: completing the snapshot install at raft lsn {} failed: {}", boost::uuids::to_string(group_id_),
              lsn, r.error().message());

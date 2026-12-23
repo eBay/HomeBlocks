@@ -103,8 +103,9 @@ table HomeBlksSettings{
     // RetainFrom (resync.md 4.8): a pin a snapshot transfer holds on every member's journal is dropped by the member
     // once older than this many seconds, or once it keeps more than this many journal slots, so journal space is never
     // traded for a transfer (that transfer may then fail and start over). It only bridges the transfer: a receiver that
-    // still needs slots past it pins them itself (RetainOwner), and that pin is never dropped on a timer, only reported
-    // past these limits; it goes when its owner releases it or leaves the group. 0 = no limit.
+    // still needs slots past it pins them itself (RetainOwner): that pin is never dropped for its age, only once it keeps
+    // more than craft_retain_max_slots journal slots (that member may then need a snapshot or a partition move), or
+    // when its owner releases it or leaves the group. 0 = no limit.
     craft_retain_timeout_s: uint32 = 3600;
     craft_retain_max_slots: uint64 = 10000000;
     // The journal retention cap (resync.md 4.8): a member keeps at most this many journal slots below its tail. The

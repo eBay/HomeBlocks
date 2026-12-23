@@ -644,6 +644,7 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
 | `craft_missing_slots` | dLSNs between the two that this member lacks |
 | `craft_catch_up_target` | The highest Sync watermark catch-up works to |
 | `craft_catch_up_reclaimed_below` | A responder in the current catch-up had reclaimed the dLSNs below this: they need a snapshot, not a fetch (-1: none). The interim signal for a member current on RAFT but behind the reclaimed journal (C2) |
+| `craft_owner_pins_pruned` | Members' own journal pins (RetainOwner) this member dropped because each held more than `craft_retain_max_slots` slots, since the process started. Each such member may lack reclaimed slots and need a snapshot or a partition move |
 | `craft_journal_floor` | The journal holds nothing at or below this dLSN |
 | `craft_log_compacted_through` | The RAFT index this member, leading, last compacted the log through, since the process started (-1: none) |
 | `craft_member_lag_raft_entries` | On a leader ready for traffic, the RAFT entries the member furthest behind lacks; 0 elsewhere |

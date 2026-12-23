@@ -2750,7 +2750,7 @@ TEST_F(CraftVolumeMultiTest, AJoinerAfterTheReclaimGetsASnapshot) {
 // to, so without the pin the donors reclaim slots the joiner hasn't fetched, and a joiner whose catch-up lags past a
 // checkpoint is left holding Syncs that name slots no journal has. The joiner reports itself receiving until it
 // reaches the client's swap point (RsCommitLsnReply::snapshot_receiving), and pins the slots it lacks itself
-// (RetainOwner) until then: past the retain limits, which only drop the transfer's pin, and across a leader change.
+// (RetainOwner) until then: past the retain timeout, which only drops the transfer's pin, and across a leader change.
 TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn) {
     if (num_members() != 4) { GTEST_SKIP() << "needs a fourth member, as CraftVolumeMultiReplaceTest runs it"; }
     // On, on every member, and back as they were on every way out. Batches of 1 MiB in regions of 2 MiB, as above.
@@ -2780,10 +2780,11 @@ TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn)
         s.craft_snapshot_region_mb = 2;
         s.craft_log_compaction_enabled = true;
         s.craft_log_compaction_interval_s = 1;
-        // Far below what the joiner's hold takes (each check waits 6 s, and the donors write 300 slots past W): the
-        // transfer's pin may expire, and the joiner's own pin must hold what it lacks all the same (C2).
+        // Far below what the joiner's hold takes (each check waits 6 s): the transfer's pin expires, and the joiner's
+        // own pin, which has no age limit, must hold what it lacks all the same (C2). The slot cap stays well above the
+        // 300 slots the donors write past W, which only it bounds.
         s.craft_retain_timeout_s = 2;
-        s.craft_retain_max_slots = 50;
+        s.craft_retain_max_slots = 100000;
     });
     auto handler = std::make_shared< test_common::FakeExposureHandler >();
     hb()->set_craft_handler(handler);
