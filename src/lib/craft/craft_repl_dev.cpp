@@ -6490,6 +6490,9 @@ std::optional< int64_t > CraftReplDev::claim_retention_plan(CraftRaftProposer& p
     if (retention_round_ && !retention_round_->cut_applied &&
         now - retention_round_->since < std::max< std::chrono::seconds >(interval * 4, std::chrono::seconds{1}))
         return std::nullopt; // under way
+    // A round at most every interval: with this log compacted for it already, nothing else spaces them.
+    if (retention_round_ && interval > std::chrono::seconds::zero() && now - retention_round_->since < interval)
+        return std::nullopt;
     if (retention_plan_ && retention_plan_->gen == leadership_gen_ &&
         retention_plan_->cut > std::max(state_.all_committed_lsn, retention_cut_)) {
         // Planned: once compacted for, tend_retention() proposes it.
@@ -6577,8 +6580,9 @@ void CraftReplDev::tend_retention() {
         } else if (leading && lead_known && r && !r->cut_applied && !members.empty()) {
             // Complete once every member said it compacted, but the ones still behind. One named behind that is past
             // `through` now got there by a snapshot, or from a log not compacted yet: it says it compacted too. Still
-            // behind only on evidence: an index this leadership trusts below `through`, or the last completed round's
-            // (a leader elected mid-round may have sent it the Syncs). Never this member: it leads, so it holds them.
+            // behind only on evidence: an index this leadership trusts below `through`, or, with none trusted, the
+            // last completed round's (a leader elected mid-round may have sent it the Syncs). A trusted index at or
+            // past `through` overrides that. Never this member: it leads, so it holds them.
             auto cut = r->cut;
             bool complete = true;
             for (auto const& m : members) {
@@ -6588,10 +6592,9 @@ void CraftReplDev::tend_retention() {
                     continue;
                 }
                 auto const p = std::ranges::find(positions, m, &CraftRaftProposer::PeerLogPosition::id);
-                bool const seen_behind =
-                    p != positions.end() && peer_index_current_locked(*p, led_for) && p->idx < r->through;
-                bool const still_behind =
-                    m != me && r->behind.contains(m) && (seen_behind || was_behind_locked(m, r->through));
+                bool const trusted = p != positions.end() && peer_index_current_locked(*p, led_for);
+                bool const still_behind = m != me && r->behind.contains(m) &&
+                    (trusted ? p->idx < r->through : was_behind_locked(m, r->through));
                 if (!still_behind) {
                     complete = false;
                     break;
@@ -6649,21 +6652,37 @@ void CraftReplDev::begin_retention_round(int64_t entry, CompactThroughEntry cons
 
 void CraftReplDev::note_log_compacted(LogCompactedEntry const& ack) {
     std::lock_guard lk{state_mu_};
+    // Past the completed round by a snapshot: no longer known behind. So too once it compacted for a newer round
+    // through as far, that one complete or not.
+    if (completed_behind_ &&
+        (ack.round == completed_behind_->entry ||
+         (retention_round_ && retention_round_->entry == ack.round &&
+          retention_round_->through >= completed_behind_->through)))
+        completed_behind_->members.erase(ack.member);
     if (!retention_round_ || retention_round_->entry != ack.round) return; // an earlier round's
     auto const [it, added] = retention_round_->compacted.try_emplace(ack.member, ack.commit_lsn);
     if (!added) it->second = std::max(it->second, ack.commit_lsn);
-    // Past it by a snapshot: no longer known behind.
-    if (retention_round_->cut_applied && completed_behind_) completed_behind_->members.erase(ack.member);
 }
 
 void CraftReplDev::apply_retention_cut(int64_t round, int64_t cut) {
+    // Into HomeStore: outside the lock.
+    std::optional< craft::peer_id_t > me;
+    if (raft_proposer_) me = raft_proposer_->my_id();
     {
         std::lock_guard lk{state_mu_};
         if (retention_round_ && retention_round_->entry == round && !retention_round_->cut_applied) {
             retention_round_->cut_applied = true;
-            CompletedBehind done{.through = retention_round_->through, .members = {}};
+            CompletedBehind done{
+                .entry = retention_round_->entry, .through = retention_round_->through, .cut = cut, .members = {}};
             for (auto const& m : retention_round_->behind)
                 if (!retention_round_->compacted.contains(m)) done.members.insert(m);
+            // The leader took this member as behind, yet it commits the cut: from a log compacted past it, or a reply
+            // the leader read late (its index trails the member's own). In the latter the other logs may not hold the
+            // slots it lacks above its commit_lsn, and no snapshot comes: a partition move rebuilds it.
+            if (me && done.members.contains(*me))
+                LOGE("retention round at {} complete, naming this member behind its RAFT index {}: past it now "
+                     "(commit_lsn {}), it may lack slots the others reclaim; if reads fail, move this partition",
+                     round, retention_round_->through, state_.commit_lsn);
             completed_behind_ = std::move(done);
         }
         if (cut <= retention_cut_) return;
@@ -8791,6 +8810,11 @@ void CraftReplDev::pin_owner(boost::uuids::uuid const& owner, int64_t w, int64_t
 void CraftReplDev::commit_owner_pin(boost::uuids::uuid const& owner, int64_t w, int64_t entry) {
     {
         std::lock_guard lk{state_mu_};
+        // Its pin is at a snapshot's W, at or past a completed round's cut: a snapshot brought it past that round. In
+        // log order, so every member clears it alike.
+        if (completed_behind_ && w >= completed_behind_->cut && completed_behind_->members.erase(owner))
+            LOGI("retention: member {} pinned W={} past the last completed round's cut {}: no longer known behind",
+                 boost::uuids::to_string(owner), w, completed_behind_->cut);
         auto& pin = owner_pins_[owner];
         pin.appended.erase(entry);
         if (pin.committed && pin.committed->second >= entry) return;

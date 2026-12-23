@@ -2714,11 +2714,14 @@ private:
     };
     std::optional< RetentionRound > retention_round_;
     int64_t retention_cut_{-1}; // apply_retention_cut()
-    // The last round whose cut applied: its `through`, and the members it named behind that didn't say they compacted
-    // for it. Kept apart from retention_round_, which a newer round replaces before it completes: such a member is
-    // known behind until it replies (behind_members_locked()).
+    // The last round whose cut applied: its CompactThrough's log index, its `through` and cut, and the members it named
+    // behind that didn't say they compacted for it. Kept apart from retention_round_, which a newer round replaces
+    // before it completes: such a member is known behind until it says it compacted for this round or a newer one
+    // through as far, or pins a snapshot at or past the cut (commit_owner_pin()).
     struct CompletedBehind {
+        int64_t entry{-1};
         int64_t through{-1};
+        int64_t cut{-1};
         std::set< craft::peer_id_t > members;
     };
     std::optional< CompletedBehind > completed_behind_;

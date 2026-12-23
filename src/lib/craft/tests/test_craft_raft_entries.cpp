@@ -5555,12 +5555,17 @@ TEST(CraftRetentionEntries, KeysRoundTripAndRejectOtherFormats) {
 }
 
 // Past the cap, a silent member's stale commit_lsn holds the reclaim until a round's cut lets it go. The cut lets it go
-// no further than the cap and the newest Sync, and a lower one changes nothing.
+// no further than itself, the cap and the newest Sync, and a lower one changes nothing.
 TEST_F(CraftRetentionRoundTest, TheCapPassesNoMemberWithoutACut) {
     RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
     capped();
     EXPECT_EQ(dev_->reclaimed_upto(), 1) << "no cut: the silent member's commit_lsn holds the floor";
     EXPECT_EQ(dev_->retention_cut(), -1);
+
+    commit_entry(CraftEntryType::RetentionCut, serialize_retention_cut(/*round=*/24, /*cut=*/5));
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    EXPECT_EQ(dev_->retention_cut(), 5);
+    EXPECT_EQ(dev_->reclaimed_upto(), 5) << "the cut, below the cap's 6";
 
     commit_entry(CraftEntryType::RetentionCut, serialize_retention_cut(/*round=*/25, /*cut=*/9));
     ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
@@ -5963,6 +5968,135 @@ TEST_F(CraftRetentionRoundTest, AnUnmovedIndexHoldingThePlanIsNudged) {
     proposer_.positions = {replied_at(1, 23), replied_at(2, 17)};
     EXPECT_FALSE(dev_->claim_log_compaction());
     EXPECT_TRUE(dev_->take_index_nudge());
+}
+
+// Past a cut, the reclaim still stops at this member's own durable commit, a snapshot receiver's W, the newest Sync and
+// the cap, whichever is lowest.
+TEST_F(CraftRetentionRoundTest, ACutStopsAtTheDurableFrontierAPinAndTheNewestSync) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/5, /*client_token=*/0).has_value());
+    ASSERT_EQ(dev_->durable_state().durable_commit_lsn, 5);
+    note_sync_mark(/*watermark=*/8, /*raft_idx=*/20);
+    RetentionSettings const settings{/*slots=*/1, /*interval_s=*/0};
+    commit_entry(CraftEntryType::RetentionCut, serialize_retention_cut(/*round=*/25, /*cut=*/100));
+    ASSERT_EQ(dev_->retention_cut(), 100);
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 5) << "never past this member's own durable commit";
+
+    dev_->pin_retain(100 /* L */, 7 /* digest */, 7 /* W */);
+    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/10, /*client_token=*/0).has_value());
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 7) << "nor past a snapshot receiver's W";
+    dev_->unpin_retain(100, 7);
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 8) << "nor past the newest Sync";
+    note_sync_mark(/*watermark=*/10, /*raft_idx=*/21);
+    ASSERT_TRUE(keep_alive_with(*dev_, 0).has_value());
+    EXPECT_EQ(dev_->reclaimed_upto(), 9) << "nor past the cap: one slot kept below the tail at 10";
+}
+
+// A follower's compaction for a round counts as running while claimed, and as having run once done, a snapshot taken
+// or not; dropped, it didn't run. It says it compacted only once a snapshot was taken.
+TEST_F(CraftRetentionRoundTest, AFollowersRoundCompactionCountsAsRunWhileClaimed) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    proposer_.leader = false;
+    commit_entry(CraftEntryType::CompactThrough, serialize_compact_through(21, 6, {test_member_id(2)}));
+    EXPECT_EQ(dev_->claim_log_compaction(), 21);
+    EXPECT_TRUE(dev_->log_compacted_past(20));
+    EXPECT_FALSE(dev_->log_compacted_past(21));
+    dev_->drop_log_compaction();
+    EXPECT_FALSE(dev_->log_compacted_past(20)) << "dropped: it didn't run";
+    EXPECT_EQ(dev_->claim_log_compaction(), 21);
+    dev_->log_compaction_done(21, /*done=*/false);
+    EXPECT_TRUE(dev_->log_compacted_past(20)) << "ran, no snapshot taken";
+    dev_->tend_retention();
+    EXPECT_TRUE(proposer_.proposed.empty()) << "not compacted: says nothing";
+    EXPECT_EQ(dev_->claim_log_compaction(), 21);
+    dev_->log_compaction_done(21, /*done=*/true);
+    dev_->tend_retention();
+    ASSERT_EQ(proposer_.proposed.size(), 1u);
+    EXPECT_TRUE(proposed_ack(0));
+}
+
+// With this log compacted for the next round already, nothing but the interval spaces the rounds: a round is planned
+// at most once per interval.
+TEST_F(CraftRetentionRoundTest, ARoundIsPlannedAtMostOncePerInterval) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/1};
+    capped();
+    auto const entry = leader_round();
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6);
+    auto const t0 = std::chrono::steady_clock::now();
+    dev_->log_compaction_done(22, /*done=*/true, t0 - std::chrono::seconds{10}); // compacted past the next round's
+    RetentionSettings::set(/*slots=*/2, /*interval_s=*/1);
+    proposer_.positions = {replied_at(1, 40), silent_at(2, 17)};
+    auto const n = proposer_.proposed.size();
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::milliseconds{500}));
+    dev_->tend_retention();
+    EXPECT_EQ(proposer_.proposed.size(), n) << "within an interval of the last round";
+    EXPECT_FALSE(dev_->claim_log_compaction(t0 + std::chrono::seconds{2})) << "planned, compacted for already";
+    dev_->tend_retention();
+    ASSERT_EQ(proposer_.proposed.size(), n + 1);
+    auto const round = proposed_round(n);
+    ASSERT_TRUE(round);
+    EXPECT_EQ(round->through, 22);
+    EXPECT_EQ(round->behind, std::vector< craft::peer_id_t >{test_member_id(2)});
+}
+
+// A member a completed round named behind that pins a snapshot at or past the round's cut got past it by that snapshot:
+// it is no longer known behind, and a plan made before isn't proposed.
+TEST_F(CraftRetentionRoundTest, AMemberPinningASnapshotPastACompletedCutIsntKnownBehind) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    auto const entry = leader_round();
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6);
+    commit_entry(CraftEntryType::RetainOwner, serialize_retain_owner(test_member_id(2), /*w=*/5));
+    RetentionSettings::set(/*slots=*/2, /*interval_s=*/0);
+    proposer_.positions = {replied_at(1, 40), silent_at(2, 17)};
+    EXPECT_EQ(dev_->claim_log_compaction(), 22) << "a pin below the cut: still known behind";
+    dev_->log_compaction_done(22, /*done=*/true);
+    commit_entry(CraftEntryType::RetainOwner, serialize_retain_owner(test_member_id(2), /*w=*/6));
+    auto const n = proposer_.proposed.size();
+    dev_->tend_retention();
+    EXPECT_EQ(proposer_.proposed.size(), n) << "member 2 may be anywhere now";
+}
+
+// A trusted index past `through` overrides the last completed round's: a member it named behind that is past the newer
+// round's `through` now holds that round's cut until it says it compacted. Untrusted, the completed round's stands.
+TEST_F(CraftRetentionRoundTest, ATrustedIndexOverridesTheLastCompletedRound) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    auto const entry = leader_round();
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6);
+    auto const newer =
+        commit_entry(CraftEntryType::CompactThrough, serialize_compact_through(22, 8, {test_member_id(2)}));
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), newer, 10));
+    EXPECT_EQ(dev_->claim_log_compaction(), 22);
+    dev_->log_compaction_done(22, /*done=*/true);
+    auto const n = proposer_.proposed.size();
+    dev_->tend_retention();
+    ASSERT_EQ(proposer_.proposed.size(), n + 1);
+    ASSERT_TRUE(proposed_ack(n)) << "this member's part";
+
+    proposer_.positions = {replied_at(1, 45), replied_at(2, 45)};
+    dev_->tend_retention();
+    EXPECT_EQ(proposer_.proposed.size(), n + 1) << "member 2 is past `through`: it holds the cut until it says so";
+    proposer_.positions = {replied_at(1, 45), silent_at(2, 17)};
+    dev_->tend_retention();
+    ASSERT_EQ(proposer_.proposed.size(), n + 2);
+    auto const cut = proposed_cut(n + 1);
+    ASSERT_TRUE(cut);
+    EXPECT_EQ(cut->cut, 8);
 }
 
 // ── a move's joiner and the reclaim (resync-plan step 1) ──

@@ -548,8 +548,9 @@ each decided as it commits:
   snapshot brought past `through`. Every member takes part, whatever its own cap; only a leader's cap plans a round.
 - **`RetentionCut{round, cut}`** (15). Once every member has said it compacted, but the ones still behind, the leader
   proposes the cut: the round's, at most the lowest `commit_lsn` the members said, so it passes no member current on
-  RAFT. Still behind takes evidence: an index the leader trusts below `through`, or being named behind in the last
-  completed round without saying it compacted since. The leader itself always says it compacted. Each member applies
+  RAFT. Still behind takes evidence: an index the leader trusts below `through`, or, with no index trusted, being named
+  behind in the last completed round without saying it compacted since or pinning a snapshot at or past its cut. The
+  leader itself always says it compacted. A round is planned at most once per interval. Each member applies
   the cut as it commits; a cut only rises, and passes no member while `craft_snapshot_enabled` or
   `craft_log_compaction_enabled` is off.
 
@@ -687,6 +688,9 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
   not named behind in a completed round, keeps the leader from planning one: the cap waits for it.
 - A retention round has a narrow window it doesn't close (ponytail): a member that installs a snapshot past `through`
   and goes silent before its own pin (`RetainOwner`) commits can be passed with slots to fetch below the cut.
+- A trusted index is the last one a member replied with: a reply delayed in the network can show a member below
+  `through` that has the Syncs since. The cut then passes it with no snapshot coming, and it may lack slots the others
+  reclaim. It logs an error as it commits a cut whose round named it behind; a partition move rebuilds it.
 - A member whose installed snapshot covers a round's `CompactThrough` has no round to answer (a snapshot carries
   none): the leader, seeing it past `through`, waits for its `LogCompacted` until it plans the round anew, four
   intervals later.
