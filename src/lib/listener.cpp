@@ -532,10 +532,9 @@ int CraftGroupListener::read_snapshot_obj(std::shared_ptr< homestore::snapshot_c
         auto const digest = meta.digest;
         meta.donor = hb_->our_uuid(); // this member serves it, whoever took it
         meta.exposure = hb_->craft_exposure_image(group_id_);
-        // Its owner pins at or below L, which the receiver takes in place of its own (snapshot_meta::pins).
-        auto& pins = meta.pins.emplace();
-        for (auto const& p : dev->owner_pins())
-            if (p.entry >= 1 && p.entry <= lsn) pins.push_back({.owner = p.owner, .w = p.w, .entry = p.entry});
+        // Its committed owner pins and the owner entries they reflect, which the receiver takes in place of its own
+        // (snapshot_meta::pins).
+        meta.pins = dev->owner_pin_image(lsn);
         t = new snapshot_transfer{
             lsn, digest, round, std::move(source),
             craft_snapshot::snapshot_reader{std::move(meta), src, batch_bytes, k_craft_crc16_seed}};

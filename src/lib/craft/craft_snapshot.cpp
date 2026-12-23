@@ -153,8 +153,9 @@ std::optional< snapshot_object > decode_meta(reader& r, uint16_t version) {
     }
     if (version >= k_version_meta_pins) {
         uint32_t count{0};
-        if (!r.get(count)) return std::nullopt;
-        auto& pins = m.pins.emplace();
+        auto& image = m.pins.emplace();
+        if (!(r.get(image.upto) && r.get(count))) return std::nullopt;
+        auto& pins = image.pins;
         for (uint32_t i = 0; i < count; ++i) {
             snapshot_pin p;
             std::vector< uint8_t > owner;
@@ -165,13 +166,16 @@ std::optional< snapshot_object > decode_meta(reader& r, uint16_t version) {
     }
     if (!r.done()) return std::nullopt;
     if (m.raft_idx < 0 || !valid_tuple(m.tuple) || tuple_digest(m.tuple) != m.digest) return std::nullopt;
-    // An owner pin's RetainOwner is at or below this meta's L, each owner's once.
+    // The pins reflect the log at least to L; each pin's RetainOwner is at or below what they reflect, each owner's
+    // once.
     if (m.pins) {
-        for (size_t i = 0; i < m.pins->size(); ++i) {
-            auto const& p = (*m.pins)[i];
-            if (p.owner.is_nil() || p.entry < 1 || p.entry > m.raft_idx || !valid_watermark(p.w)) return std::nullopt;
+        auto const& pins = m.pins->pins;
+        if (m.pins->upto < m.raft_idx) return std::nullopt;
+        for (size_t i = 0; i < pins.size(); ++i) {
+            auto const& p = pins[i];
+            if (p.owner.is_nil() || p.entry < 1 || p.entry > m.pins->upto || !valid_watermark(p.w)) return std::nullopt;
             for (size_t j = 0; j < i; ++j)
-                if ((*m.pins)[j].owner == p.owner) return std::nullopt;
+                if (pins[j].owner == p.owner) return std::nullopt;
         }
     }
     // A volume with blocks needs a region size: region_count() is 0 for region_lbas == 0, so the count check alone
@@ -276,8 +280,9 @@ std::vector< uint8_t > encode(snapshot_meta const& m) {
     }
     w.put(static_cast< uint32_t >(m.exposure.size()));
     w.put_bytes(m.exposure.data(), m.exposure.size());
-    w.put(static_cast< uint32_t >(m.pins->size()));
-    for (auto const& p : *m.pins) {
+    w.put(m.pins->upto);
+    w.put(static_cast< uint32_t >(m.pins->pins.size()));
+    for (auto const& p : m.pins->pins) {
         std::vector< uint8_t > const owner(p.owner.begin(), p.owner.end());
         w.put_bytes(owner.data(), owner.size());
         w.put(p.w);

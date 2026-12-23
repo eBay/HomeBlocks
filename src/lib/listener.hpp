@@ -206,7 +206,7 @@ private:
         lba_t next_start{0};
         // The donor's owner pins as it last served the meta (snapshot_meta::pins), saved after the meta in the receive
         // record (HomeBlocksImpl::craft_snapshot_receive::pins). None from a donor on an older version.
-        std::optional< std::vector< craft_snapshot::snapshot_pin > > pins{};
+        std::optional< craft_snapshot::snapshot_pins > pins{};
     };
     std::optional< receive_state > recv_;
     // Every snapshot callback runs inside a hold on this, and on_destroy() leaves it before it removes the group's

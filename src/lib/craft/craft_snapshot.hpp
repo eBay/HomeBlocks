@@ -90,9 +90,19 @@ uint32_t tuple_digest(control_tuple const& t);
 struct snapshot_pin {
     boost::uuids::uuid owner{};
     int64_t w{-1};
-    int64_t entry{-1}; // the RetainOwner's log index: at or below the meta's L
+    int64_t entry{-1}; // the RetainOwner's log index: at or below `upto` (snapshot_pins)
 
     bool operator==(snapshot_pin const&) const = default;
+};
+
+// The donor's owner pins as they stood when it served the meta: every committed one, and the last log index whose owner
+// entries (RetainOwner, ReleaseOwner) they reflect, at or above L. A receiver adopts them and applies no owner entry at
+// or below `upto` again (CraftReplDev::complete_snapshot_install()): the state is the donor's after those entries.
+struct snapshot_pins {
+    std::vector< snapshot_pin > pins{};
+    int64_t upto{-1};
+
+    bool operator==(snapshot_pins const&) const = default;
 };
 
 // Object 0 | 0.
@@ -117,13 +127,11 @@ struct snapshot_meta {
     // exposure entries the snapshot covers (a joiner, or one behind the compaction) gets its auth and publishes its
     // endpoint. Like the donor, never in a record. Empty in a version-1 or version-2 object.
     std::vector< uint8_t > exposure{};
-    // The donor's owner pins whose RetainOwner is at or below L, as it serves the meta (nullopt in a version 1 to 3
-    // object). A pin among them goes only by a committed ReleaseOwner, or with its owner leaving: one released after L
-    // is gone from the donor's set, and its release is in the log the receiver applies after L. The receiver replaces
-    // its own owner pins at or below L with these at install (CraftReplDev::complete_snapshot_install()): one that
-    // missed a release the snapshot covers would otherwise hold its journal for good, since no timer drops an owner
-    // pin. Like the donor, never in a record.
-    std::optional< std::vector< snapshot_pin > > pins{};
+    // The donor's owner pins as it serves the meta (nullopt in a version 1 to 3 object), with the owner entries they
+    // reflect: the receiver replaces its own with them at install (CraftReplDev::complete_snapshot_install()), one that
+    // missed a release would otherwise hold its journal for good, since no timer drops an owner pin. Like the donor,
+    // never in a record.
+    std::optional< snapshot_pins > pins{};
 
     bool operator==(snapshot_meta const&) const = default;
 };

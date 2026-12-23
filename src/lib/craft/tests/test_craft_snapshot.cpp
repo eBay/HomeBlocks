@@ -194,22 +194,25 @@ TEST(CraftSnapshotFormat, AMetaWithItsPinsIsVersion4) {
     auto const a = boost::uuids::string_generator()("a0010203-0405-0607-0809-0a0b0c0d0e0f");
     auto const b = boost::uuids::string_generator()("b0010203-0405-0607-0809-0a0b0c0d0e0f");
     m.exposure = {1, 2, 3};
-    m.pins =
-        std::vector< snapshot_pin >{{.owner = a, .w = 90, .entry = 12}, {.owner = b, .w = -1, .entry = m.raft_idx}};
+    m.pins = snapshot_pins{.pins = {{.owner = a, .w = 90, .entry = 12}, {.owner = b, .w = -1, .entry = m.raft_idx + 2}},
+                           .upto = m.raft_idx + 2};
     auto const served = encode(m);
     EXPECT_EQ(decode_as< snapshot_meta >(served), m);
     EXPECT_FALSE(decode_as< snapshot_meta >(encode(snapshot_meta{sample_meta()})).pins) << "version 1 carries none";
 
-    // Each owner once, its RetainOwner at or below L, its W a watermark.
-    auto bad = [&m](std::vector< snapshot_pin > pins) {
+    // Reflecting the log at least to L; each owner once, its RetainOwner at or below what they reflect, its W a
+    // watermark.
+    auto bad = [&m](std::vector< snapshot_pin > pins, int64_t upto = -1) {
         auto x = m;
-        x.pins = std::move(pins);
+        x.pins = snapshot_pins{.pins = std::move(pins), .upto = upto < 0 ? m.raft_idx : upto};
         auto const buf = encode(x);
         return !decode(buf.data(), buf.size());
     };
     EXPECT_TRUE(bad({{.owner = {}, .w = 5, .entry = 3}})) << "no owner";
     EXPECT_TRUE(bad({{.owner = a, .w = 5, .entry = 0}})) << "no entry";
-    EXPECT_TRUE(bad({{.owner = a, .w = 5, .entry = m.raft_idx + 1}})) << "entry past L";
+    EXPECT_TRUE(bad({{.owner = a, .w = 5, .entry = m.raft_idx + 1}})) << "entry past what they reflect";
+    EXPECT_FALSE(bad({{.owner = a, .w = 5, .entry = m.raft_idx + 1}}, m.raft_idx + 1));
+    EXPECT_TRUE(bad({}, m.raft_idx - 1)) << "reflecting less than L";
     EXPECT_TRUE(bad({{.owner = a, .w = -2, .entry = 3}})) << "not a watermark";
     EXPECT_TRUE(bad({{.owner = a, .w = 5, .entry = 3}, {.owner = a, .w = 6, .entry = 4}})) << "an owner twice";
     EXPECT_FALSE(bad({{.owner = a, .w = 5, .entry = 3}}));

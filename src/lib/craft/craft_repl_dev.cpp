@@ -8201,9 +8201,9 @@ void CraftReplDev::release_snapshot_frees() {
     }
 }
 
-status CraftReplDev::complete_snapshot_install(
-    craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p, bool control_only,
-    std::optional< std::vector< craft_snapshot::snapshot_pin > > const& donor_pins) {
+status CraftReplDev::complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p,
+                                               bool control_only,
+                                               std::optional< craft_snapshot::snapshot_pins > const& donor_pins) {
     if (!installing_.load()) return std::unexpected(make_error_condition(std::errc::operation_not_permitted));
     auto const& t = meta.tuple;
     // This member's own commit_lsn as the barrier saved it (begin_snapshot_install()), not as memory has it: a
@@ -8309,32 +8309,37 @@ status CraftReplDev::complete_snapshot_install(
         // committed behind the barrier, stays in the log and keeps its effects (above), so it is kept too.
         while (!sync_marks_.empty() && sync_marks_.front().raft_idx <= meta.raft_idx)
             sync_marks_.pop_front();
-        // The owner pins whose RetainOwner the snapshot covers are the donor's: this member's own there may include one
-        // whose ReleaseOwner it never applied (it was behind the log), which nothing would release again. Those above L
-        // are kept: this member appended their entries, and applies whatever follows them. None the donor served that
-        // a ReleaseOwner applied here since the barrier went up released: the donor served it before that release.
-        if (donor_pins) {
-            // This member was behind L: what it committed is at or below it, and the appended entries at or below it
-            // are the snapshot's. Those above L stay: they commit or roll back as this member applies the log.
+        // The owner pins are the donor's, as they stood after the owner entries up to `upto` (at least L): this
+        // member's may include one whose ReleaseOwner it never applied (it was behind the log), which nothing would
+        // release again. They replace its committed pins whole, and it applies no owner entry up to `upto` again (the
+        // log replay included); an appended one there is the snapshot's. Those appended above stay: they commit or roll
+        // back as this member applies the log. None the donor served that a ReleaseOwner applied here behind the
+        // barrier released.
+        //
+        // This member installs only a snapshot past its whole log, so whatever owner entry it committed is at or below
+        // L, which the donor's pins reflect. Were it past what they reflect, its own pins are kept: adopting the
+        // donor's would lose the effect of entries this member won't apply again.
+        if (donor_pins && donor_pins->upto < owner_applied_upto_) {
+            LOGW("snapshot install: the donor's owner pins reflect the log to {}, this member's to {}: its own kept",
+                 donor_pins->upto, owner_applied_upto_);
+        } else if (donor_pins) {
             for (auto& [_, pin] : owner_pins_) {
-                if (pin.committed && pin.committed->second <= meta.raft_idx) pin.committed.reset();
-                pin.appended.erase(pin.appended.begin(), pin.appended.upper_bound(meta.raft_idx));
+                pin.committed.reset();
+                pin.appended.erase(pin.appended.begin(), pin.appended.upper_bound(donor_pins->upto));
             }
             auto const now = std::chrono::steady_clock::now();
-            for (auto const& d : *donor_pins) {
-                if (d.entry > meta.raft_idx) continue;
-                // Released behind the barrier (by an entry naming it or a later one), or its owner left: not taken.
+            for (auto const& d : donor_pins->pins) {
+                // Released behind the barrier (by an entry naming it or a later one): not taken.
                 if (auto const r = install_released_.find(d.owner);
                     r != install_released_.end() && r->second >= d.entry)
                     continue;
-                // The donor's, committed at or below L, over one this member holds from a RetainOwner above L: the
-                // earlier one is the owner's pin (the later one adds nothing while it holds, and may roll back).
                 auto& pin = owner_pins_[d.owner];
                 pin.committed = std::pair{d.w, d.entry};
                 pin.since = now;
+                pin.overdue_reported = false;
             }
             std::erase_if(owner_pins_, [](auto const& e) { return e.second.empty(); });
-            owner_applied_upto_ = std::max(owner_applied_upto_, meta.raft_idx); // the snapshot's entries are in them
+            owner_applied_upto_ = donor_pins->upto;
         }
         // The releases recorded behind the barrier are kept in memory until the completion is durable: one retried
         // after its save failed merges the donor's pins again. The image drops them with this completion.
@@ -8751,6 +8756,15 @@ std::optional< CraftOwnerPin > CraftReplDev::committed_owner_pin(boost::uuids::u
     auto const it = owner_pins_.find(owner);
     if (it == owner_pins_.end() || !it->second.committed) return std::nullopt;
     return CraftOwnerPin{.owner = owner, .w = it->second.committed->first, .entry = it->second.committed->second};
+}
+
+craft_snapshot::snapshot_pins CraftReplDev::owner_pin_image(int64_t at_least) const {
+    std::lock_guard lk{state_mu_};
+    craft_snapshot::snapshot_pins image{.pins = {}, .upto = std::max(owner_applied_upto_, at_least)};
+    for (auto const& [owner, pin] : owner_pins_)
+        if (pin.committed)
+            image.pins.push_back({.owner = owner, .w = pin.committed->first, .entry = pin.committed->second});
+    return image;
 }
 
 std::optional< CraftOwnerPin > CraftReplDev::owner_pin(boost::uuids::uuid const& owner) const {

@@ -1309,6 +1309,9 @@ public:
     std::optional< CraftOwnerPin > owner_pin(boost::uuids::uuid const& owner) const;
     // Only as its committed RetainOwner decided it: an appended one may still roll back.
     std::optional< CraftOwnerPin > committed_owner_pin(boost::uuids::uuid const& owner) const;
+    // The committed owner pins and the last log index whose owner entries they reflect (at least `at_least`, the
+    // snapshot's L: no owner entry between the two has committed), as a snapshot serves them.
+    craft_snapshot::snapshot_pins owner_pin_image(int64_t at_least) const;
     // This member's side, run every second (HomeBlocksImpl's CRAFT sweep): pins its own slots while it still needs
     // them and has no pin, releases its pin once it doesn't; otherwise releases an orphan, a pin whose owner is outside
     // the configuration. One proposal at a time; a failed one is tried again at the next sweep. Not while installing:
@@ -1372,12 +1375,12 @@ public:
     // Completes the install (requirement 7). Drops the whole journal, rebases the watermarks on the snapshot's (or, for
     // a control-only install, keeps this member's certified prefix), merges the control state, flushes a checkpoint,
     // persists the state with the read gate G (max(W_hi, P), or P for a control-only install), and lifts the barrier.
-    // `donor_pins`: the donor's owner pins at or below the snapshot's L (craft_snapshot::snapshot_meta::pins), which
-    // replace this member's own there, less those released behind the barrier; nullopt (a donor on an older version)
-    // keeps them.
-    status
-    complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p, bool control_only,
-                              std::optional< std::vector< craft_snapshot::snapshot_pin > > const& donor_pins = {});
+    // `donor_pins`: the donor's owner pins (craft_snapshot::snapshot_meta::pins), which replace this member's committed
+    // ones, less those released behind the barrier; the owner entries they reflect apply here no more. nullopt (a donor
+    // on an older version) keeps this member's.
+    status complete_snapshot_install(craft_snapshot::snapshot_meta const& meta, int64_t w_hi, int64_t p,
+                                     bool control_only,
+                                     std::optional< craft_snapshot::snapshot_pins > const& donor_pins = {});
     // Whether the install barrier is up (also after a restart that found one in progress).
     // Lifts catch_up_held_; after a completed install (`installed`), with a fresh budget and the new tail as target.
     void release_catch_up_hold(bool installed);

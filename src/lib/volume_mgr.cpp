@@ -524,22 +524,25 @@ void HomeBlocksImpl::on_craft_snapshot_receive_meta_blk_found(sisl::byte_view co
 }
 
 namespace {
-// The donor's owner pins after the meta in a receive record: this tag, their count, then each pin (owner, W, entry).
-// The record's version stays: an older record has none (or the meta blk's zero padding), which reads as no pins.
+// The donor's owner pins after the meta in a receive record: this tag, the log index they reflect, their count, then
+// each pin (owner, W, entry). The record's version stays: an older record has none (or the meta blk's zero padding),
+// which reads as no pins.
 constexpr uint32_t k_recv_pins_tag = 0x534e4950; // "PINS" little-endian
+constexpr size_t k_recv_pins_head = 2 * sizeof(uint32_t) + sizeof(int64_t);
 constexpr size_t k_recv_pin_bytes = 16 + 2 * sizeof(int64_t);
 
-std::vector< uint8_t > encode_recv_pins(std::optional< std::vector< craft_snapshot::snapshot_pin > > const& pins) {
+std::vector< uint8_t > encode_recv_pins(std::optional< craft_snapshot::snapshot_pins > const& pins) {
     if (!pins) return {};
-    std::vector< uint8_t > out(2 * sizeof(uint32_t) + pins->size() * k_recv_pin_bytes);
+    std::vector< uint8_t > out(k_recv_pins_head + pins->pins.size() * k_recv_pin_bytes);
     size_t off = 0;
     auto const put = [&out, &off](auto v) {
         std::memcpy(out.data() + off, &v, sizeof(v));
         off += sizeof(v);
     };
     put(k_recv_pins_tag);
-    put(static_cast< uint32_t >(pins->size()));
-    for (auto const& p : *pins) {
+    put(pins->upto);
+    put(static_cast< uint32_t >(pins->pins.size()));
+    for (auto const& p : pins->pins) {
         std::copy(p.owner.begin(), p.owner.end(), out.begin() + static_cast< std::ptrdiff_t >(off));
         off += 16;
         put(p.w);
@@ -548,16 +551,18 @@ std::vector< uint8_t > encode_recv_pins(std::optional< std::vector< craft_snapsh
     return out;
 }
 
-std::optional< std::vector< craft_snapshot::snapshot_pin > > decode_recv_pins(uint8_t const* buf, size_t len) {
+std::optional< craft_snapshot::snapshot_pins > decode_recv_pins(uint8_t const* buf, size_t len) {
     uint32_t tag{0};
     uint32_t count{0};
-    if (len < 2 * sizeof(uint32_t)) return std::nullopt;
+    craft_snapshot::snapshot_pins image;
+    if (len < k_recv_pins_head) return std::nullopt;
     std::memcpy(&tag, buf, sizeof(tag));
-    std::memcpy(&count, buf + sizeof(tag), sizeof(count));
-    if (tag != k_recv_pins_tag || (len - 2 * sizeof(uint32_t)) / k_recv_pin_bytes < count) return std::nullopt;
-    std::vector< craft_snapshot::snapshot_pin > pins(count);
-    size_t off = 2 * sizeof(uint32_t);
-    for (auto& p : pins) {
+    std::memcpy(&image.upto, buf + sizeof(tag), sizeof(image.upto));
+    std::memcpy(&count, buf + sizeof(tag) + sizeof(image.upto), sizeof(count));
+    if (tag != k_recv_pins_tag || (len - k_recv_pins_head) / k_recv_pin_bytes < count) return std::nullopt;
+    image.pins.resize(count);
+    size_t off = k_recv_pins_head;
+    for (auto& p : image.pins) {
         std::copy(buf + off, buf + off + 16, p.owner.begin());
         off += 16;
         std::memcpy(&p.w, buf + off, sizeof(p.w));
@@ -565,7 +570,7 @@ std::optional< std::vector< craft_snapshot::snapshot_pin > > decode_recv_pins(ui
         std::memcpy(&p.entry, buf + off, sizeof(p.entry));
         off += sizeof(p.entry);
     }
-    return pins;
+    return image;
 }
 } // namespace
 
