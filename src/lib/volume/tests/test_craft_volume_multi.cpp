@@ -2780,10 +2780,11 @@ TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn)
         s.craft_snapshot_region_mb = 2;
         s.craft_log_compaction_enabled = true;
         s.craft_log_compaction_interval_s = 1;
-        // Far below what the joiner's hold takes (each check waits 6 s): the transfer's pin expires, and the joiner's
-        // own pin, which has no age limit, must hold what it lacks all the same (C2). The slot cap stays well above the
-        // 300 slots the donors write past W, which only it bounds.
-        s.craft_retain_timeout_s = 2;
+        // Long enough for the transfer: a pin round counts its timeout from the pin, not from the transfer's end, so a
+        // pin expiring mid-transfer has the leader refuse the transfer and start a newer snapshot, which a slow build
+        // (ASan) never finishes either. Lowered once member 3 installed (below). The slot cap stays well above the 300
+        // slots the donors write past W, which only it bounds.
+        s.craft_retain_timeout_s = 3600;
         s.craft_retain_max_slots = 100000;
     });
     auto handler = std::make_shared< test_common::FakeExposureHandler >();
@@ -2887,6 +2888,10 @@ TEST_F(CraftVolumeMultiTest, AJoinerKeepsItsTransfersPinUntilTheClientSwapsItIn)
         EXPECT_TRUE(wait_until([&id] { return (*hb()->get_volume(id))->craft_dev()->term() == 9; })) << "the session";
     }
     ASSERT_TRUE(sync());
+    // Now far below what the joiner's hold takes (each check waits 6 s): every member drops the transfer's pin past its
+    // age (prune_retain_pins_locked() reads the setting at each sweep), and the joiner's own pin, which has no age
+    // limit, must hold what it lacks all the same (C2).
+    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_retain_timeout_s = 2; });
     if (after) {
         EXPECT_TRUE(wait_until([&id, &out, &in, &client] {
             auto const s = hb()->get_exposure(id);
