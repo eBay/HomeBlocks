@@ -1315,13 +1315,15 @@ public:
     //    its commit_lsn (LogCompacted);
     //  - the leader proposes its plan, once it compacted its own log through it and still sees the members it named
     //    behind there (CompactThrough);
-    //  - the leader completes the round once every member of the configuration said so, but the ones behind, and none
-    //    of those is past `through` now (RetentionCut). The cut is at most each such member's commit_lsn: the cap
-    //    passes only the members a snapshot brings back.
+    //  - the leader completes the round once every member of the configuration said so, this one included, but the
+    //    ones behind it still has evidence of: an index this leadership trusts below `through`, or the last completed
+    //    round's (RetentionCut). The cut is at most each such member's commit_lsn: the cap passes only the members a
+    //    snapshot brings back.
     void tend_retention();
     // A retention round's entries, decided at commit, in log order: the same on every member. A newer round replaces
     // the last. The cut only rises, and is any member's to take: the leader that proposed it saw the round complete.
-    // Not saved: a restart forgets it, and the cap then waits for the set-wide committed prefix until the next round.
+    // Not saved: a restart forgets them, but for the ones its log replays (a cut it replays was safe when it committed,
+    // and the logs it relied on only compact further); the cap then waits for the next round.
     void begin_retention_round(int64_t entry, CompactThroughEntry const& round);
     void note_log_compacted(LogCompactedEntry const& ack);
     void apply_retention_cut(int64_t round, int64_t cut);
@@ -2712,6 +2714,16 @@ private:
     };
     std::optional< RetentionRound > retention_round_;
     int64_t retention_cut_{-1}; // apply_retention_cut()
+    // The last round whose cut applied: its `through`, and the members it named behind that didn't say they compacted
+    // for it. Kept apart from retention_round_, which a newer round replaces before it completes: such a member is
+    // known behind until it replies (behind_members_locked()).
+    struct CompletedBehind {
+        int64_t through{-1};
+        std::set< craft::peer_id_t > members;
+    };
+    std::optional< CompletedBehind > completed_behind_;
+    // Whether the last completed round named `m` behind, at or before `through`, and it hasn't said it compacted since.
+    bool was_behind_locked(craft::peer_id_t const& m, int64_t through) const;
     // A leader's round, planned and compacted for before it proposes it (tend_retention()), under the leadership that
     // planned it.
     struct RetentionPlan {
@@ -2727,13 +2739,14 @@ private:
                                                            std::chrono::steady_clock::time_point now);
     std::optional< int64_t > claim_retention_plan(CraftRaftProposer& proposer,
                                                   std::chrono::steady_clock::time_point now);
-    // The members named behind, each either seen below `through` by this leadership or behind in the last round and
-    // silent since; nullopt if one isn't. Under state_mu_.
+    // The members named behind, each either seen below `through` by this leadership or behind in the last completed
+    // round and silent since; nullopt if one isn't. `unmoved` is set when one that isn't replied since the election
+    // but its index hasn't moved since: an index nudge moves it on an idle partition. Under state_mu_.
     std::optional< std::vector< craft::peer_id_t > >
     behind_members_locked(CraftRaftProposer const& proposer,
                           std::vector< CraftRaftProposer::PeerLogPosition > const& positions,
                           std::vector< craft::peer_id_t > const& members, int64_t through,
-                          std::chrono::steady_clock::time_point read) const;
+                          std::chrono::steady_clock::time_point read, bool* unmoved = nullptr) const;
     // A compaction a move asked for (log_ready_for_joiner()): for which member, whether the claim running is it, and
     // the member the last one done was for.
     std::optional< craft::peer_id_t > trim_for_;

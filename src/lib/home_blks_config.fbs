@@ -117,8 +117,8 @@ table HomeBlksSettings{
     // lag. It passes a member only after a retention round: every member but the ones behind has compacted its RAFT
     // log past the Sync they lack, so each gets a snapshot once back, from whichever member leads (docs/craft/api.md,
     // Retention cap). Without craft_log_compaction_enabled and craft_snapshot_enabled no round runs, and the cap
-    // passes no member. Every member must run 6.0.66 or newer before it is set: an older one can't apply a round's
-    // entries. 0 = no cap.
+    // passes no member. Only a leader's setting plans a round; every member takes part in one whatever its own. Every
+    // member must run 6.0.66 or newer before it is set: an older one can't apply a round's entries. 0 = no cap.
     craft_journal_retention_slots: uint64 = 0;
     // With the cap, craft_snapshot_enabled and craft_log_compaction_enabled on, a leader plans a retention round at
     // most once per this many seconds, and a round not complete 4 times this long after it committed is planned anew.

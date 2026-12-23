@@ -252,7 +252,7 @@ struct ReleaseOwnerPayload {
     uint8_t owner[16];
     int64_t entry;
 };
-// A retention cap round (CraftReplDev::tend_retention()): every member but the ones behind compacts its RAFT log
+// A retention cap round (CraftReplDev::tend_retention()): every member that commits it compacts its RAFT log
 // through `through`, the RAFT index of the first Sync at or above `cut`, and says so (LogCompacted); then the cap may
 // reclaim up to `cut` (RetentionCut). The proposing leader compacted its own log first. Behind are the members it saw
 // below `through`: back, each gets a snapshot, as no log holds what it lacks. Followed by n_behind member ids' raw

@@ -810,10 +810,10 @@ void HomeBlocksImpl::tick_craft_watchdogs() {
 // Each member pins the slots it still needs itself, and releases its pin once it doesn't
 // (CraftReplDev::tend_own_pin()), and takes its part in the retention cap's rounds (CraftReplDev::tend_retention()):
 // local, cheap when there is nothing to do, and the proposal, when there is, runs detached. The rounds only while the
-// logs are compacted (compact_craft_logs()): a round waits on every member's compaction.
+// logs are compacted (compact_craft_logs()): a round waits on every member's compaction. Not on the cap: a member
+// whose cap is off still says it compacted for a round another planned (only a leader with the cap plans one).
 void HomeBlocksImpl::tend_craft_own_pins() {
-    bool const rounds = HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) && HB_DYNAMIC_CONFIG(craft_snapshot_enabled) &&
-        HB_DYNAMIC_CONFIG(craft_journal_retention_slots) != 0;
+    bool const rounds = HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) && HB_DYNAMIC_CONFIG(craft_snapshot_enabled);
     for (auto const& vol : craft_volumes()) {
         // Counted in flight while its device is read, as in compact_craft_logs().
         vol_io_guard const guard{vol};
@@ -862,8 +862,8 @@ void HomeBlocksImpl::compact_craft_logs() {
         auto const through = dev->claim_log_compaction();
         if (!through) {
             craft_log_compacting_.store(false, std::memory_order_release);
-            // A move waiting on a member whose index this leadership hasn't moved: an entry that changes nothing (the
-            // release of a pin no member holds) moves it. Not waited on, as below.
+            // A move or a retention plan waiting on a member whose index this leadership hasn't moved: an entry that
+            // changes nothing (the release of a pin no member holds) moves it. Not waited on, as below.
             if (dev->take_index_nudge() && !is_going_away(*rd)) {
                 detail::detach([](shared< CraftReplDev > dev, volume_id_t id) -> sisl::async::task< void > {
                     if (auto r = co_await dev->propose_release_retain(0, 0); !r) {

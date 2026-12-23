@@ -541,13 +541,17 @@ each decided as it commits:
   A leader trusts a member's position only once the member has replied to it and the position has moved since the
   election: nuraft keeps the index from any earlier term the leader led, of entries its log may have lost since, and a
   reply to a vote leaves it there.
-- **`LogCompacted{member, round, commit_lsn}`** (14). Each member but the ones behind, on the round's commit, compacts
-  its own log through `through` (HomeStore's `trigger_snapshot_creation()`, waiting for the commit, so that the
-  checkpoint it forces bounds the compaction there) and, once a snapshot taken then says it did, proposes this entry
-  with its `commit_lsn`. A member behind that a snapshot brought past `through` says so too.
+- **`LogCompacted{member, round, commit_lsn}`** (14). Each member, on the round's commit, compacts its own log through
+  `through` (HomeStore's `trigger_snapshot_creation()`, waiting for the commit, so that the checkpoint it forces bounds
+  the compaction there) and, once a snapshot taken then says it did, proposes this entry with its `commit_lsn`. A
+  member named behind that committed the round is past `through` on RAFT by then, and says so too; so does one a
+  snapshot brought past `through`. Every member takes part, whatever its own cap; only a leader's cap plans a round.
 - **`RetentionCut{round, cut}`** (15). Once every member has said it compacted, but the ones still behind, the leader
   proposes the cut: the round's, at most the lowest `commit_lsn` the members said, so it passes no member current on
-  RAFT. Each member applies it as it commits; a cut only rises.
+  RAFT. Still behind takes evidence: an index the leader trusts below `through`, or being named behind in the last
+  completed round without saying it compacted since. The leader itself always says it compacted. Each member applies
+  the cut as it commits; a cut only rises, and passes no member while `craft_snapshot_enabled` or
+  `craft_log_compaction_enabled` is off.
 
 `craft_log_compaction_enabled` and `craft_snapshot_enabled` both on run the rounds (on by default); either off, the
 cap passes no member. A compaction runs one at a time on a node, the groups in turn, at most once per interval for a
@@ -555,8 +559,9 @@ group, and never past a snapshot still pinned (`RetainFrom`), whose receiver goe
 snapshot can't be served (committing went on as it was captured) runs again an interval later, and its member says
 nothing until one can. A snapshot the log is compacted past isn't served: nuraft sends the newer one the compaction
 takes. A round not complete four intervals (`craft_log_compaction_interval_s`, at least a second) after
-it committed is planned anew, with the members' positions then. Nothing of a round is durable: a restart forgets it and
-the cut, and the cap waits for the next one. The entries need every member on 6.0.66 or newer: set the cap only after.
+it committed is planned anew, with the members' positions then. Nothing of a round is saved: a restart forgets it and
+the cut, but for the entries its log replays (a replayed cut was safe when it committed, and the logs it relied on
+only compact further), and the cap waits for the next one. The entries need every member on 6.0.66 or newer: set the cap only after.
 
 ### Proposals and leadership
 
@@ -680,10 +685,11 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
 - The retention cap is off by default: it can't tell a silent member from a slow one, so a slow member a round names
   behind then needs a snapshot it might not have needed. A member silent since before the leader was elected, and
   not named behind in a completed round, keeps the leader from planning one: the cap waits for it.
-- A retention round has narrow windows it doesn't close (ponytail): a member it names behind that a leader elected
-  mid-round, whose log isn't compacted yet, sends the Syncs it lacks, and that goes silent again before it replies to
-  the next leader, or before the cut, can be passed with slots to fetch below the cut. The same for a member that
-  installs a snapshot past `through` and goes silent before its own pin (`RetainOwner`) commits.
+- A retention round has a narrow window it doesn't close (ponytail): a member that installs a snapshot past `through`
+  and goes silent before its own pin (`RetainOwner`) commits can be passed with slots to fetch below the cut.
+- A member whose installed snapshot covers a round's `CompactThrough` has no round to answer (a snapshot carries
+  none): the leader, seeing it past `through`, waits for its `LogCompacted` until it plans the round anew, four
+  intervals later.
 - A group whose leader stops while another member installs a snapshot it began right after its own start has no
   leader until the old one is back. nuraft skips a receiving member's election timeouts, and only its own timeout
   clears the "heard from a leader" state its start set, so it denies every pre-vote until the install ends, which needs
