@@ -246,7 +246,8 @@ void CraftGroupListener::on_complete_replace_member(std::string const& task_id,
                                                     homestore::trace_id_t) {
     log_member_change(group_id_, "replace member completed", task_id, member_out, member_in);
     hb_->drop_craft_endpoint(group_id_, member_out.id);
-    // A member's own pin goes with it, on every member in log order (CraftReplDev::drop_owner_pin()).
+    // A member's own pin goes with it where the configuration no longer lists it, else through the orphan sweep
+    // (CraftReplDev::drop_owner_pin()).
     if (auto const vol = hb_->get_volume(group_id_)) (*vol)->drop_craft_owner(member_out.id);
 }
 

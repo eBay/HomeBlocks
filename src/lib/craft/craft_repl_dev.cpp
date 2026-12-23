@@ -5517,7 +5517,8 @@ static_assert(sizeof(DurableHeaderV8) == sizeof(DurableHeaderV7) + sizeof(int64_
 static_assert(sizeof(DurableHeaderV9) == sizeof(DurableHeaderV8) + sizeof(uint32_t), "the image header is packed");
 static_assert(sizeof(DurableHeaderV10) == sizeof(DurableHeaderV9) + sizeof(uint8_t) + sizeof(int64_t),
               "the image header is packed");
-static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV10) + 2 * sizeof(uint32_t), "the image header is packed");
+static_assert(sizeof(DurableHeader) == sizeof(DurableHeaderV10) + 2 * sizeof(uint32_t) + sizeof(int64_t),
+              "the image header is packed");
 static_assert(sizeof(HeldRecord) == 24, "the image's held records are packed");
 struct PinRecord {
     int64_t raft_idx;
@@ -8711,10 +8712,18 @@ void CraftReplDev::release_owner(boost::uuids::uuid const& owner, int64_t entry,
     if (recorded) save_state_detached("an owner pin's release behind the install");
 }
 
+// Only a shortcut for the orphan sweep (tend_own_pin()), which releases a pin whose owner is outside the configuration
+// through the log: dropped here only while this member's configuration doesn't list the owner. A removal HomeStore's
+// recovery replays may be followed by the owner's rejoin, whose pin the restored state holds: the configuration lists
+// it then, so the pin stays. Unknown (no proposer yet, or the group going away): left to the sweep.
+//
 // An install needs no record of it: the donor served its pins at a commit past this removal (a member installs only a
 // snapshot past its whole log), with the removal applied. One the donor took again is the rejoined owner's, or an
-// orphan the sweep releases (tend_own_pin()).
+// orphan the sweep releases.
 void CraftReplDev::drop_owner_pin(boost::uuids::uuid const& owner) {
+    if (!raft_proposer_) return;
+    auto const members = raft_proposer_->config_members();
+    if (members.empty() || std::ranges::find(members, owner) != members.end()) return;
     {
         std::lock_guard lk{state_mu_};
         auto const it = owner_pins_.find(owner);

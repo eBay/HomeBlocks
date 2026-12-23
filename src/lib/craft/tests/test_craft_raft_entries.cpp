@@ -6358,7 +6358,27 @@ TEST_F(CraftRaftEntriesTest, OwnerPinsTakeReleaseRollBackAndDrop) {
 
     dev_->commit_owner_pin(b, 4, 80);
     dev_->drop_owner_pin(b);
+    EXPECT_TRUE(dev_->owner_pin(b)) << "the configuration unknown: left to the sweep";
+    MockCraftRaftProposer proposer;
+    proposer.members = 3; // b isn't one of them
+    dev_->set_raft_proposer(&proposer);
+    dev_->drop_owner_pin(b);
     EXPECT_TRUE(dev_->owner_pins().empty()) << "its owner left the group";
+    dev_->set_raft_proposer(nullptr);
+}
+
+// A removal HomeStore's recovery replays, with the owner's rejoin after it: the configuration lists the owner again, so
+// the pin its rejoin took, restored from the image, stays (its RetainOwner is below the frontier: no replay restores
+// it).
+TEST_F(CraftRaftEntriesTest, AReplayedRemovalKeepsARejoinedOwnersPin) {
+    MockCraftRaftProposer proposer;
+    proposer.members = 3;
+    dev_->set_raft_proposer(&proposer);
+    auto const owner = test_member_id(2);
+    commit(90, retain_header(CraftEntryType::RetainOwner), serialize_retain_owner(owner, 6)); // after its rejoin
+    dev_->drop_owner_pin(owner);                                                              // removal 70, replayed
+    EXPECT_EQ(dev_->owner_pin(owner), (CraftOwnerPin{.owner = owner, .w = 6, .entry = 90}));
+    dev_->set_raft_proposer(nullptr);
 }
 
 // Which RetainOwner pins is decided at commit, in log order: a member that appended (pre-committed) the later of two
