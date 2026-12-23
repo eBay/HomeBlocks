@@ -1305,10 +1305,9 @@ public:
     // Only as its committed RetainOwner decided it: an appended one may still roll back.
     std::optional< CraftOwnerPin > committed_owner_pin(boost::uuids::uuid const& owner) const;
     // This member's side, run every second (HomeBlocksImpl's CRAFT sweep): pins its own slots while it still needs
-    // them and has no pin (not again at a W its own pin was pruned at, nor while its commit is more than
-    // craft_retain_max_slots below its tail: that pin would be pruned at once), releases its pin once it doesn't. One
-    // proposal at a time; a failed one is tried again at the next sweep. Not while installing: the log is the
-    // snapshot's until then.
+    // them and has no pin (not again at a W its own pin was pruned at), releases its pin once it doesn't. One proposal
+    // at a time; a failed one is tried again at the next sweep. Not while installing: the log is the snapshot's until
+    // then.
     void tend_own_pin();
     // The retention cap's side of HomeBlocks' CRAFT sweep, once a second, one proposal at a time (a failed one is tried
     // again at the next sweep):

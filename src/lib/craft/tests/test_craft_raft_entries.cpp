@@ -6384,40 +6384,6 @@ TEST_F(CraftRaftEntriesTest, AnOwnerPinHoldsTheReclaimFloorUntilItsSlotCap) {
     HB_SETTINGS_FACTORY().modifiable_settings([cap](auto& s) { s.craft_retain_max_slots = cap; });
 }
 
-// A member still receiving whose commit is more than craft_retain_max_slots below its tail doesn't pin: the pin would
-// be past the cap from the start, and dropped at the members' next prune. It pins once its commit is within the cap.
-TEST_F(CraftRaftEntriesTest, AnOwnerDoesntPinPastTheSlotCap) {
-    with_store();
-    dev_->set_checkpoint_trigger(std::ref(trigger_));
-    dev_->set_checkpoint_lsn_interval(1);
-    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
-    dev_->seed_lsns(10, {});
-    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/2, /*client_token=*/0).has_value());
-    ASSERT_TRUE(dev_->mark_joiner()); // receiving until the client's swap point
-    ASSERT_TRUE(dev_->snapshot_receiving());
-    MockCraftRaftProposer proposer;
-    dev_->set_raft_proposer(&proposer);
-    auto const me = proposer.my_id();
-    auto const cap = HB_DYNAMIC_CONFIG(craft_retain_max_slots);
-    HB_SETTINGS_FACTORY().modifiable_settings([](auto& s) { s.craft_retain_max_slots = 3; });
-
-    dev_->tend_own_pin();
-    EXPECT_TRUE(proposer.proposed.empty()) << "8 slots below its tail at 10";
-    EXPECT_FALSE(dev_->owner_pin(me));
-
-    ASSERT_TRUE(do_apply(/*rs_commit_lsn=*/8, /*client_token=*/0).has_value());
-    dev_->tend_own_pin();
-    ASSERT_EQ(proposer.proposed.size(), 1u) << "within the cap";
-    auto const& [hdr, key] = proposer.proposed.front();
-    EXPECT_EQ(craft_entry_type(sisl::blob{hdr.data(), static_cast< uint32_t >(hdr.size())}),
-              CraftEntryType::RetainOwner);
-    auto const r = parse_retain_owner(sisl::blob{key.data(), static_cast< uint32_t >(key.size())});
-    ASSERT_TRUE(r);
-    EXPECT_EQ(r->w, 8);
-    HB_SETTINGS_FACTORY().modifiable_settings([cap](auto& s) { s.craft_retain_max_slots = cap; });
-    dev_->set_raft_proposer(nullptr);
-}
-
 // A member still receiving whose own pin was dropped past the cap pins again at its commit, once that is past the W it
 // lost: the slots above it are still worth holding.
 TEST_F(CraftRaftEntriesTest, AnOwnerPinsAgainAfterItsPinIsDropped) {

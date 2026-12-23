@@ -8923,12 +8923,7 @@ void CraftReplDev::tend_own_pin() {
         // Not again at a W this member's own pin was pruned at: a member stuck there would only pin and lose it again.
         auto const pruned = owner_pins_pruned_at_.find(me);
         bool const progressed = pruned == owner_pins_pruned_at_.end() || state_.commit_lsn > pruned->second;
-        // Nor while its commit is more than craft_retain_max_slots below its tail: the pin would be past the cap from
-        // the start, and the members' next prune (prune_owner_pins_locked()) would drop it again, each time for a RAFT
-        // entry and an image save on every member.
-        auto const max_slots = static_cast< int64_t >(HB_DYNAMIC_CONFIG(craft_retain_max_slots));
-        bool const within_cap = max_slots <= 0 || state_.last_append_lsn - state_.commit_lsn <= max_slots;
-        if (receiving && !any && progressed && within_cap) {
+        if (receiving && !any && progressed) {
             key = serialize_retain_owner(me, state_.commit_lsn); // everything above what it holds
         } else if (!receiving && any && it->second.committed) {
             // Released by the entry that took it, once committed: one still only appended commits first (then this
