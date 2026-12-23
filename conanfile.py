@@ -51,7 +51,7 @@ class HomeBlocksConan(ConanFile):
         self.test_requires("ublkpp/[^0.44]@oss/main")
 
     def requirements(self):
-        self.requires("homestore/[^8.4.1]@oss/dev", transitive_headers=True)
+        self.requires("homestore/[^8.4.3]@oss/dev", transitive_headers=True)
         self.requires("iomgr/[^13.0]@oss/dev", transitive_headers=True)
         self.requires("sisl/[^14.9]@oss/dev", transitive_headers=True)
         self.requires("craft_client/[>=0.8.2 <0.10]@oss/dev", transitive_headers=True)
