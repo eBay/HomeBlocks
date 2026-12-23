@@ -553,7 +553,9 @@ each decided as it commits:
   or pinning a snapshot at or past its cut. A member named behind with a snapshot pinned at or past the cut applied,
   before the round or during it, isn't recorded behind; past `through` it still says it compacted, as the snapshot may
   be from before it. A member that installs a snapshot forgets the last completed round's record and a round the
-  snapshot covers (it may cover what cleared or acknowledged it). The leader itself always says it compacted. A round is
+  snapshot covers (it may cover what cleared or acknowledged it). A release that finds no pin (pruned, or released in
+  an image a restart replays the log under) leaves the owner unrecorded too. A leader plans and cuts nothing between an
+  election and its handling of the notice: the indexes it recorded until then are the last leadership's. The leader itself always says it compacted. A round is
   planned at most once per interval. Each member applies
   the cut as it commits; a cut only rises, and passes no member while `craft_snapshot_enabled` or
   `craft_log_compaction_enabled` is off.

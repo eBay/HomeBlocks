@@ -6153,6 +6153,93 @@ TEST_F(CraftRetentionRoundTest, AMemberRecordedBehindThatRepliesIsntTakenAsBehin
     EXPECT_EQ(dev_->claim_log_compaction(), 22) << "silent since the election: behind still";
 }
 
+// Elected again, the notice not handled yet (on_become_leader() runs later, on a worker): the indexes recorded are the
+// last leadership's, and no cut is proposed until it has run.
+TEST_F(CraftRetentionRoundTest, ARoundWaitsForTheElectionNoticeToBeHandled) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    auto const entry = leader_round();
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    dev_->note_election();
+    proposer_.positions = {replied_at(1, 41), replied_at(2, 18)};
+    auto const n = proposer_.proposed.size();
+    dev_->tend_retention();
+    EXPECT_EQ(proposer_.proposed.size(), n) << "the election isn't handled yet";
+    dev_->on_become_leader();
+    dev_->tend_retention();
+    EXPECT_EQ(proposer_.proposed.size(), n) << "member 2's 18 is from before the election";
+    proposer_.positions = {replied_at(1, 42), replied_at(2, 19)};
+    dev_->tend_retention();
+    ASSERT_EQ(proposer_.proposed.size(), n + 1);
+    EXPECT_TRUE(proposed_cut(n));
+}
+
+// A member a completed round recorded behind that says it compacted for any round since, one a newer round replaced
+// included, took part: it is no longer known behind.
+TEST_F(CraftRetentionRoundTest, AnAckForAReplacedRoundClearsTheRecord) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    auto const entry = leader_round();
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6);
+    ASSERT_TRUE(dev_->known_behind_for_test(test_member_id(2), 22));
+    auto const r2 = commit_entry(CraftEntryType::CompactThrough, serialize_compact_through(22, 8, {test_member_id(2)}));
+    auto const r3 = commit_entry(CraftEntryType::CompactThrough, serialize_compact_through(22, 9, {test_member_id(2)}));
+    ASSERT_EQ(dev_->retention_round_for_test(), r3);
+    EXPECT_TRUE(dev_->known_behind_for_test(test_member_id(2), 22));
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(2), r2, 10));
+    EXPECT_FALSE(dev_->known_behind_for_test(test_member_id(2), 22));
+}
+
+// A release that finds no pin (pruned, or released in an image a restart replays the log under) leaves its W unknown:
+// the round under way doesn't record its owner behind.
+TEST_F(CraftRetentionRoundTest, AReleaseWithNoPinKeepsTheOwnerUnrecorded) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    auto const entry = leader_round();
+    commit_entry(CraftEntryType::ReleaseOwner, serialize_release_owner(test_member_id(2), /*entry=*/5));
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    proposer_.positions = {replied_at(1, 40), replied_at(2, 18)};
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6) << "member 2 still behind: the release doesn't exempt it";
+    EXPECT_FALSE(dev_->known_behind_for_test(test_member_id(2), 21));
+}
+
+// A snapshot install forgets the last completed round's record, and a round it covers; a round after it is kept, and
+// the member says it compacted for it, its log starting past `through`.
+TEST_F(CraftRetentionRoundTest, AnInstallDropsTheRecordAndACoveredRound) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    auto const entry = leader_round();
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    dev_->tend_retention();
+    ASSERT_EQ(dev_->retention_cut(), 6);
+    auto const r2 = commit_entry(CraftEntryType::CompactThrough, serialize_compact_through(22, 8, {test_member_id(2)}));
+    ASSERT_TRUE(dev_->known_behind_for_test(test_member_id(2), 22));
+    proposer_.leader = false;
+    auto const install = [this](int64_t idx) {
+        auto const p = dev_->begin_snapshot_install(std::chrono::seconds{1}, idx);
+        ASSERT_TRUE(p) << p.error().message();
+        craft_snapshot::snapshot_meta meta{.raft_idx = idx,
+                                           .tuple = craft_snapshot::control_tuple{.data_watermark = -1}};
+        ASSERT_TRUE(dev_->complete_snapshot_install(meta, /*w_hi=*/-1, *p, /*control_only=*/true));
+    };
+    install(r2 - 1);
+    EXPECT_FALSE(dev_->known_behind_for_test(test_member_id(2), 22)) << "the record is forgotten";
+    EXPECT_EQ(dev_->retention_round_for_test(), r2) << "a round after the snapshot is kept";
+    auto const n = proposer_.proposed.size();
+    dev_->tend_retention();
+    ASSERT_EQ(proposer_.proposed.size(), n + 1);
+    auto const ack = proposed_ack(n);
+    ASSERT_TRUE(ack);
+    EXPECT_EQ(ack->round, r2);
+
+    auto const r3 = commit_entry(CraftEntryType::CompactThrough, serialize_compact_through(22, 9, {test_member_id(2)}));
+    install(r3);
+    EXPECT_EQ(dev_->retention_round_for_test(), -1) << "a round the snapshot covers is dropped";
+}
+
 // ── a move's joiner and the reclaim (resync-plan step 1) ──
 
 // Without the cap nothing compacts the log until a move asks: then the leader compacts it through its newest Sync,

@@ -1328,6 +1328,18 @@ public:
     void note_log_compacted(LogCompactedEntry const& ack);
     void apply_retention_cut(int64_t round, int64_t cut);
     int64_t retention_cut() const;
+    // An election, noted as HomeStore reports it, before on_become_leader() runs (later, on a worker): until it has,
+    // the retention rounds plan and cut nothing, as the peer indexes recorded are the last leadership's.
+    void note_election() { elections_noted_.fetch_add(1, std::memory_order_acq_rel); }
+    // The last completed round's record, and the round under way's entry (-1 if none).
+    bool known_behind_for_test(craft::peer_id_t const& m, int64_t through) const {
+        std::lock_guard lk{state_mu_};
+        return was_behind_locked(m, through);
+    }
+    int64_t retention_round_for_test() const {
+        std::lock_guard lk{state_mu_};
+        return retention_round_ ? retention_round_->entry : -1;
+    }
     // Whether the pin of the snapshot {raft_idx, digest} still holds, after dropping the pins past their age or slot
     // cap: a donor serves the snapshot only while it does.
     bool holds_retain_pin(int64_t raft_idx, uint32_t digest);
@@ -2716,8 +2728,10 @@ private:
         bool cut_applied{false};
     };
     std::optional< RetentionRound > retention_round_;
-    int64_t retention_cut_{-1};     // apply_retention_cut()
-    int64_t installed_through_{-1}; // the highest RAFT index a snapshot installed here covered
+    int64_t retention_cut_{-1};                  // apply_retention_cut()
+    int64_t installed_through_{-1};              // the highest RAFT index a snapshot installed here covered
+    std::atomic< uint64_t > elections_noted_{0}; // note_election()
+    uint64_t elections_handled_{0};              // the elections on_become_leader() ran for
     // The last round whose cut applied: its CompactThrough's log index, its `through` and cut, and the members it named
     // behind that didn't say they compacted for it. Kept apart from retention_round_, which a newer round replaces
     // before it completes: such a member is known behind until it says it compacted for this round or a newer one

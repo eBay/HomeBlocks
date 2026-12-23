@@ -129,6 +129,8 @@ void CraftGroupListener::on_become_leader(homestore::group_id_t const&) {
             return e.second->st.load() == pin_round::state::releasing && e.second->release_unknown.load();
         });
     }
+    // At once: on_become_leader() runs later, on a worker (CraftReplDev::note_election()).
+    if (auto const dev = craft_device()) dev->note_election();
     hb_->on_craft_group_leader(group_id_);
 }
 
