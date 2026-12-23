@@ -548,16 +548,16 @@ each decided as it commits:
   snapshot brought past `through`. Every member takes part, whatever its own cap; only a leader's cap plans a round.
 - **`RetentionCut{round, cut}`** (15). Once every member has said it compacted, but the ones still behind, the leader
   proposes the cut: the round's, at most the lowest `commit_lsn` the members said, so it passes no member current on
-  RAFT. Still behind takes evidence: an index the leader trusts below `through`, or, with no index trusted and no
-  reply since the leader's election, being named behind in the last completed round without saying it compacted since
-  or pinning a snapshot at or past its cut. A member named behind with a snapshot pinned at or past the cut applied,
-  before the round or during it, isn't recorded behind; past `through` it still says it compacted, as the snapshot may
-  be from before it. A member that installs a snapshot forgets the last completed round's record and a round the
-  snapshot covers (it may cover what cleared or acknowledged it). A release that finds no pin (pruned, or released in
-  an image a restart replays the log under) leaves the owner unrecorded too. A leader plans and cuts nothing between an
-  election and its handling of the notice: the indexes it recorded until then are the last leadership's. The leader itself always says it compacted. A round is
-  planned at most once per interval. Each member applies
-  the cut as it commits; a cut only rises, and passes no member while `craft_snapshot_enabled` or
+  RAFT. Still behind takes evidence: an index the leader trusts below `through`, or, with no index trusted, being
+  named behind in this leadership's last completed round and silent since its cut. That record is the leader's own,
+  kept from the cut it applied while leading and dropped at any election: another member's may lack what cleared a
+  member (a snapshot it installed, an image a restart replays the log under). A member leaves it once it says it
+  compacted for that round or a later one, or pins a snapshot since. A member named behind that pinned a snapshot
+  before the round or during it isn't recorded; past `through` it still says it compacted, as the snapshot may be from
+  before it. A member that installs a snapshot drops a round the snapshot covers. A leader plans and cuts nothing
+  between an election and its handling of the notice, nor on the indexes of an earlier election's notice handled late.
+  The leader itself always says it compacted. A round is planned at most once per interval. Each member applies the
+  cut as it commits; a cut only rises, and passes no member while `craft_snapshot_enabled` or
   `craft_log_compaction_enabled` is off.
 
 `craft_log_compaction_enabled` and `craft_snapshot_enabled` both on run the rounds (on by default); either off, the
@@ -690,8 +690,9 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
   to succeed once two of three members have it, the third joining when it is back (tracked with S8 in
   [subtasks.md](subtasks.md)).
 - The retention cap is off by default: it can't tell a silent member from a slow one, so a slow member a round names
-  behind then needs a snapshot it might not have needed. A member silent since before the leader was elected, and
-  not named behind in a completed round, keeps the leader from planning one: the cap waits for it.
+  behind then needs a snapshot it might not have needed. A member silent since before the leader was elected keeps
+  the leader from planning a round, even one an earlier leader's round named behind: the cap waits for it (or a
+  partition move) after every election.
 - A retention round has a narrow window it doesn't close (ponytail): a member that installs a snapshot past `through`
   and goes silent before its own pin (`RetainOwner`) commits can be passed with slots to fetch below the cut.
 - A trusted index is the last one a member replied with: a reply delayed in the network can show a member below

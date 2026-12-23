@@ -1835,12 +1835,15 @@ void CraftReplDev::on_become_leader() {
         // claim_log_compaction() trusts a member's index once the member replied since then and the index changed since
         // it was read: it may be from an earlier term, and a reply may be to a vote. Until then, the member has nothing
         // past log_idx that matches this member's log.
-        led_since_ = since;
-        elections_handled_ = std::max(elections_handled_, noted);
-        elected_log_idx_ = log_idx;
-        elected_peer_idx_.clear();
-        for (auto const& p : positions)
-            elected_peer_idx_[p.id] = p.idx;
+        // Handlers run on workers, in any order: one for an earlier election than a handled one leaves its baseline.
+        if (noted >= elections_handled_) {
+            led_since_ = since;
+            elections_handled_ = noted;
+            elected_log_idx_ = log_idx;
+            elected_peer_idx_.clear();
+            for (auto const& p : positions)
+                elected_peer_idx_[p.id] = p.idx;
+        }
         // A compaction done for a joiner under an earlier leadership says nothing of this one's log; one claimed then
         // and done after credits no joiner (log_compaction_done()).
         trim_for_.reset();
@@ -6449,8 +6452,7 @@ CraftReplDev::behind_members_locked(CraftRaftProposer const& proposer,
         auto const p = std::ranges::find(positions, m, &CraftRaftProposer::PeerLogPosition::id);
         if (p != positions.end() && peer_index_current_locked(*p, led_for)) {
             if (p->idx < through) behind.push_back(m);
-        } else if ((p == positions.end() || p->since_reply > led_for) && was_behind_locked(m, through)) {
-            // Silent since the election: replying, it would be back, maybe by a snapshot that left no evidence.
+        } else if (was_behind_locked(m, through, p == positions.end() ? nullptr : &*p, read)) {
             behind.push_back(m);
         } else {
             // Replying, but nuraft's election entry was the last append it took: on an idle partition nothing moves
@@ -6463,9 +6465,23 @@ CraftReplDev::behind_members_locked(CraftRaftProposer const& proposer,
 }
 
 // A completed round left no log holding its Syncs but the ones of the members it named behind: such a member gets past
-// it only by a snapshot, after which it replies, and says it compacted if the round is still the last one.
-bool CraftReplDev::was_behind_locked(craft::peer_id_t const& m, int64_t through) const {
-    return completed_behind_ && completed_behind_->through <= through && completed_behind_->members.contains(m);
+// it only by a snapshot, after which it replies, and says it compacted if the round is still the last one. Recorded by
+// the leader that cut, for its own leadership only: another member's record may lack the entries that cleared one.
+bool CraftReplDev::recorded_behind_locked(craft::peer_id_t const& m, int64_t through) const {
+    return completed_behind_ && completed_behind_->gen == leadership_gen_ && completed_behind_->through <= through &&
+        completed_behind_->members.contains(m);
+}
+
+// Behind still only while silent since the cut: a member that replied since is back, maybe by a snapshot that left no
+// evidence, and its index decides once it moves.
+bool CraftReplDev::was_behind_locked(craft::peer_id_t const& m, int64_t through,
+                                     CraftRaftProposer::PeerLogPosition const* p,
+                                     std::chrono::steady_clock::time_point read) const {
+    if (!recorded_behind_locked(m, through)) return false;
+    if (!p) return true;
+    auto const since_cut = std::chrono::duration_cast< std::chrono::microseconds >(
+        std::max(read - completed_behind_->at, std::chrono::steady_clock::duration::zero()));
+    return p->since_reply > since_cut;
 }
 
 std::optional< int64_t > CraftReplDev::claim_retention_plan(CraftRaftProposer& proposer,
@@ -6601,11 +6617,11 @@ void CraftReplDev::tend_retention() {
                 }
                 auto const p = std::ranges::find(positions, m, &CraftRaftProposer::PeerLogPosition::id);
                 bool const trusted = p != positions.end() && peer_index_current_locked(*p, led_for);
-                bool const silent = p == positions.end() || p->since_reply > led_for;
                 // A return pin isn't one: the snapshot may be from before `through`, and the member may hold the Sync
                 // since. Past it, the member compacts for the round and says so.
                 bool const still_behind = m != me && r->behind.contains(m) &&
-                    (trusted ? p->idx < r->through : silent && was_behind_locked(m, r->through));
+                    (trusted ? p->idx < r->through
+                             : was_behind_locked(m, r->through, p == positions.end() ? nullptr : &*p, read));
                 if (!still_behind) {
                     complete = false;
                     break;
@@ -6679,20 +6695,25 @@ void CraftReplDev::note_log_compacted(LogCompactedEntry const& ack) {
 void CraftReplDev::apply_retention_cut(int64_t round, int64_t cut) {
     // Into HomeStore: outside the lock.
     std::optional< craft::peer_id_t > me;
-    if (raft_proposer_) me = raft_proposer_->my_id();
+    bool leading = false;
+    if (raft_proposer_) {
+        me = raft_proposer_->my_id();
+        leading = raft_proposer_->is_leader();
+    }
     {
         std::lock_guard lk{state_mu_};
         if (retention_round_ && retention_round_->entry == round && !retention_round_->cut_applied) {
             retention_round_->cut_applied = true;
-            CompletedBehind done{
-                .entry = retention_round_->entry, .through = retention_round_->through, .cut = cut, .members = {}};
-            // Nor one that pinned a snapshot at or past the cut applied: it needs nothing below it.
-            for (auto const& m : retention_round_->behind) {
-                auto const w = retention_round_->returned.find(m);
-                if (!retention_round_->compacted.contains(m) &&
-                    (w == retention_round_->returned.end() || w->second < cut))
+            CompletedBehind done{.entry = retention_round_->entry,
+                                 .through = retention_round_->through,
+                                 .cut = cut,
+                                 .members = {},
+                                 .gen = leadership_gen_,
+                                 .at = std::chrono::steady_clock::now()};
+            // Nor one that pinned a snapshot, before the round or during it: it was back, wherever its W.
+            for (auto const& m : retention_round_->behind)
+                if (!retention_round_->compacted.contains(m) && !retention_round_->returned.contains(m))
                     done.members.insert(m);
-            }
             // The leader took this member as behind, yet it commits the cut, with no snapshot past the round: from a
             // log compacted past it, or a reply the leader read late (its index trails the member's own). In the latter
             // the other logs may not hold the slots it lacks above its commit_lsn, and no snapshot comes: a partition
@@ -6701,7 +6722,13 @@ void CraftReplDev::apply_retention_cut(int64_t round, int64_t cut) {
                 LOGE("retention round at {} complete, naming this member behind its RAFT index {}: past it now "
                      "(commit_lsn {}), it may lack slots the others reclaim; if reads fail, move this partition",
                      round, retention_round_->through, state_.commit_lsn);
-            completed_behind_ = std::move(done);
+            // Only the leader keeps it: a follower's may lack what cleared a member (an install, an image a restart
+            // replays under), and it would exempt that member once it leads.
+            if (leading) {
+                completed_behind_ = std::move(done);
+            } else {
+                completed_behind_.reset();
+            }
         }
         if (cut <= retention_cut_) return;
         LOGW("retention round at {} complete: the cap may reclaim up to {}, past members that get a snapshot once back",
@@ -8835,11 +8862,10 @@ void CraftReplDev::pin_owner(boost::uuids::uuid const& owner, int64_t w, int64_t
 void CraftReplDev::commit_owner_pin(boost::uuids::uuid const& owner, int64_t w, int64_t entry) {
     {
         std::lock_guard lk{state_mu_};
-        // Its pin is at a snapshot's W, at or past a completed round's cut: a snapshot brought it past that round. In
-        // log order, so every member clears it alike.
-        if (completed_behind_ && w >= completed_behind_->cut && completed_behind_->members.erase(owner))
-            LOGI("retention: member {} pinned W={} past the last completed round's cut {}: no longer known behind",
-                 boost::uuids::to_string(owner), w, completed_behind_->cut);
+        // It pins a snapshot it took after the last completed round's cut: it is back, wherever its W.
+        if (completed_behind_ && entry > completed_behind_->entry && completed_behind_->members.erase(owner))
+            LOGI("retention: member {} pinned W={} since the last completed round: no longer known behind",
+                 boost::uuids::to_string(owner), w);
         // For the round under way, its highest W, kept with the round: a release before the cut doesn't undo it.
         if (retention_round_ && !retention_round_->cut_applied && retention_round_->behind.contains(owner)) {
             auto const [it, added] = retention_round_->returned.try_emplace(owner, w);
@@ -8871,9 +8897,11 @@ void CraftReplDev::release_owner(boost::uuids::uuid const& owner, int64_t entry,
         auto const it = owner_pins_.find(owner);
         // No pin to release: pruned, or released in an image saved after this entry, which a restart replays the log
         // under. Its W is unknown then: a round under way naming the owner behind doesn't record it behind.
-        if ((it == owner_pins_.end() || !it->second.committed) && retention_round_ && !retention_round_->cut_applied &&
-            retention_round_->behind.contains(owner))
-            retention_round_->returned[owner] = std::numeric_limits< int64_t >::max();
+        if (it == owner_pins_.end() || !it->second.committed) {
+            if (retention_round_ && !retention_round_->cut_applied && retention_round_->behind.contains(owner))
+                retention_round_->returned[owner] = std::numeric_limits< int64_t >::max();
+            if (completed_behind_) completed_behind_->members.erase(owner);
+        }
         // A pin a later RetainOwner took isn't this release's: its owner releases that one in turn.
         if (it == owner_pins_.end() || !it->second.committed || it->second.committed->second > entry) return;
         it->second.committed.reset();

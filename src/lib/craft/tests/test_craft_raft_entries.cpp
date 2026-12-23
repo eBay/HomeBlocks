@@ -6049,21 +6049,21 @@ TEST_F(CraftRetentionRoundTest, ARoundIsPlannedAtMostOncePerInterval) {
     EXPECT_EQ(round->behind, std::vector< craft::peer_id_t >{test_member_id(2)});
 }
 
-// A member a completed round named behind that pins a snapshot at or past the round's cut got past it by that snapshot:
-// it is no longer known behind, and a plan made before isn't proposed.
-TEST_F(CraftRetentionRoundTest, AMemberPinningASnapshotPastACompletedCutIsntKnownBehind) {
+// A member a completed round named behind that pins a snapshot since is back, wherever its W: it is no longer known
+// behind, and a plan made before isn't proposed.
+TEST_F(CraftRetentionRoundTest, AMemberPinningASnapshotSinceACompletedRoundIsntKnownBehind) {
     RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
     capped();
     auto const entry = leader_round();
     commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
     dev_->tend_retention();
     ASSERT_EQ(dev_->retention_cut(), 6);
-    commit_entry(CraftEntryType::RetainOwner, serialize_retain_owner(test_member_id(2), /*w=*/5));
     RetentionSettings::set(/*slots=*/2, /*interval_s=*/0);
     proposer_.positions = {replied_at(1, 40), silent_at(2, 17)};
-    EXPECT_EQ(dev_->claim_log_compaction(), 22) << "a pin below the cut: still known behind";
+    EXPECT_EQ(dev_->claim_log_compaction(), 22) << "silent since the cut: known behind";
     dev_->log_compaction_done(22, /*done=*/true);
-    commit_entry(CraftEntryType::RetainOwner, serialize_retain_owner(test_member_id(2), /*w=*/6));
+    commit_entry(CraftEntryType::RetainOwner, serialize_retain_owner(test_member_id(2), /*w=*/5));
+    EXPECT_FALSE(dev_->known_behind_for_test(test_member_id(2), 22)) << "a pin below the cut all the same";
     auto const n = proposer_.proposed.size();
     dev_->tend_retention();
     EXPECT_EQ(proposer_.proposed.size(), n) << "member 2 may be anywhere now";
@@ -6135,22 +6135,36 @@ TEST_F(CraftRetentionRoundTest, AMemberPinnedBeforeTheRoundIsntRecordedBehind) {
     EXPECT_FALSE(dev_->claim_log_compaction()) << "member 2 isn't recorded behind";
 }
 
-// The last completed round's record exempts only a member silent since the election: one that replies is back, maybe by
-// a snapshot that left no evidence. Its index unmoved, it holds the plan and is nudged.
-TEST_F(CraftRetentionRoundTest, AMemberRecordedBehindThatRepliesIsntTakenAsBehind) {
+// The last completed round's record is the leadership's that cut: another member's may lack what cleared a member, and
+// a new leadership, this member's own included, starts without one. A member silent since is then unplaced.
+TEST_F(CraftRetentionRoundTest, TheRecordOfACompletedRoundIsTheLeadershipsOwn) {
     RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
     capped();
     auto const entry = leader_round();
     commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
     dev_->tend_retention();
     ASSERT_EQ(dev_->retention_cut(), 6);
-    dev_->on_become_leader(); // member 2's 17 is from before it
+    EXPECT_TRUE(dev_->known_behind_for_test(test_member_id(2), 22));
+    dev_->on_become_leader();
+    EXPECT_FALSE(dev_->known_behind_for_test(test_member_id(2), 22)) << "a new leadership";
     RetentionSettings::set(/*slots=*/2, /*interval_s=*/0);
-    proposer_.positions = {replied_at(1, 40), replied_at(2, 17)};
-    EXPECT_FALSE(dev_->claim_log_compaction()) << "replying: not taken as behind";
-    EXPECT_TRUE(dev_->take_index_nudge());
     proposer_.positions = {replied_at(1, 40), silent_at(2, 17)};
-    EXPECT_EQ(dev_->claim_log_compaction(), 22) << "silent since the election: behind still";
+    EXPECT_FALSE(dev_->claim_log_compaction()) << "member 2 is unplaced";
+}
+
+// A follower applying the cut records nothing: once leading, it would exempt a member on a record that may lack what
+// cleared it.
+TEST_F(CraftRetentionRoundTest, AFollowerRecordsNoCompletedRound) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    capped();
+    proposer_.leader = false;
+    auto const entry =
+        commit_entry(CraftEntryType::CompactThrough, serialize_compact_through(21, 6, {test_member_id(2)}));
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(0), entry, 10));
+    commit_entry(CraftEntryType::LogCompacted, serialize_log_compacted(test_member_id(1), entry, 10));
+    commit_entry(CraftEntryType::RetentionCut, serialize_retention_cut(entry, 6));
+    ASSERT_EQ(dev_->retention_cut(), 6);
+    EXPECT_FALSE(dev_->known_behind_for_test(test_member_id(2), 22));
 }
 
 // Elected again, the notice not handled yet (on_become_leader() runs later, on a worker): the indexes recorded are the

@@ -1334,7 +1334,7 @@ public:
     // The last completed round's record, and the round under way's entry (-1 if none).
     bool known_behind_for_test(craft::peer_id_t const& m, int64_t through) const {
         std::lock_guard lk{state_mu_};
-        return was_behind_locked(m, through);
+        return recorded_behind_locked(m, through);
     }
     int64_t retention_round_for_test() const {
         std::lock_guard lk{state_mu_};
@@ -2732,19 +2732,26 @@ private:
     int64_t installed_through_{-1};              // the highest RAFT index a snapshot installed here covered
     std::atomic< uint64_t > elections_noted_{0}; // note_election()
     uint64_t elections_handled_{0};              // the elections on_become_leader() ran for
-    // The last round whose cut applied: its CompactThrough's log index, its `through` and cut, and the members it named
-    // behind that didn't say they compacted for it. Kept apart from retention_round_, which a newer round replaces
-    // before it completes: such a member is known behind until it says it compacted for this round or a newer one
-    // through as far, or pins a snapshot at or past the cut (commit_owner_pin()).
+    // The last round whose cut this member applied while leading: its CompactThrough's log index, its `through` and
+    // cut, and the members it named behind that didn't say they compacted for it nor pinned a snapshot at or past the
+    // cut. Kept apart from retention_round_, which a newer round replaces before it completes, and for this leadership
+    // only. Such a member is known behind while silent since the cut, until it says it compacted for this round or a
+    // later one, or pins a snapshot since (commit_owner_pin()).
     struct CompletedBehind {
         int64_t entry{-1};
         int64_t through{-1};
         int64_t cut{-1};
         std::set< craft::peer_id_t > members;
+        uint64_t gen{0};                            // the leadership that cut: another's doesn't use it
+        std::chrono::steady_clock::time_point at{}; // applied here
     };
     std::optional< CompletedBehind > completed_behind_;
-    // Whether the last completed round named `m` behind, at or before `through`, and it hasn't said it compacted since.
-    bool was_behind_locked(craft::peer_id_t const& m, int64_t through) const;
+    // Whether this leadership's last completed round named `m` behind, at or before `through`, and it hasn't said it
+    // compacted since.
+    bool recorded_behind_locked(craft::peer_id_t const& m, int64_t through) const;
+    // Recorded, and silent since the cut by its position `p` read at `read` (no position: silent).
+    bool was_behind_locked(craft::peer_id_t const& m, int64_t through, CraftRaftProposer::PeerLogPosition const* p,
+                           std::chrono::steady_clock::time_point read) const;
     // A leader's round, planned and compacted for before it proposes it (tend_retention()), under the leadership that
     // planned it.
     struct RetentionPlan {
