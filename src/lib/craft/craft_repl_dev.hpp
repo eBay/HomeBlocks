@@ -1589,6 +1589,7 @@ public:
 
     // Faults the partition, as a failure would.
     void fault_for_test() { fault(); }
+    void set_installing_for_test(bool on) { installing_.store(on, std::memory_order_release); }
     // An op admitted before a barrier went up, still running: the barrier's drain waits for it.
     void add_active_ops_for_test(int64_t n) { active_ops_.fetch_add(n); }
 #endif
