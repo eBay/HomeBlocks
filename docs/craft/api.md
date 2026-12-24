@@ -521,23 +521,55 @@ frontier is persisted, on each `keep_alive`, after a Sync's frees, and every sec
 A member that stops committing holds `all_committed_lsn`, and with it every member's journal. The retention cap,
 `craft_journal_retention_slots` (0, off, by default), bounds that: a member's reclaim may go past `all_committed_lsn` up
 to that many slots below its tail, though never past the newest `SyncRSCommitLSN` it applied since it started and above
-any snapshot it installed since, the other bounds above, or a snapshot's `RetainFrom` pin. A member the cap passed needs
-a snapshot once back. With `craft_log_compaction_enabled` and `craft_snapshot_enabled` on (both on by default; either off, that
-member stays behind until a partition move replaces it), the leader compacts its RAFT log (HomeStore's
-`trigger_snapshot_creation()`) through the first `SyncRSCommitLSN` at or above the reclaimed slots (the reclaim stops at
-the newest) once a member has lacked that Sync for `craft_log_compaction_interval_s` (60 s): exactly the members without
-it are then behind the log, and nuraft sends them a snapshot. Never past a snapshot still pinned (`RetainFrom`), whose
-receiver goes on from the entry after it, at most once per interval, and one compaction at a time on a node, the groups
-in turn. That bounds what a compaction asks for: nuraft compacts on the snapshot it takes, as on each of its own, up to
-HomeStore's truncation boundary, which is past a pinned snapshot only for a receiver that joined, or lost its log, after
-the members' indexes raised it there. That receiver gets a newer snapshot once it has installed the pinned one. A
-snapshot the log is compacted past, or being compacted past, isn't served: nuraft sends the newer one the compaction
-takes. A compaction whose snapshot can't be served (committing went on as it was captured) runs again an interval later,
-and counts as having compacted the log all the same: HomeStore compacts on that snapshot too. A leader trusts a member's
-position only once the member has replied to it and the position has moved since the election: nuraft keeps the index
-from any earlier term the leader led, of entries its log may have lost since, and a reply to a vote leaves it there. A
-member whose position isn't trusted counts as lacking the Sync until the log is compacted past the leader's log at the
-election.
+any snapshot it installed since, the other bounds above, a snapshot's `RetainFrom` pin, or the cut of the last retention
+round it applied. Without a cut, the cap passes no member.
+
+### Retention cap
+
+A member the cap passes lacks slots no journal holds any more. Back, RAFT alone would send it the Syncs it missed, and
+it would fetch slots nobody has (C2). So the order is compact first, then reclaim: the cap passes a member only once no
+member's RAFT log holds the Sync it lacks, and whichever member leads can then only send it a snapshot. Three entries,
+each decided as it commits:
+
+- **`CompactThrough{through, cut, behind}`** (13). A leader whose journal is past the cap plans a round: `cut`, the
+  slot the cap would reclaim to; `through`, the RAFT index of the first Sync at or above it; `behind`, the members
+  whose index it trusts and is below `through`, plus the ones named behind in the last completed round that
+  haven't replied since. A member whose position is neither keeps the leader from planning: it might be past
+  `through` with slots below the cut still to fetch. Nor is there a round with no member behind. The leader compacts
+  its own log through `through` first, then proposes the round.
+
+  A leader trusts a member's position only once the member has replied to it and the position has moved since the
+  election: nuraft keeps the index from any earlier term the leader led, of entries its log may have lost since, and a
+  reply to a vote leaves it there.
+- **`LogCompacted{member, round, commit_lsn}`** (14). Each member, on the round's commit, compacts its own log through
+  `through` (HomeStore's `trigger_snapshot_creation()`, waiting for the commit, so that the checkpoint it forces bounds
+  the compaction there) and, once a snapshot taken then says it did, proposes this entry with its `commit_lsn`. A
+  member named behind that committed the round is past `through` on RAFT by then, and says so too; so does one a
+  snapshot brought past `through`, once its own compaction for the round ran (NuRaft compacts an installed member's
+  log only after the install returns). Every member takes part, whatever its own cap; only a leader's cap plans a round.
+- **`RetentionCut{round, cut}`** (15). Once every member has said it compacted, but the ones still behind, the leader
+  proposes the cut: the round's, at most the lowest `commit_lsn` the members said, so it passes no member current on
+  RAFT. Still behind takes evidence: an index the leader trusts below `through`, or, with no index trusted, being
+  named behind in this leadership's last completed round and silent since its cut. That record is the leader's own,
+  kept from a cut it proposed and applied in the same leadership, and dropped at any election: another member's may lack what cleared a
+  member (a snapshot it installed, an image a restart replays the log under). A member leaves it once it says it
+  compacted for that round or a later one, or pins a snapshot since. A member named behind that pinned a snapshot
+  before the round or during it isn't recorded; past `through` it still says it compacted, as the snapshot may be from
+  before it. A member that installs a snapshot drops a round the snapshot covers. A leader plans and cuts nothing
+  between an election and its handling of the notice, nor on the indexes of an earlier election's notice handled late.
+  The leader itself always says it compacted. A round is planned at most once per interval. Each member applies the
+  cut as it commits; a cut only rises, and passes no member while `craft_snapshot_enabled` or
+  `craft_log_compaction_enabled` is off.
+
+`craft_log_compaction_enabled` and `craft_snapshot_enabled` both on run the rounds (on by default); either off, the
+cap passes no member. A compaction runs one at a time on a node, the groups in turn, at most once per interval for a
+group, and never past a snapshot still pinned (`RetainFrom`), whose receiver goes on from the entry after it; one whose
+snapshot can't be served (committing went on as it was captured) runs again an interval later, and its member says
+nothing until one can. A snapshot the log is compacted past isn't served: nuraft sends the newer one the compaction
+takes. A round not complete four intervals (`craft_log_compaction_interval_s`, at least a second) after
+it committed is planned anew, with the members' positions then. Nothing of a round is saved: a restart forgets it and
+the cut, but for the entries its log replays (a replayed cut was safe when it committed, and the logs it relied on
+only compact further), and the cap waits for the next one. The entries need every member on 6.0.66 or newer: set the cap only after.
 
 ### Proposals and leadership
 
@@ -600,8 +632,8 @@ a restart also removes a replica whose group is gone.
 
 ### Snapshots and member changes
 
-HomeStore compacts each group's RAFT log, and with `craft_log_compaction_enabled` on the leader compacts it past a member
-the retention cap left behind (see Journal reclaim). A member behind the compaction is sent a snapshot while
+HomeStore compacts each group's RAFT log, and with `craft_log_compaction_enabled` on each member compacts its own past
+the members a retention round leaves behind (see Retention cap). A member behind the compaction is sent a snapshot while
 `craft_snapshot_enabled` is on (on by default since 6.0.56; an upgrade from 6.0.45 or older turns it off on every member
 until each runs a version that installs snapshots, since an older one stops its process when sent one); off, it stays
 behind until a partition move replaces it. From 6.0.56 a donor names itself in the snapshot's first object, so a receiver
@@ -629,8 +661,8 @@ member leaving; the members left drop its endpoint from the exposure.
 
 Each member reports its own view. The node's `homeblocks` group counts:
 
-- `craft_log_compactions`: compactions past a member the retention cap left behind that this node, leading,
-  completed, each with a snapshot to serve.
+- `craft_log_compactions`: compactions this node completed for a retention round or a move's joiner, each with a
+  snapshot to serve.
 - `craft_snapshot_objects_sent`, `craft_snapshot_bytes_sent`, `craft_snapshot_read_errors`: what this node served as a
   snapshot's donor.
 - `craft_snapshot_installs`: snapshots this node received and installed in full, at the transfer's end or, after a
@@ -646,7 +678,8 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
 | `craft_catch_up_reclaimed_below` | A responder in the current catch-up had reclaimed the dLSNs below this: they need a snapshot, not a fetch (-1: none). The interim signal for a member current on RAFT but behind the reclaimed journal (C2) |
 | `craft_owner_pins_pruned` | Members' own journal pins (RetainOwner) this member dropped because each held more than `craft_retain_max_slots` slots, since the process started. Each such member may lack reclaimed slots and need a snapshot or a partition move |
 | `craft_journal_floor` | The journal holds nothing at or below this dLSN |
-| `craft_log_compacted_through` | The RAFT index this member, leading, last compacted the log through, since the process started (-1: none) |
+| `craft_log_compacted_through` | The RAFT index this member last compacted its log through, or installed a snapshot at, since the process started (-1: none) |
+| `craft_retention_cut` | The dLSN the last retention round lets this member's reclaim reach past `all_committed_lsn`, since the process started (-1: none) |
 | `craft_member_lag_raft_entries` | On a leader ready for traffic, the RAFT entries the member furthest behind lacks; 0 elsewhere |
 | `craft_snapshot_installing` | 1 while this member installs a snapshot |
 | `craft_snapshot_regions_installed`, `craft_snapshot_regions` | The install's progress, as installed-and-durable regions of the snapshot's (0 of 0 for a control-only install, and for a barrier a restart restored until the transfer resumes) |
@@ -657,14 +690,22 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
   gives up on one it can't reach, and the receiver then rolls the create back. The partition contract wants the create
   to succeed once two of three members have it, the third joining when it is back (tracked with S8 in
   [subtasks.md](subtasks.md)).
-- The retention cap is off by default, and each member's own: it can't tell a silent member from a slow one, so a
-  slow member it passes then needs a snapshot it might not have needed. With the compaction on, a member that doesn't
-  reply to a new leader for `craft_log_compaction_interval_s` is sent one too.
-- The compaction only catches a member that lacks a Sync, once it has lacked it for `craft_log_compaction_interval_s`
-  (and, when the last snapshot is at the last RAFT commit already, at the next RAFT entry). A member back before then
-  is sent the Syncs it lacks and leaves the slots its peers reclaimed missing, its `commit_lsn` stopped below them:
-  nothing sends it a snapshot yet. That needs the explicit trigger of [resync.md](resync.md) §4.9 (C2, #198), and the
-  cap isn't to be enabled before it lands.
+- The retention cap is off by default: it can't tell a silent member from a slow one, so a slow member a round names
+  behind then needs a snapshot it might not have needed. A member silent since before the leader was elected keeps
+  the leader from planning a round, even one an earlier leader's round named behind: the cap waits for it (or a
+  partition move) after every election.
+- A retention round has a narrow window it doesn't close (ponytail): a member that installs a snapshot past `through`
+  and goes silent before its own pin (`RetainOwner`) commits can be passed with slots to fetch below the cut.
+- A member acknowledges its compaction once HomeStore's `trigger_snapshot_creation()` took a snapshot at or past
+  `through`. If NuRaft's own compaction ran at the same moment, HomeStore skips the manual compact as already done while
+  NuRaft's truncation may still be under way; a crash before that truncation completes can leave the member's log
+  holding the Syncs after the cut. HomeStore exposes no log start to confirm against (a HomeStore change).
+- A trusted index is the last one a member replied with: a reply delayed in the network can show a member below
+  `through` that has the Syncs since. The cut then passes it with no snapshot coming, and it may lack slots the others
+  reclaim. It logs an error as it commits a cut whose round named it behind; a partition move rebuilds it.
+- A member whose installed snapshot covers a round's `CompactThrough` has no round to answer (a snapshot carries
+  none): the leader, seeing it past `through`, waits for its `LogCompacted` until it plans the round anew, four
+  intervals later.
 - A group whose leader stops while another member installs a snapshot it began right after its own start has no
   leader until the old one is back. nuraft skips a receiving member's election timeouts, and only its own timeout
   clears the "heard from a leader" state its start set, so it denies every pre-vote until the install ends, which needs

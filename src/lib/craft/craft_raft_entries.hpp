@@ -89,9 +89,11 @@ namespace homeblocks {
 // first draft had RetainFrom 3 and ReleaseRetain 4; LoginAborted took 3). ReleaseRetain comes after the newest type,
 // DeleteVolume (9).
 // RetainOwner and ReleaseOwner (11, 12) are a receiver's own pin (CraftReplDev::tend_own_pin()).
+// CompactThrough, LogCompacted and RetentionCut (13 to 15) are a retention cap round (CraftReplDev::tend_retention()).
 ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN = 0, InternalLogin = 1, CreateVolume = 2, LoginAborted = 3,
      RetainFrom = 4, AddExposure = 5, AddEndpoint = 6, RemExposure = 7, InternalLogout = 8, DeleteVolume = 9,
-     ReleaseRetain = 10, RetainOwner = 11, ReleaseOwner = 12);
+     ReleaseRetain = 10, RetainOwner = 11, ReleaseOwner = 12, CompactThrough = 13, LogCompacted = 14,
+     RetentionCut = 15);
 static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogin) == 1 &&
                   static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2 &&
@@ -104,7 +106,10 @@ static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::DeleteVolume) == 9 &&
                   static_cast< uint8_t >(CraftEntryType::ReleaseRetain) == 10 &&
                   static_cast< uint8_t >(CraftEntryType::RetainOwner) == 11 &&
-                  static_cast< uint8_t >(CraftEntryType::ReleaseOwner) == 12,
+                  static_cast< uint8_t >(CraftEntryType::ReleaseOwner) == 12 &&
+                  static_cast< uint8_t >(CraftEntryType::CompactThrough) == 13 &&
+                  static_cast< uint8_t >(CraftEntryType::LogCompacted) == 14 &&
+                  static_cast< uint8_t >(CraftEntryType::RetentionCut) == 15,
               "CraftEntryType values are persisted in the RAFT log: append new types, never reorder them");
 
 // ─── header blob ─────────────────────────────────────────────────────────────
@@ -247,6 +252,34 @@ struct ReleaseOwnerPayload {
     uint8_t owner[16];
     int64_t entry;
 };
+// A retention cap round (CraftReplDev::tend_retention()): every member that commits it compacts its RAFT log
+// through `through`, the RAFT index of the first Sync at or above `cut`, and says so (LogCompacted); then the cap may
+// reclaim up to `cut` (RetentionCut). The proposing leader compacted its own log first. Behind are the members it saw
+// below `through`: back, each gets a snapshot, as no log holds what it lacks. Followed by n_behind member ids' raw
+// bytes.
+struct CompactThroughPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    int64_t through;
+    int64_t cut;
+    uint16_t n_behind;
+};
+// `member`'s RAFT log holds nothing at or below the `through` of the round proposed at log index `round`. Its
+// commit_lsn then, which the cut doesn't pass.
+struct LogCompactedPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint8_t member[16];
+    int64_t round;
+    int64_t commit_lsn;
+};
+// The round proposed at log index `round` is complete: the cap may reclaim up to `cut`.
+struct RetentionCutPayload {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    int64_t round;
+    int64_t cut;
+};
 
 // ─── key blob: CreateVolume ───────────────────────────────────────────────────
 
@@ -296,6 +329,17 @@ static_assert(sizeof(RetainOwnerPayload) == 1 + 16 + sizeof(int64_t) && offsetof
 static_assert(sizeof(ReleaseOwnerPayload) == 1 + 16 + sizeof(int64_t) && offsetof(ReleaseOwnerPayload, owner) == 1 &&
                   offsetof(ReleaseOwnerPayload, entry) == 17,
               "ReleaseOwnerPayload's fields are persisted in this order: reordering them is a format change");
+static_assert(sizeof(CompactThroughPayload) == 1 + 2 * sizeof(int64_t) + sizeof(uint16_t) &&
+                  offsetof(CompactThroughPayload, through) == 1 && offsetof(CompactThroughPayload, cut) == 9 &&
+                  offsetof(CompactThroughPayload, n_behind) == 17,
+              "CompactThroughPayload's fields are persisted in this order: reordering them is a format change");
+static_assert(sizeof(LogCompactedPayload) == 1 + 16 + 2 * sizeof(int64_t) &&
+                  offsetof(LogCompactedPayload, member) == 1 && offsetof(LogCompactedPayload, round) == 17 &&
+                  offsetof(LogCompactedPayload, commit_lsn) == 25,
+              "LogCompactedPayload's fields are persisted in this order: reordering them is a format change");
+static_assert(sizeof(RetentionCutPayload) == 1 + 2 * sizeof(int64_t) && offsetof(RetentionCutPayload, round) == 1 &&
+                  offsetof(RetentionCutPayload, cut) == 9,
+              "RetentionCutPayload's fields are persisted in this order: reordering them is a format change");
 static_assert(offsetof(LoginAbortedPayload, version) == 0 && offsetof(LoginAbortedPayload, client_token) == 1 &&
                   offsetof(LoginAbortedPayload, term) == 9,
               "LoginAbortedPayload's fields are persisted in this order: reordering them is a format change");
@@ -480,6 +524,49 @@ inline std::vector< uint8_t > serialize_release_owner(boost::uuids::uuid const& 
     return key;
 }
 
+inline std::vector< uint8_t > serialize_compact_through(int64_t through, int64_t cut,
+                                                        std::vector< boost::uuids::uuid > const& behind) {
+    CompactThroughPayload const p{.version = CompactThroughPayload::VERSION,
+                                  .through = through,
+                                  .cut = cut,
+                                  .n_behind = static_cast< uint16_t >(behind.size())};
+    std::vector< uint8_t > key(sizeof(p) + behind.size() * 16);
+    std::memcpy(key.data(), &p, sizeof(p));
+    for (size_t i = 0; i < behind.size(); ++i)
+        std::copy(behind[i].begin(), behind[i].end(), key.data() + sizeof(p) + i * 16);
+    return key;
+}
+inline std::vector< uint8_t > serialize_log_compacted(boost::uuids::uuid const& member, int64_t round,
+                                                      int64_t commit_lsn) {
+    LogCompactedPayload p{
+        .version = LogCompactedPayload::VERSION, .member = {}, .round = round, .commit_lsn = commit_lsn};
+    std::copy(member.begin(), member.end(), p.member);
+    std::vector< uint8_t > key(sizeof(p));
+    std::memcpy(key.data(), &p, sizeof(p));
+    return key;
+}
+inline std::vector< uint8_t > serialize_retention_cut(int64_t round, int64_t cut) {
+    RetentionCutPayload const p{.version = RetentionCutPayload::VERSION, .round = round, .cut = cut};
+    std::vector< uint8_t > key(sizeof(p));
+    std::memcpy(key.data(), &p, sizeof(p));
+    return key;
+}
+
+struct CompactThroughEntry {
+    int64_t through;
+    int64_t cut;
+    std::vector< boost::uuids::uuid > behind;
+};
+struct LogCompactedEntry {
+    boost::uuids::uuid member;
+    int64_t round;
+    int64_t commit_lsn;
+};
+struct RetentionCutEntry {
+    int64_t round;
+    int64_t cut;
+};
+
 struct RetainOwnerEntry {
     boost::uuids::uuid owner;
     int64_t w;
@@ -540,6 +627,42 @@ inline std::optional< ReleaseOwnerEntry > parse_release_owner(sisl::blob const& 
     std::copy(std::begin(p.owner), std::end(p.owner), e.owner.begin());
     if (e.owner.is_nil()) return std::nullopt;
     return e;
+}
+
+// As parse_retain_owner: persisted RAFT log data, std::nullopt if its size, version or a field is wrong.
+inline std::optional< CompactThroughEntry > parse_compact_through(sisl::blob const& key) {
+    if (key.size() < sizeof(CompactThroughPayload)) { return std::nullopt; }
+    CompactThroughPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    if (p.version != CompactThroughPayload::VERSION || p.through < 1 || p.cut < 0 ||
+        key.size() != sizeof(p) + size_t{p.n_behind} * 16) {
+        return std::nullopt;
+    }
+    CompactThroughEntry e{.through = p.through, .cut = p.cut, .behind = {}};
+    for (uint16_t i = 0; i < p.n_behind; ++i) {
+        boost::uuids::uuid id;
+        std::copy_n(key.cbytes() + sizeof(p) + size_t{i} * 16, 16, id.begin());
+        if (id.is_nil() || std::ranges::find(e.behind, id) != e.behind.end()) return std::nullopt;
+        e.behind.push_back(id);
+    }
+    return e;
+}
+inline std::optional< LogCompactedEntry > parse_log_compacted(sisl::blob const& key) {
+    if (key.size() != sizeof(LogCompactedPayload)) { return std::nullopt; }
+    LogCompactedPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    if (p.version != LogCompactedPayload::VERSION || p.round < 1 || p.commit_lsn < -1) { return std::nullopt; }
+    LogCompactedEntry e{.member = {}, .round = p.round, .commit_lsn = p.commit_lsn};
+    std::copy(std::begin(p.member), std::end(p.member), e.member.begin());
+    if (e.member.is_nil()) return std::nullopt;
+    return e;
+}
+inline std::optional< RetentionCutEntry > parse_retention_cut(sisl::blob const& key) {
+    if (key.size() != sizeof(RetentionCutPayload)) { return std::nullopt; }
+    RetentionCutPayload p;
+    std::memcpy(&p, key.cbytes(), sizeof(p));
+    if (p.version != RetentionCutPayload::VERSION || p.round < 1 || p.cut < 0) { return std::nullopt; }
+    return RetentionCutEntry{.round = p.round, .cut = p.cut};
 }
 
 inline size_t create_volume_key_size(size_t num_members, size_t name_len) {

@@ -890,9 +890,12 @@ public:
         // since this process started: each such member may need a snapshot or a partition move.
         int64_t owner_pins_pruned{0};
         int64_t journal_floor{-1}; // reclaimed_upto(): the journal holds nothing at or below it
-        // The RAFT index this member, leading, last compacted the log through (claim_log_compaction()), since this
-        // process started.
+        // The RAFT index this member last compacted its log through (claim_log_compaction()), or installed a snapshot
+        // at, since this process started.
         int64_t log_compacted_through{-1};
+        // The slot the retention cap may reclaim to past the set-wide committed prefix (apply_retention_cut()); -1 if
+        // none since this process started.
+        int64_t retention_cut{-1};
         // On a leader ready for traffic: the RAFT entries between its last log index and the index of the member
         // furthest behind. An index not yet of this leadership (peer_index_current_locked()) may be of entries the log
         // lost since: it counts as at most the log's end at the election (the log's end if the election couldn't read
@@ -1201,24 +1204,26 @@ public:
     }
     uint32_t lba_size() const { return lba_size_; }
 
-    // ── RAFT log compaction after the retention cap (resync.md 4.8, S8) ──
-    // On a leader whose journal the retention cap (craft_journal_retention_slots) reclaimed past the set-wide committed
-    // prefix: the RAFT index to compact the log through, so that a member without the first SyncRSCommitLSN at or above
-    // the reclaimed slots is behind the log and nuraft sends it a snapshot. That is the Sync's own index (compacting
-    // through it puts exactly the members without it behind the log), but never past a snapshot still pinned
-    // (RetainFrom): its receiver goes on from the entry after it. A member that has the Sync applied every entry up to
-    // it, and if its data still fell behind, only an explicit trigger helps (C2).
-    //
-    // Only for a member that has needed it for craft_log_compaction_interval_s, seen at every claim: a member needs it
-    // if it is without that Sync and not behind the log already. A member whose index may not be this term's is taken
-    // as without it, and behind the log only once the log is compacted past this member's log at the election: nuraft
-    // keeps the index a member last accepted from this member, in any term it led, and the member may have lost entries
-    // since. Its index is this term's once it has replied since the election and, where the election recorded it,
-    // changed since: a reply to a vote alone looks the same. nullopt also when a claimed compaction runs, or the last
-    // one ended less than the interval ago. A claim is ended with log_compaction_done(), or drop_log_compaction() if
-    // HomeStore isn't asked to compact. HomeBlocks claims every second, and compacts with HomeStore's
-    // trigger_snapshot_creation(), only while craft_log_compaction_enabled and craft_snapshot_enabled: a member behind
-    // the log waits for a snapshot.
+    // ── RAFT log compaction, and the retention cap's rounds (resync.md 4.8, S8; docs/craft/api.md, Retention cap) ──
+    // The RAFT index HomeStore should compact this member's log through, claimed for the caller to compact with
+    // HomeStore's trigger_snapshot_creation(); nullopt if none is due. In this order:
+    //  - Any member, in the retention round committed last (begin_retention_round()): its `through`, unless this
+    //    member is behind it, has compacted through it already (it then says so: tend_retention()), or holds a
+    //    snapshot pinned below it (RetainFrom: the receiver goes on from the entry after it).
+    //  - A leader, for a move's joiner (claim_joiner_trim()).
+    //  - A leader whose journal is past the cap (craft_journal_retention_slots) with no round under way: the plan of a
+    //    new round. Its cut is the slot the cap would reclaim to (craft_journal_retention_slots below the tail, at most
+    //    the newest Sync), its `through` the RAFT index of the first Sync at or above the cut: a member without that
+    //    Sync is behind, and once no member's log holds it, can only get a snapshot. The leader compacts its own log
+    //    first, then proposes the round (tend_retention()), naming the members it sees behind. Not while a member's
+    //    index isn't of this leadership (peer_index_current_locked()): it might be past `through` with slots below the
+    //    cut still to fetch, and the cut would pass it. One that was behind in the last round and hasn't replied since
+    //    still is: back, it would have replied.
+    // A round not complete craft_log_compaction_interval_s x 4 after it committed is replanned. nullopt also when a
+    // claimed compaction runs, or the last one ended less than the interval ago. A claim is ended with
+    // log_compaction_done(), or drop_log_compaction() if HomeStore isn't asked to compact. HomeBlocks claims every
+    // second, and compacts only while craft_log_compaction_enabled and craft_snapshot_enabled: a member behind the log
+    // waits for a snapshot.
     std::optional< int64_t >
     claim_log_compaction(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     // Ends a claim HomeStore was asked to compact for. The log may be compacted through `through` from then on, done
@@ -1242,8 +1247,8 @@ public:
     // its newest Sync, so that nuraft sends it a snapshot: replaying the log from CreateVolume, it would apply Syncs
     // naming slots every journal reclaimed, or reclaims before it asks, and find them nowhere (resync-plan step 1).
     // True once a compaction asked for `joiner` is done, or if the log holds no Sync past its compaction. Else asks
-    // claim_log_compaction() for one and returns false: the move waits for it. The cap's compaction (above)
-    // covers only members the cap left behind, and nuraft compacts on its own only far past the size CRAFT's log of
+    // claim_log_compaction() for one and returns false: the move waits for it. A retention round's compaction (above)
+    // covers only the members it names behind, and nuraft compacts on its own only far past the size CRAFT's log of
     // control entries grows to.
     bool log_ready_for_joiner(craft::peer_id_t const& joiner);
     // A move adding or removing `joiner` is over (HomeBlocksImpl::replace_member() answered OK): a later move adding it
@@ -1304,6 +1309,37 @@ public:
     // at a time; a failed one is tried again at the next sweep. Not while installing: the log is the snapshot's until
     // then.
     void tend_own_pin();
+    // The retention cap's side of HomeBlocks' CRAFT sweep, once a second, one proposal at a time (a failed one is tried
+    // again at the next sweep):
+    //  - any member that compacted its log through the last round's `through` (claim_log_compaction()) says so, with
+    //    its commit_lsn (LogCompacted);
+    //  - the leader proposes its plan, once it compacted its own log through it and still sees the members it named
+    //    behind there (CompactThrough);
+    //  - the leader completes the round once every member of the configuration said so, this one included, but the
+    //    ones behind it still has evidence of: an index this leadership trusts below `through`, or the last completed
+    //    round's (RetentionCut). The cut is at most each such member's commit_lsn: the cap passes only the members a
+    //    snapshot brings back.
+    void tend_retention();
+    // A retention round's entries, decided at commit, in log order: the same on every member. A newer round replaces
+    // the last. The cut only rises, and is any member's to take: the leader that proposed it saw the round complete.
+    // Not saved: a restart forgets them, but for the ones its log replays (a cut it replays was safe when it committed,
+    // and the logs it relied on only compact further); the cap then waits for the next round.
+    void begin_retention_round(int64_t entry, CompactThroughEntry const& round);
+    void note_log_compacted(LogCompactedEntry const& ack);
+    void apply_retention_cut(int64_t round, int64_t cut);
+    int64_t retention_cut() const;
+    // An election, noted as HomeStore reports it, before on_become_leader() runs (later, on a worker): until it has,
+    // the retention rounds plan and cut nothing, as the peer indexes recorded are the last leadership's.
+    void note_election() { elections_noted_.fetch_add(1, std::memory_order_acq_rel); }
+    // The last completed round's record, and the round under way's entry (-1 if none).
+    bool known_behind_for_test(craft::peer_id_t const& m, int64_t through) const {
+        std::lock_guard lk{state_mu_};
+        return recorded_behind_locked(m, through);
+    }
+    int64_t retention_round_for_test() const {
+        std::lock_guard lk{state_mu_};
+        return retention_round_ ? retention_round_->entry : -1;
+    }
     // Whether the pin of the snapshot {raft_idx, digest} still holds, after dropping the pins past their age or slot
     // cap: a donor serves the snapshot only while it does.
     bool holds_retain_pin(int64_t raft_idx, uint32_t digest);
@@ -2677,7 +2713,76 @@ private:
     std::chrono::steady_clock::time_point led_since_{};
     int64_t elected_log_idx_{-1};
     std::map< craft::peer_id_t, int64_t > elected_peer_idx_;
-    std::map< craft::peer_id_t, std::chrono::steady_clock::time_point > needs_compaction_since_; // seen at each claim
+    // The retention round committed last (begin_retention_round()): its CompactThrough's log index, the members named
+    // behind, and every member that said it compacted, with its commit_lsn then.
+    struct RetentionRound {
+        int64_t entry{-1};
+        int64_t through{-1};
+        int64_t cut{-1};
+        std::set< craft::peer_id_t > behind;
+        std::map< craft::peer_id_t, int64_t > compacted;
+        // Named behind, the highest W of a snapshot it pinned since (commit_owner_pin()), or before: one at or past the
+        // cut applied isn't recorded behind.
+        std::map< craft::peer_id_t, int64_t > returned;
+        std::chrono::steady_clock::time_point since; // committed here
+        bool cut_applied{false};
+    };
+    std::optional< RetentionRound > retention_round_;
+    int64_t retention_cut_{-1};                  // apply_retention_cut()
+    int64_t installed_through_{-1};              // the highest RAFT index a snapshot installed here covered
+    std::atomic< uint64_t > elections_noted_{0}; // note_election()
+    uint64_t elections_handled_{0};              // the elections on_become_leader() ran for
+    bool election_baseline_{
+        false}; // on_become_leader() captured the members' indexes: the retention rounds wait for it
+    // The last round whose cut this member applied while leading: its CompactThrough's log index, its `through` and
+    // cut, and the members it named behind that didn't say they compacted for it nor pinned a snapshot at or past the
+    // cut. Kept apart from retention_round_, which a newer round replaces before it completes, and for this leadership
+    // only. Such a member is known behind while silent since the cut, until it says it compacted for this round or a
+    // later one, or pins a snapshot since (commit_owner_pin()).
+    struct CompletedBehind {
+        int64_t entry{-1};
+        int64_t through{-1};
+        int64_t cut{-1};
+        std::set< craft::peer_id_t > members;
+        uint64_t gen{0};                            // the leadership that cut: another's doesn't use it
+        std::chrono::steady_clock::time_point at{}; // applied here
+    };
+    std::optional< CompletedBehind > completed_behind_;
+    // The cut this member proposed last, and the leadership it proposed it in (tend_retention()).
+    struct CutProposed {
+        int64_t round{-1};
+        uint64_t gen{0};
+    };
+    std::optional< CutProposed > cut_proposed_;
+    // Whether this leadership's last completed round named `m` behind, at or before `through`, and it hasn't said it
+    // compacted since.
+    bool recorded_behind_locked(craft::peer_id_t const& m, int64_t through) const;
+    // Recorded, and silent since the cut by its position `p` read at `read` (no position: silent).
+    bool was_behind_locked(craft::peer_id_t const& m, int64_t through, CraftRaftProposer::PeerLogPosition const* p,
+                           std::chrono::steady_clock::time_point read) const;
+    // A leader's round, planned and compacted for before it proposes it (tend_retention()), under the leadership that
+    // planned it.
+    struct RetentionPlan {
+        int64_t through{-1};
+        int64_t cut{-1};
+        std::vector< craft::peer_id_t > behind;
+        uint64_t gen{0};
+    };
+    std::optional< RetentionPlan > retention_plan_;
+    std::atomic< bool > retention_in_flight_{false}; // tend_retention()'s proposal
+    // claim_log_compaction()'s parts: a round's compaction on any member, and a leader's plan of a new round.
+    std::optional< int64_t > claim_round_compaction_locked(craft::peer_id_t const& me,
+                                                           std::chrono::steady_clock::time_point now);
+    std::optional< int64_t > claim_retention_plan(CraftRaftProposer& proposer,
+                                                  std::chrono::steady_clock::time_point now);
+    // The members named behind, each either seen below `through` by this leadership or behind in the last completed
+    // round and silent since; nullopt if one isn't. `unmoved` is set when one that isn't replied since the election
+    // but its index hasn't moved since: an index nudge moves it on an idle partition. Under state_mu_.
+    std::optional< std::vector< craft::peer_id_t > >
+    behind_members_locked(CraftRaftProposer const& proposer,
+                          std::vector< CraftRaftProposer::PeerLogPosition > const& positions,
+                          std::vector< craft::peer_id_t > const& members, int64_t through,
+                          std::chrono::steady_clock::time_point read, bool* unmoved = nullptr) const;
     // A compaction a move asked for (log_ready_for_joiner()): for which member, whether the claim running is it, and
     // the member the last one done was for.
     std::optional< craft::peer_id_t > trim_for_;
@@ -2708,8 +2813,10 @@ private:
     // every other member is past the frontier, the compaction goes through the target, but not past a member short of
     // it: that one would get a snapshot only for lagging an append or two.
     std::optional< int64_t > claim_joiner_trim(CraftRaftProposer& proposer, std::chrono::steady_clock::time_point now);
-    // Whether `p`'s index is of this leadership (claim_log_compaction() explains why), `led_for` after led_since_:
-    // the member replied since and, if the election recorded its index, the index moved since. Under state_mu_.
+    // Whether `p`'s index is of this leadership, `led_for` after led_since_: the member replied since and, if the
+    // election recorded its index, the index moved since. Neither alone does: nuraft keeps a member's last accepted
+    // index across terms, so one of an earlier leadership may be of entries the log lost since, and any reply resets
+    // the time since, a vote's included. Under state_mu_.
     bool peer_index_current_locked(CraftRaftProposer::PeerLogPosition const& p,
                                    std::chrono::microseconds led_for) const {
         auto const at_election = elected_peer_idx_.find(p.id);

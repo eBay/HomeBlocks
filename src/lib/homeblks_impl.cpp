@@ -808,15 +808,21 @@ void HomeBlocksImpl::tick_craft_watchdogs() {
 }
 
 // Each member pins the slots it still needs itself, and releases its pin once it doesn't
-// (CraftReplDev::tend_own_pin()): local, cheap when there is nothing to do, and the proposal, when there is, runs
-// detached.
+// (CraftReplDev::tend_own_pin()), and takes its part in the retention cap's rounds (CraftReplDev::tend_retention()):
+// local, cheap when there is nothing to do, and the proposal, when there is, runs detached. The rounds only while the
+// logs are compacted (compact_craft_logs()): a round waits on every member's compaction. Not on the cap: a member
+// whose cap is off still says it compacted for a round another planned (only a leader with the cap plans one).
 void HomeBlocksImpl::tend_craft_own_pins() {
+    bool const rounds = HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) && HB_DYNAMIC_CONFIG(craft_snapshot_enabled);
     for (auto const& vol : craft_volumes()) {
         // Counted in flight while its device is read, as in compact_craft_logs().
         vol_io_guard const guard{vol};
         if (vol->is_destroying()) { continue; }
         if (auto const rd = vol->rd(); !rd || is_going_away(*rd)) { continue; }
-        if (auto const dev = vol->craft_dev_ref()) dev->tend_own_pin();
+        if (auto const dev = vol->craft_dev_ref()) {
+            dev->tend_own_pin();
+            if (rounds) dev->tend_retention();
+        }
     }
 }
 
@@ -837,7 +843,8 @@ void HomeBlocksImpl::publish_craft_metrics() {
 // at a time gets through, a sweep from the first group on would leave the last ones waiting for good.
 void HomeBlocksImpl::compact_craft_logs() {
     // Either switch off stops it: with snapshots off, a member put behind the log would wait for a snapshot no leader
-    // serves. With the cap at 0 (its default), only a move's joiner (CraftReplDev::log_ready_for_joiner()) claims.
+    // serves. With the cap at 0 (its default), only a move's joiner (CraftReplDev::log_ready_for_joiner()) claims;
+    // with it set, every member claims for the retention cap's rounds too (CraftReplDev::claim_log_compaction()).
     if (!HB_DYNAMIC_CONFIG(craft_log_compaction_enabled) || !HB_DYNAMIC_CONFIG(craft_snapshot_enabled)) { return; }
     auto const vols = craft_volumes();
     auto const first = vols.empty() ? 0 : craft_compaction_next_.load(std::memory_order_relaxed) % vols.size();
@@ -855,8 +862,8 @@ void HomeBlocksImpl::compact_craft_logs() {
         auto const through = dev->claim_log_compaction();
         if (!through) {
             craft_log_compacting_.store(false, std::memory_order_release);
-            // A move waiting on a member whose index this leadership hasn't moved: an entry that changes nothing (the
-            // release of a pin no member holds) moves it. Not waited on, as below.
+            // A move or a retention plan waiting on a member whose index this leadership hasn't moved: an entry that
+            // changes nothing (the release of a pin no member holds) moves it. Not waited on, as below.
             if (dev->take_index_nudge() && !is_going_away(*rd)) {
                 detail::detach([](shared< CraftReplDev > dev, volume_id_t id) -> sisl::async::task< void > {
                     if (auto r = co_await dev->propose_release_retain(0, 0); !r) {
@@ -885,7 +892,10 @@ void HomeBlocksImpl::compact_craft_logs() {
                 manual_craft_snapshot snap;
                 t_manual_craft_snapshot = &snap;
                 try {
-                    rd->trigger_snapshot_creation(through, false /* wait_for_commit */);
+                    // Waited for, so that the checkpoint it forces first records a commit at or past `through`:
+                    // HomeStore bounds the compaction by that checkpoint. A snapshot taken (below) then means the log
+                    // is compacted through `through`, which a retention round relies on (tend_retention()).
+                    rd->trigger_snapshot_creation(through, true /* wait_for_commit */);
                 } catch (std::exception const& e) {
                     LOGE("vol={}: compacting the RAFT log through {} threw: {}", boost::uuids::to_string(id), through,
                          e.what());

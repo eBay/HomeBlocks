@@ -134,7 +134,10 @@ public:
                        "started: each such member may need a snapshot or a partition move");
         REGISTER_GAUGE(craft_journal_floor, "CRAFT: this member's journal holds nothing at or below this dLSN");
         REGISTER_GAUGE(craft_log_compacted_through,
-                       "CRAFT: the RAFT index this member, leading, compacted the log through (-1: none)");
+                       "CRAFT: the RAFT index this member compacted its log through (-1: none)");
+        REGISTER_GAUGE(craft_retention_cut,
+                       "CRAFT: the dLSN a retention round lets this member's reclaim reach past the set-wide committed "
+                       "prefix (-1: none)");
         REGISTER_GAUGE(craft_member_lag_raft_entries,
                        "CRAFT: on the leader, the RAFT entries the member furthest behind lacks (0 elsewhere)");
         REGISTER_GAUGE(craft_snapshot_installing, "CRAFT: 1 while this member installs a snapshot");
