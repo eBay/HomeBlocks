@@ -5436,6 +5436,7 @@ protected:
                    std::vector< uint8_t >(k.cbytes(), k.cbytes() + k.size()));
         };
         dev_->set_raft_proposer(&proposer_);
+        dev_->on_become_leader(); // the members' indexes: none recorded yet
     }
     void TearDown() override {
         if (dev_) dev_->set_raft_proposer(nullptr);
@@ -6270,6 +6271,27 @@ TEST_F(CraftRetentionRoundTest, ALeaderRecordsOnlyACutItProposed) {
     commit_entry(CraftEntryType::RetentionCut, serialize_retention_cut(entry, 6));
     ASSERT_EQ(dev_->retention_cut(), 6);
     EXPECT_FALSE(dev_->known_behind_for_test(test_member_id(2), 22));
+}
+
+// Until an election's notice captures the members' indexes (one that found no device, at a reattach, leaves none), a
+// leader plans no round: a late vote reply could make an old index look moved.
+TEST_F(CraftRetentionRoundTest, NoRoundBeforeAnElectionsIndexesAreCaptured) {
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    commit_sync(21, 6);
+    commit_sync(22, 10);
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value());
+    dev_->set_raft_proposer(&proposer_);
+    proposer_.positions = {replied_at(1, 22), replied_at(2, 17)};
+    EXPECT_FALSE(dev_->claim_log_compaction()) << "no election captured";
+    dev_->on_become_leader();
+    proposer_.positions = {replied_at(1, 23), replied_at(2, 18)};
+    EXPECT_EQ(dev_->claim_log_compaction(), 21);
 }
 
 // ── a move's joiner and the reclaim (resync-plan step 1) ──

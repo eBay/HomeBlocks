@@ -2732,6 +2732,8 @@ private:
     int64_t installed_through_{-1};              // the highest RAFT index a snapshot installed here covered
     std::atomic< uint64_t > elections_noted_{0}; // note_election()
     uint64_t elections_handled_{0};              // the elections on_become_leader() ran for
+    bool election_baseline_{
+        false}; // on_become_leader() captured the members' indexes: the retention rounds wait for it
     // The last round whose cut this member applied while leading: its CompactThrough's log index, its `through` and
     // cut, and the members it named behind that didn't say they compacted for it nor pinned a snapshot at or past the
     // cut. Kept apart from retention_round_, which a newer round replaces before it completes, and for this leadership

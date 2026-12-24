@@ -1843,12 +1843,13 @@ void CraftReplDev::on_become_leader() {
             elected_peer_idx_.clear();
             for (auto const& p : positions)
                 elected_peer_idx_[p.id] = p.idx;
+            election_baseline_ = true;
+            // A compaction done for a joiner under an earlier leadership says nothing of this one's log; one claimed
+            // then and done after credits no joiner (log_compaction_done()).
+            trim_for_.reset();
+            trimmed_for_.reset();
+            ++leadership_gen_;
         }
-        // A compaction done for a joiner under an earlier leadership says nothing of this one's log; one claimed then
-        // and done after credits no joiner (log_compaction_done()).
-        trim_for_.reset();
-        trimmed_for_.reset();
-        ++leadership_gen_;
     }
     try_unfinished_login_cleanup();
 }
@@ -6404,7 +6405,10 @@ std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_
     auto* const proposer = raft_proposer_;
     if (!proposer) return std::nullopt;
     if (faulted_.load(std::memory_order_acquire) || recovering_.load(std::memory_order_acquire)) return std::nullopt;
-    if (!installing_.load(std::memory_order_acquire)) { // the log is the snapshot's until then
+    // The log is the snapshot's until then; and a receiver restarted behind its barrier may lead, but captures no
+    // snapshot to serve, so a compaction would leave its peers none.
+    if (installing_.load(std::memory_order_acquire)) return std::nullopt;
+    {
         auto const me = proposer->my_id();
         std::lock_guard lk{state_mu_};
         if (auto const through = claim_round_compaction_locked(me, now)) return through;
@@ -6503,12 +6507,9 @@ std::optional< int64_t > CraftReplDev::claim_retention_plan(CraftRaftProposer& p
     if (retention_in_flight_.load(std::memory_order_acquire)) return std::nullopt;
     // Elected again, its notice not handled yet: the indexes recorded are the last leadership's.
     if (elections_noted_.load(std::memory_order_acquire) != elections_handled_) return std::nullopt;
-    // A leadership notice that found no device (a reattach, a create) is followed by another, but not one dropped
-    // otherwise: this member's lead counts from now. No member's index was recorded then.
-    if (led_since_ == std::chrono::steady_clock::time_point{}) {
-        led_since_ = now;
-        elected_log_idx_ = log_idx;
-    }
+    // A leadership notice that found no device (a reattach, a create) is followed by another, which captures the
+    // members' indexes: until then a late vote reply could make an old index look moved.
+    if (!election_baseline_) return std::nullopt;
     if (retention_round_ && !retention_round_->cut_applied &&
         now - retention_round_->since < std::max< std::chrono::seconds >(interval * 4, std::chrono::seconds{1}))
         return std::nullopt; // under way
@@ -6579,7 +6580,7 @@ void CraftReplDev::tend_retention() {
     {
         std::lock_guard lk{state_mu_};
         auto const led_for = std::chrono::duration_cast< std::chrono::microseconds >(read - led_since_);
-        bool const lead_known = led_since_ != std::chrono::steady_clock::time_point{} && led_since_ <= started &&
+        bool const lead_known = election_baseline_ && led_since_ <= started &&
             elections_noted_.load(std::memory_order_acquire) == elections_handled_;
         auto const& r = retention_round_;
         if (r && !r->compacted.contains(me) && log_compacted_through_ >= r->through) {
