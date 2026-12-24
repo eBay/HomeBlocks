@@ -212,7 +212,7 @@ public:
     // member lacking the slots, asked first on every pass, would leave them missing for good. Nor does one that
     // reclaimed them: each member reclaims on its own (the retention cap), and the caller takes a reclaimed range as
     // needing a snapshot, not a fetch, though another member may still hold it. Only if no member has any of it is the
-    // first reply that names a reclaim returned, or else the first empty one.
+    // first reply that names a reclaim returned, or else the first empty one. A reply with slots names no reclaim.
     async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
                                                  uint32_t timeout_ms) override {
         // One request carries at most k_fetch_max_ranges ranges. The rest of a longer request is the continuation:
@@ -239,6 +239,10 @@ public:
                 if (!empty || (empty->reclaimed_below < 0 && r->reclaimed_below >= 0)) empty = std::move(*r);
                 continue;
             }
+            // Slots with a reclaim below them: the slots are taken, and the reclaim isn't reported yet. The holes below
+            // it read as "not held here", so a later pass asks for them alone, of every member, and learns of the
+            // reclaim only if none holds them.
+            r->reclaimed_below = -1;
             co_return std::move(*r);
         }
         if (empty) co_return std::move(*empty);

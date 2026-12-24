@@ -1391,6 +1391,32 @@ TEST_F(CraftPeerWireTest, AReclaimedReplyAsksAnotherMember) {
     EXPECT_EQ(reclaimed->reclaimed_below, 1) << "no member holds it";
 }
 
+// A reply with slots and a reclaim below them names no reclaim: the hole is asked for alone on the next pass, of every
+// member, and another may hold it.
+TEST_F(CraftPeerWireTest, AReplyWithSlotsDefersItsReclaim) {
+    for (uint32_t m : {1u, 2u})
+        for (int64_t lsn = 0; lsn < 3; ++lsn)
+            cluster_.write(m, lsn, /*lba=*/static_cast< lba_t >(m * 10 + lsn));
+    cluster_.elect(1);
+    cluster_.rewrite = [](uint32_t member, craft::fetch_result& r) {
+        if (member != 1) return;
+        std::erase_if(r.slots, [](auto const& slot) { return slot.lsn == 0; });
+        if (r.slots.empty()) r.next = -1;
+        r.reclaimed_below = 1;
+    };
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 2}}, 0, 0));
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->slots.size(), size_t{2});
+    EXPECT_EQ(r->slots[0].lsn, 1);
+    EXPECT_EQ(r->reclaimed_below, -1) << "deferred";
+
+    auto hole = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
+    ASSERT_TRUE(hole.has_value()) << hole.error().message();
+    ASSERT_EQ(hole->slots.size(), size_t{1}) << "member 2 holds it";
+    EXPECT_EQ(hole->slots[0].lba_off_bytes, 20u * k_page_size);
+}
+
 // When no other member leads (here, this member does), the donors take turns from pass to pass: a caller that
 // discarded what one sent (catch-up drops the slots a login dropped, from a donor that missed the login) gets another
 // donor's copy when it asks again, not the same one. A continuation (a request starting above the previous one) stays
