@@ -208,9 +208,11 @@ public:
     }
 
     // One reply, the leader asked first. The caller follows `next`, and a later pass asks again for what stays
-    // missing, so a member that holds none of the request (no slot, nothing reclaimed) doesn't end the call: the next
-    // member is asked, and the first such empty reply is returned only if no member has more. Otherwise a member
-    // lacking the slots, asked first on every pass, would leave them missing for good.
+    // missing, so a member that holds none of the request doesn't end the call: the next member is asked. Otherwise a
+    // member lacking the slots, asked first on every pass, would leave them missing for good. Nor does one that
+    // reclaimed them: each member reclaims on its own (the retention cap), and the caller takes a reclaimed range as
+    // needing a snapshot, not a fetch, though another member may still hold it. Only if no member has any of it is the
+    // first reply that names a reclaim returned, or else the first empty one.
     async_result< FetchRangeResult > fetch_range(std::vector< LsnRange > ranges, uint64_t max_bytes,
                                                  uint32_t timeout_ms) override {
         // One request carries at most k_fetch_max_ranges ranges. The rest of a longer request is the continuation:
@@ -233,8 +235,8 @@ public:
                 continue;
             }
             if (r->next < 0) r->next = unsent;
-            if (r->slots.empty() && r->reclaimed_below < 0) {
-                if (!empty) empty = std::move(*r);
+            if (r->slots.empty()) {
+                if (!empty || (empty->reclaimed_below < 0 && r->reclaimed_below >= 0)) empty = std::move(*r);
                 continue;
             }
             co_return std::move(*r);

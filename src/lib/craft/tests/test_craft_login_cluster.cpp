@@ -1366,6 +1366,31 @@ TEST_F(CraftPeerWireTest, AnEmptyReplyAsksAnotherMember) {
     EXPECT_EQ(none->next, -1);
 }
 
+// Nor does a member that reclaimed the request: members reclaim on their own, and another may still hold it. If none
+// does, the reply naming the reclaim is returned, not an empty one: the caller needs a snapshot, not another pass.
+TEST_F(CraftPeerWireTest, AReclaimedReplyAsksAnotherMember) {
+    cluster_.write(1, 0, /*lba=*/3);
+    cluster_.write(2, 0, /*lba=*/7);
+    cluster_.elect(1);
+    cluster_.rewrite = [](uint32_t member, craft::fetch_result& r) {
+        if (member != 1) return;
+        r.slots.clear();
+        r.next = -1;
+        r.reclaimed_below = 1;
+    };
+
+    auto r = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
+    ASSERT_TRUE(r.has_value()) << r.error().message();
+    ASSERT_EQ(r->slots.size(), size_t{1}) << "member 2 still holds it";
+    EXPECT_EQ(r->slots[0].lba_off_bytes, 7u * k_page_size);
+
+    cluster_.down(2);
+    auto reclaimed = homeblocks::detail::sync_get(fetcher(0).fetch_range({{0, 0}}, 0, 0));
+    ASSERT_TRUE(reclaimed.has_value()) << reclaimed.error().message();
+    EXPECT_TRUE(reclaimed->slots.empty());
+    EXPECT_EQ(reclaimed->reclaimed_below, 1) << "no member holds it";
+}
+
 // When no other member leads (here, this member does), the donors take turns from pass to pass: a caller that
 // discarded what one sent (catch-up drops the slots a login dropped, from a donor that missed the login) gets another
 // donor's copy when it asks again, not the same one. A continuation (a request starting above the previous one) stays
