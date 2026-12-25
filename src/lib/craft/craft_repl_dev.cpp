@@ -6362,6 +6362,10 @@ std::optional< int64_t > CraftReplDev::claim_log_compaction(std::chrono::steady_
     auto* const proposer = raft_proposer_;
     if (!proposer || !proposer->is_leader() || !proposer->is_ready_for_traffic()) return std::nullopt;
     if (faulted_.load(std::memory_order_acquire) || recovering_.load(std::memory_order_acquire)) return std::nullopt;
+    // Not while installing a snapshot, a joiner's trim included: until the install ends, this replica's log and journal
+    // are the snapshot's, half replaced, and a leader restarted behind its barrier captures no snapshot to serve, so a
+    // compaction would leave its peers none.
+    if (installing_.load(std::memory_order_acquire)) return std::nullopt;
     if (auto const trim = claim_joiner_trim(*proposer, now)) return trim;
     if (HB_DYNAMIC_CONFIG(craft_journal_retention_slots) == 0) return std::nullopt;
     auto const interval = std::chrono::seconds{HB_DYNAMIC_CONFIG(craft_log_compaction_interval_s)};

@@ -5895,6 +5895,55 @@ TEST_F(CraftRaftEntriesTest, AMoveCompactsTheLogThroughItsNewestSyncBeforeItAdds
     dev_->set_raft_proposer(nullptr);
 }
 
+// No compaction is claimed while a snapshot installs, neither the cap's nor a move's: the log is the snapshot's until
+// the install ends. Each claimed as before once it has.
+TEST_F(CraftRaftEntriesTest, NoCapCompactionIsClaimedWhileInstallingASnapshot) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    commit_sync(21, 6);
+    commit_sync(22, 10);
+    RetentionSettings const settings{/*slots=*/4, /*interval_s=*/0};
+    ASSERT_TRUE(keep_alive_with(*dev_, 1).has_value()); // a silent member holds all_committed_lsn at 1
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 22), replied_at(2, 17)}; // member 2 lacks the Sync at 21
+    dev_->set_raft_proposer(&proposer);
+
+    dev_->set_installing_for_test(true);
+    EXPECT_FALSE(dev_->claim_log_compaction().has_value()) << "installing";
+    dev_->set_installing_for_test(false);
+    EXPECT_EQ(dev_->claim_log_compaction(), 21) << "the install is over";
+    dev_->set_raft_proposer(nullptr);
+}
+
+TEST_F(CraftRaftEntriesTest, NoJoinerTrimIsClaimedWhileInstallingASnapshot) {
+    with_store();
+    dev_->set_checkpoint_trigger(std::ref(trigger_));
+    dev_->set_checkpoint_lsn_interval(1);
+    journal_->slots = page_slots({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*zeros=*/true);
+    dev_->seed_lsns(10, {});
+    commit_sync(20, 3);
+    commit_sync(21, 6);
+    RetentionSettings const settings{/*slots=*/0, /*interval_s=*/60}; // no cap: only the move claims
+    ASSERT_TRUE(keep_alive_with(*dev_, 6).has_value());
+    ASSERT_EQ(dev_->reclaimed_upto(), 6);
+    MockCraftRaftProposer proposer;
+    proposer.positions = {replied_at(1, 21), replied_at(2, 21)}; // every member has the newest Sync
+    dev_->set_raft_proposer(&proposer);
+    auto const t0 = std::chrono::steady_clock::now();
+
+    EXPECT_FALSE(dev_->log_ready_for_joiner(test_member_id(4))); // asks for the trim
+    dev_->set_installing_for_test(true);
+    EXPECT_FALSE(dev_->claim_log_compaction(t0).has_value()) << "installing";
+    dev_->set_installing_for_test(false);
+    EXPECT_EQ(dev_->claim_log_compaction(t0), 21) << "the install is over";
+    dev_->set_raft_proposer(nullptr);
+}
+
 // The reclaim moves on after the move adds its member: a move that finds nothing reclaimed yet compacts too.
 TEST_F(CraftRaftEntriesTest, AMoveCompactsBeforeAnyReclaimToo) {
     with_store();
