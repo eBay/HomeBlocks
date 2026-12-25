@@ -117,10 +117,10 @@ table HomeBlksSettings{
     // lag. A member it passes stays behind until a partition move replaces it, unless the leader compacts its RAFT log
     // past it (craft_log_compaction_enabled). Even then, one back within craft_log_compaction_interval_s, or served by
     // a new leader, is sent the Syncs it lacks, then can't fetch the slots its peers reclaimed, and nothing sends it a
-    // snapshot (C2, docs/craft/api.md, Retention cap): a known gap, left until testing shows it matters. Twice
-    // craft_retain_max_slots by default since 6.0.67, so an owner pin is dropped before the cap passes its member.
-    // 0 = no cap.
-    craft_journal_retention_slots: uint64 = 20000000;
+    // snapshot (C2, docs/craft/api.md, Limitations): a known gap. Off by default until it is sized against a member's
+    // journal and C2 is alerted on; tests turn it on (block_hammer's resync scenarios) to show whether C2 occurs. Set
+    // it above craft_retain_max_slots, so an owner pin is dropped before the cap passes its member. 0 = no cap.
+    craft_journal_retention_slots: uint64 = 0;
     // With the cap, craft_snapshot_enabled and craft_log_compaction_enabled on, a leader compacts its RAFT log past a
     // member the cap left behind, so nuraft sends that member a snapshot: at most once per this many seconds, and only
     // for a member still without a SyncRSCommitLSN that committed at least this long ago.

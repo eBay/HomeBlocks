@@ -519,7 +519,7 @@ A partition's journal is reclaimed below the lower of its persisted durable fron
 frontier is persisted, on each `keep_alive`, after a Sync's frees, and every second.
 
 A member that stops committing holds `all_committed_lsn`, and with it every member's journal. The retention cap,
-`craft_journal_retention_slots` (20M slots by default since 6.0.67; 0 turns it off), bounds that: a member's reclaim may
+`craft_journal_retention_slots` (0, off, by default; tests turn it on), bounds that: a member's reclaim may
 go past `all_committed_lsn` up to that many slots below its tail, though never past the newest `SyncRSCommitLSN` it
 applied since it started and above any snapshot it installed since, the other bounds above, or a snapshot's `RetainFrom`
 pin. A member the cap passed needs a snapshot once back. With `craft_log_compaction_enabled` and
@@ -657,7 +657,7 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
   gives up on one it can't reach, and the receiver then rolls the create back. The partition contract wants the create
   to succeed once two of three members have it, the third joining when it is back (tracked with S8 in
   [subtasks.md](subtasks.md)).
-- The retention cap (on by default since 6.0.67) is each member's own: it can't tell a silent member from a slow one, so
+- The retention cap is off by default, and each member's own: it can't tell a silent member from a slow one, so
   a slow member it passes then needs a snapshot it might not have needed. With the compaction on, a member that doesn't
   reply to a new leader for `craft_log_compaction_interval_s` is sent one too.
 - The compaction only catches a member that lacks a Sync, once it has lacked it for `craft_log_compaction_interval_s`
@@ -666,7 +666,12 @@ Each CRAFT volume has a `craft_volume` group of gauges, refreshed every second:
   sends it a snapshot yet. So is one served from the log of a member that leads after a leader change: HomeStore's
   followers keep entries for a lagging member. It stays behind until a partition move replaces it. That needs the
   explicit trigger of [resync.md](resync.md) §4.9 (C2, #198: every member compacting before any reclaims, #260), held
-  until testing shows it's needed.
+  until testing shows it's needed. The cap stays off by default until it is sized against a member's journal and C2 is
+  alerted on (`craft_catch_up_reclaimed_below`).
+- An owner pin (RetainOwner) a member dropped for holding more than `craft_retain_max_slots` slots is proposed again
+  once its owner's commit passes the W it lost: at most one RetainOwner per step of the owner's progress, each one
+  dropped again while the owner stays that far behind. The churn is accepted. A member refusing a RetainOwner already
+  past its own cap when it applies would end it, at a RAFT entry each, if it proves too chatty.
 - A group whose leader stops while another member installs a snapshot it began right after its own start has no
   leader until the old one is back. nuraft skips a receiving member's election timeouts, and only its own timeout
   clears the "heard from a leader" state its start set, so it denies every pre-vote until the install ends, which needs
