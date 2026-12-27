@@ -531,7 +531,8 @@ public:
     // device_or_resource_busy if another client is exposed.
     [[nodiscard]] virtual async_status conceal_volume(volume_id_t id, std::string client_name) = 0;
     // Records the caller's id of each member in `ids`, replicated with the partition's exposure (exposure_state::
-    // member_ids); returns once applied on this member. A member may be named before it joins the group. Fails with
+    // member_ids); returns once applied on this member, or at once if they are recorded already. A member may be named
+    // before it joins the group. Fails with
     // invalid_argument for no ids, an empty id or one over UINT16_MAX bytes, and as expose_volume() otherwise.
     [[nodiscard]] virtual async_status set_member_ids(volume_id_t id, std::map< peer_id_t, std::string > ids) = 0;
     // The partition's exposure on this member; std::nullopt if it has no CRAFT group here, or its log is still

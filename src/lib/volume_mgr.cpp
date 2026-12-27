@@ -340,12 +340,24 @@ async_status HomeBlocksImpl::conceal_volume(volume_id_t id, std::string client_n
     co_return r;
 }
 
+bool HomeBlocksImpl::member_ids_recorded(volume_id_t const& id, std::map< peer_id_t, std::string > const& ids) const {
+    std::lock_guard lk{craft_exposure_mu_};
+    auto const it = craft_exposures_.find(id);
+    if (it == craft_exposures_.end()) return false;
+    auto const& recorded = it->second.state.member_ids;
+    return std::ranges::all_of(ids, [&recorded](auto const& m) {
+        auto const r = recorded.find(m.first);
+        return r != recorded.end() && r->second == m.second;
+    });
+}
+
 async_status HomeBlocksImpl::set_member_ids(volume_id_t id, std::map< peer_id_t, std::string > ids) {
     OutstandingRef const ref{*this};
     if (ids.empty() || ids.size() > UINT16_MAX ||
         std::ranges::any_of(ids, [](auto const& m) { return m.second.empty() || m.second.size() > UINT16_MAX; })) {
         co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
+    if (member_ids_recorded(id, ids)) co_return ok();
     auto const dev = exposure_device(id);
     if (!dev) { co_return std::unexpected(dev.error()); }
     vol_io_guard const guard{dev->first};
@@ -1815,11 +1827,6 @@ sisl::async::task< bool > HomeBlocksImpl::rollback_replace(volume_id_t id, std::
 
 async_status HomeBlocksImpl::name_member(volume_id_t id, peer_id_t member, std::string member_id) {
     if (member_id.empty()) co_return ok();
-    if (auto const s = get_exposure(id); s) {
-        if (auto const it = s->member_ids.find(member); it != s->member_ids.end() && it->second == member_id) {
-            co_return ok();
-        }
-    }
     std::map< peer_id_t, std::string > ids{{member, member_id}};
     auto const r = co_await set_member_ids(id, std::move(ids));
     if (!r) {

@@ -430,6 +430,9 @@ public:
     // CRAFT, a move's member once it is in the group: its id set (set_member_ids()) unless already set or empty.
     // operation_in_progress if setting it failed: the caller's resend asks again.
     async_status name_member(volume_id_t id, peer_id_t member, std::string member_id);
+    // Whether this member's exposure record holds every one of `ids` already: a resend proposes nothing, and so needs
+    // no leader (a member just restarted, say).
+    bool member_ids_recorded(volume_id_t const& id, std::map< peer_id_t, std::string > const& ids) const;
     void notify_craft_volume_created(volume_handle const& vol);
     bool is_craft_destroyed(volume_id_t const& id);
     // CRAFT: a group got its listener (`recovered`: its log is still to replay), or has replayed its log. Once
