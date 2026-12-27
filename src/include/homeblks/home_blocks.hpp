@@ -512,7 +512,8 @@ public:
     //    is rolled back as far as it can be (`out` a voter again; no member is removed). Ask again. One whose `in`
     //    joined despite the failure answers operation_in_progress instead, and goes on.
     //  - std::errc::device_or_resource_busy: another move of this partition is running.
-    //  - std::errc::invalid_argument: `out` isn't a member, `in` already is, `out` == `in`, or this member is `out`.
+    //  - std::errc::invalid_argument: `out` isn't a member, `in` already is, `out` == `in`, this member is `out`, or
+    //    `in_member_id` is over UINT16_MAX bytes.
     //  - volume_error::UNKNOWN_VOLUME: this node holds no member of the partition.
     [[nodiscard]] virtual async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in,
                                                       std::string in_member_id = {}) = 0;

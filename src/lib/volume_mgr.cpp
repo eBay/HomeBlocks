@@ -1839,7 +1839,7 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     if (!is_craft() || is_restricted() || is_shutting_down()) {
         co_return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
     }
-    if (out.is_nil() || in.is_nil() || out == in) {
+    if (out.is_nil() || in.is_nil() || out == in || in_member_id.size() > UINT16_MAX) {
         co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
     // The member leaving can't drive its own replacement: HomeStore has it yield leadership instead.

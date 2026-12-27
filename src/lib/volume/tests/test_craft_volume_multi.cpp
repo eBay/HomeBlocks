@@ -2444,11 +2444,13 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
         auto const members = group(id)->get_replication_quorum();
         EXPECT_EQ(std::ranges::find(members, out), members.end()) << "member 0 left";
         EXPECT_NE(std::ranges::find(members, in), members.end()) << "member 3 joined";
-        // Asked again, as a resend after a lost reply: OK, on any member.
-        EXPECT_TRUE(homeblocks::detail::sync_get(hb()->replace_member(id, out, in, "replica-3")));
         auto const named = hb()->get_exposure(id);
         ASSERT_TRUE(named);
-        EXPECT_EQ(named->member_ids.at(in), "replica-3") << "named before the move answered OK";
+        auto const in_id = named->member_ids.find(in);
+        ASSERT_NE(in_id, named->member_ids.end()) << "named before the move answered OK";
+        EXPECT_EQ(in_id->second, "replica-3");
+        // Asked again, as a resend after a lost reply: OK, on any member.
+        EXPECT_TRUE(homeblocks::detail::sync_get(hb()->replace_member(id, out, in, "replica-3")));
     }
     if (me() == 0) {
         EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }))
