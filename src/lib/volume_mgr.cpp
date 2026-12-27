@@ -357,6 +357,15 @@ async_status HomeBlocksImpl::set_member_ids(volume_id_t id, std::map< peer_id_t,
         std::ranges::any_of(ids, [](auto const& m) { return m.second.empty() || m.second.size() > UINT16_MAX; })) {
         co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
     }
+    // propose_exposure() carries the entry's size as a uint32_t.
+    size_t entry_size = sizeof(CraftEntryHeader) + sizeof(SetMemberIdsHeader);
+    for (auto const& [member, member_id] : ids) {
+        entry_size += sizeof(MemberIdRecord) + member_id.size();
+    }
+    if (entry_size > UINT32_MAX) { co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument)); }
+    if (!is_craft() || is_restricted() || is_shutting_down()) {
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_not_supported));
+    }
     if (member_ids_recorded(id, ids)) co_return ok();
     auto const dev = exposure_device(id);
     if (!dev) { co_return std::unexpected(dev.error()); }
