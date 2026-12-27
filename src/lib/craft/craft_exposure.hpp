@@ -74,7 +74,7 @@ struct RemExposureEntry {
     std::string client_name; // empty: any client
 };
 struct SetMemberIdsEntry {
-    std::map< peer_id_t, std::string > ids;
+    std::vector< std::pair< peer_id_t, std::string > > ids; // distinct members
 };
 // AddExposure, AddEndpoint, RemExposure, SetMemberIds.
 using ExposureEntry = std::variant< exposure_client, AddEndpointEntry, RemExposureEntry, SetMemberIdsEntry >;

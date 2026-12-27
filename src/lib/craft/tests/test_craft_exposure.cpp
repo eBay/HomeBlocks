@@ -262,7 +262,8 @@ TEST_F(ExposureApplyTest, SetMemberIdsParsesOnlyWithDistinctNonEmptyIds) {
                                     sisl::blob{k.data(), static_cast< uint32_t >(k.size())});
     };
     ASSERT_TRUE(parse(key));
-    EXPECT_EQ(std::get< SetMemberIdsEntry >(*parse(key)).ids, ids);
+    EXPECT_EQ(std::get< SetMemberIdsEntry >(*parse(key)).ids,
+              (std::vector< std::pair< peer_id_t, std::string > >{ids.begin(), ids.end()}));
     EXPECT_TRUE(is_exposure_entry(CraftEntryType::SetMemberIds));
 
     auto trailing = key;

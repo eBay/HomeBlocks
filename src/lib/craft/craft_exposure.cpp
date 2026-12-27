@@ -164,7 +164,10 @@ std::optional< ExposureEntry > parse_exposure_entry(CraftEntryType type, sisl::b
         if (auto n = parse_rem_exposure(key)) { return ExposureEntry{RemExposureEntry{std::move(*n)}}; }
         break;
     case CraftEntryType::SetMemberIds:
-        if (auto ids = parse_set_member_ids(key)) { return ExposureEntry{SetMemberIdsEntry{std::move(*ids)}}; }
+        if (auto ids = parse_set_member_ids(key)) {
+            return ExposureEntry{
+                SetMemberIdsEntry{{std::make_move_iterator(ids->begin()), std::make_move_iterator(ids->end())}}};
+        }
         break;
     default:
         break;
