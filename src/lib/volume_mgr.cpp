@@ -265,8 +265,8 @@ std::vector< uint8_t > HomeBlocksImpl::craft_exposure_image(volume_id_t const& g
 void HomeBlocksImpl::adopt_craft_exposure(volume_id_t const& group_id, exposure_state s) {
     std::lock_guard lk{craft_exposure_mu_};
     auto const it = craft_exposures_.find(group_id);
-    // Nothing to write for an unexposed state this member has no record of: it is what get_exposure() reports anyway.
-    if (it == craft_exposures_.end() ? !s.exposed() : it->second.state == s) { return; }
+    // Nothing to write for an empty state this member has no record of: it is what get_exposure() reports anyway.
+    if (it == craft_exposures_.end() ? s == exposure_state{} : it->second.state == s) { return; }
     auto& rec = it == craft_exposures_.end() ? craft_exposures_[group_id] : it->second;
     rec.state = std::move(s);
     write_craft_exposure(group_id, rec);
@@ -336,6 +336,22 @@ async_status HomeBlocksImpl::conceal_volume(volume_id_t id, std::string client_n
     auto const it = craft_exposures_.find(id);
     if (it != craft_exposures_.end() && it->second.state.exposed() && it->second.state.client.name != client_name) {
         co_return std::unexpected(std::make_error_condition(std::errc::device_or_resource_busy));
+    }
+    co_return r;
+}
+
+async_status HomeBlocksImpl::set_member_ids(volume_id_t id, std::map< peer_id_t, std::string > ids) {
+    OutstandingRef const ref{*this};
+    if (ids.empty() || ids.size() > UINT16_MAX ||
+        std::ranges::any_of(ids, [](auto const& m) { return m.second.empty() || m.second.size() > UINT16_MAX; })) {
+        co_return std::unexpected(std::make_error_condition(std::errc::invalid_argument));
+    }
+    auto const dev = exposure_device(id);
+    if (!dev) { co_return std::unexpected(dev.error()); }
+    vol_io_guard const guard{dev->first};
+    auto const r = co_await dev->second->propose_exposure(CraftEntryType::SetMemberIds, serialize_set_member_ids(ids));
+    if (!r) {
+        LOGW("vol={}: setting {} member ids failed: {}", boost::uuids::to_string(id), ids.size(), r.error().message());
     }
     co_return r;
 }
@@ -1797,7 +1813,25 @@ sisl::async::task< bool > HomeBlocksImpl::rollback_replace(volume_id_t id, std::
     co_return true;
 }
 
-async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) {
+async_status HomeBlocksImpl::name_member(volume_id_t id, peer_id_t member, std::string member_id) {
+    if (member_id.empty()) co_return ok();
+    if (auto const s = get_exposure(id); s) {
+        if (auto const it = s->member_ids.find(member); it != s->member_ids.end() && it->second == member_id) {
+            co_return ok();
+        }
+    }
+    std::map< peer_id_t, std::string > ids{{member, member_id}};
+    auto const r = co_await set_member_ids(id, std::move(ids));
+    if (!r) {
+        LOGW("vol={}: replace_member: naming {} failed: {}", boost::uuids::to_string(id),
+             boost::uuids::to_string(member), r.error().message());
+        co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
+    }
+    co_return ok();
+}
+
+async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in,
+                                            std::string in_member_id) {
     OutstandingRef const ref{*this};
     auto const vol_str = boost::uuids::to_string(id);
     auto const out_str = boost::uuids::to_string(out);
@@ -1855,6 +1889,7 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
     bool fresh = false;
     switch (svc.get_replace_member_status(id, task_id, out_info, in_info, {})) {
     case homestore::ReplaceMemberStatus::COMPLETED: // `out` gone, `in` a member, no task left: a resend
+        if (auto const named = co_await name_member(id, in, in_member_id); !named) co_return named;
         co_return done();
     case homestore::ReplaceMemberStatus::TASK_ID_MISMATCH:
         LOGW("vol={}: replace_member out={} in={}: another move of this partition is running", vol_str, out_str,
@@ -1953,7 +1988,8 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
         co_return std::unexpected(std::make_error_condition(std::errc::operation_in_progress));
     }
 
-    // 3. `in` caught up on the log: `out` removed, best effort, and done.
+    // 3. `in` named, and caught up on the log: `out` removed, best effort, and done.
+    if (auto const named = co_await name_member(id, in, in_member_id); !named) co_return named;
     uint64_t leader_idx = 0;
     std::optional< uint64_t > in_idx;
     for (auto const& p : (*rd)->get_replication_status()) {
@@ -1985,9 +2021,11 @@ async_status HomeBlocksImpl::replace_member(volume_id_t const& id, peer_id_t con
 void HomeBlocksImpl::drop_craft_endpoint(volume_id_t const& group_id, peer_id_t const& member) {
     std::lock_guard lk{craft_exposure_mu_};
     auto const it = craft_exposures_.find(group_id);
-    if (it == craft_exposures_.end() || it->second.state.endpoints.erase(member) == 0) { return; }
+    if (it == craft_exposures_.end()) { return; }
+    auto& state = it->second.state;
+    if ((state.endpoints.erase(member) + state.member_ids.erase(member)) == 0) { return; }
     write_craft_exposure(group_id, it->second);
-    LOGI("group={}: member {} left: its endpoint dropped from the exposure", boost::uuids::to_string(group_id),
+    LOGI("group={}: member {} left: its endpoint and id dropped from the exposure", boost::uuids::to_string(group_id),
          boost::uuids::to_string(member));
     if (craft_handler_ && !craft_exposure_replaying_.contains(group_id)) {
         craft_handler_->on_exposure_changed(group_id, it->second.state);

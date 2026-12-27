@@ -244,6 +244,9 @@ struct exposure_state {
     uint64_t epoch{0}; // the RAFT index of the AddExposure that exposed it to `client`; 0: not exposed
     exposure_client client;
     std::map< peer_id_t, exposure_endpoint > endpoints; // by member
+    // The caller's id of each member (set_member_ids()). Kept while the partition isn't exposed; a member's goes when
+    // it leaves the group.
+    std::map< peer_id_t, std::string > member_ids;
     bool exposed() const { return epoch != 0; }
     bool operator==(exposure_state const&) const = default;
 };
@@ -499,6 +502,7 @@ public:
     // removal, and OK doesn't wait for it). Resending the same move is safe, on any member. `in` gets the partition
     // from a snapshot or the log, and its data from its peers; it doesn't count as holding or lacking any slot until it
     // holds every slot up to the client's swap point (CraftReplDev::pending_joiner()).
+    // A non-empty `in_member_id` is `in`'s id (set_member_ids()), named once `in` is in the group and before OK.
     //  - OK: done; `in` votes, and `out` is removed or being removed.
     //  - std::errc::operation_in_progress: a step is done or under way; ask again.
     //  - craft::craft_error::NOT_LEADER: this member couldn't take the group's leadership; ask another one.
@@ -510,8 +514,8 @@ public:
     //  - std::errc::device_or_resource_busy: another move of this partition is running.
     //  - std::errc::invalid_argument: `out` isn't a member, `in` already is, `out` == `in`, or this member is `out`.
     //  - volume_error::UNKNOWN_VOLUME: this node holds no member of the partition.
-    [[nodiscard]] virtual async_status replace_member(volume_id_t const& id, peer_id_t const& out,
-                                                      peer_id_t const& in) = 0;
+    [[nodiscard]] virtual async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in,
+                                                      std::string in_member_id = {}) = 0;
 
     // CRAFT exposures, replicated by each partition's RAFT group: any member with a replica of the partition can be
     // asked.
@@ -525,6 +529,10 @@ public:
     // Conceals the partition from `client_name`, or from any client if empty; returns once applied on this member.
     // device_or_resource_busy if another client is exposed.
     [[nodiscard]] virtual async_status conceal_volume(volume_id_t id, std::string client_name) = 0;
+    // Records the caller's id of each member in `ids`, replicated with the partition's exposure (exposure_state::
+    // member_ids); returns once applied on this member. A member may be named before it joins the group. Fails with
+    // invalid_argument for no ids, an empty id or one over UINT16_MAX bytes, and as expose_volume() otherwise.
+    [[nodiscard]] virtual async_status set_member_ids(volume_id_t id, std::map< peer_id_t, std::string > ids) = 0;
     // The partition's exposure on this member; std::nullopt if it has no CRAFT group here, or its log is still
     // replaying.
     virtual std::optional< exposure_state > get_exposure(volume_id_t const& id) const = 0;

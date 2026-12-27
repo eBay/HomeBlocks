@@ -293,9 +293,11 @@ public:
     [[nodiscard]] result< std::vector< volume_id_t > > partition_ids() const final;
     [[nodiscard]] async_status purge_volume(volume_id_t id) final;
 
-    [[nodiscard]] async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in) final;
+    [[nodiscard]] async_status replace_member(volume_id_t const& id, peer_id_t const& out, peer_id_t const& in,
+                                              std::string in_member_id = {}) final;
     [[nodiscard]] async_result< exposure_state > expose_volume(volume_id_t id, exposure_client client) final;
     [[nodiscard]] async_status conceal_volume(volume_id_t id, std::string client_name) final;
+    [[nodiscard]] async_status set_member_ids(volume_id_t id, std::map< peer_id_t, std::string > ids) final;
     std::optional< exposure_state > get_exposure(volume_id_t const& id) const final;
     void set_craft_handler(std::shared_ptr< craft_handler > handler) final;
     void reconcile_exposure(volume_id_t const& id) final { trigger_craft_reconcile(id); }
@@ -425,6 +427,9 @@ public:
     // (replace_member()). False if `in` is a member after all, which leaves the move to complete forward.
     sisl::async::task< bool > rollback_replace(volume_id_t id, std::string task_id, homestore::replica_member_info out,
                                                homestore::replica_member_info in);
+    // CRAFT, a move's member once it is in the group: its id set (set_member_ids()) unless already set or empty.
+    // operation_in_progress if setting it failed: the caller's resend asks again.
+    async_status name_member(volume_id_t id, peer_id_t member, std::string member_id);
     void notify_craft_volume_created(volume_handle const& vol);
     bool is_craft_destroyed(volume_id_t const& id);
     // CRAFT: a group got its listener (`recovered`: its log is still to replay), or has replayed its log. Once
