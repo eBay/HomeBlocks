@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -48,8 +49,8 @@ struct craft_exposure_sb_t {
 inline const std::string craft_exposure_meta_name{"CraftExposure"};
 
 // decode returns std::nullopt for anything malformed: another version, a length that disagrees with the counts, an
-// unexposed state holding a client or endpoints, an exposed one without a client name, or an endpoint without a
-// host.
+// unexposed state holding a client or endpoints, an exposed one without a client name, an endpoint without a host, or
+// an empty member id.
 std::vector< uint8_t > encode_exposure_state(exposure_state const& s);
 std::optional< exposure_state > decode_exposure_state(uint8_t const* buf, size_t len);
 
@@ -72,12 +73,15 @@ inline const std::string craft_left_meta_name{"CraftLeftGroups"};
 struct RemExposureEntry {
     std::string client_name; // empty: any client
 };
-// AddExposure, AddEndpoint, RemExposure.
-using ExposureEntry = std::variant< exposure_client, AddEndpointEntry, RemExposureEntry >;
+struct SetMemberIdsEntry {
+    std::vector< std::pair< peer_id_t, std::string > > ids; // distinct members
+};
+// AddExposure, AddEndpoint, RemExposure, SetMemberIds.
+using ExposureEntry = std::variant< exposure_client, AddEndpointEntry, RemExposureEntry, SetMemberIdsEntry >;
 
 inline bool is_exposure_entry(std::optional< CraftEntryType > type) {
     return type == CraftEntryType::AddExposure || type == CraftEntryType::AddEndpoint ||
-        type == CraftEntryType::RemExposure;
+        type == CraftEntryType::RemExposure || type == CraftEntryType::SetMemberIds;
 }
 
 // std::nullopt if `type` isn't an exposure entry or `key` doesn't parse as one.
@@ -89,7 +93,8 @@ struct ExposureApplied {
 };
 
 // Applies the entry at RAFT index `lsn` to `s`. A client other than the exposed one, by name or address, takes the
-// partition over with no endpoints; an AddEndpoint counts only for the current exposure. Applying the log again from
+// partition over with no endpoints; an AddEndpoint counts only for the current exposure. The member ids outlive
+// exposures. Applying the log again from
 // any earlier entry ends in the same state.
 ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEntry const& e);
 

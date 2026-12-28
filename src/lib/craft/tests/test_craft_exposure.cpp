@@ -79,7 +79,7 @@ TEST(ExposureImageTest, RejectsAnImageOfAnotherSizeOrVersion) {
     padded.push_back(0);
     EXPECT_FALSE(decode_exposure_state(padded.data(), padded.size()));
     EXPECT_FALSE(decode_exposure_state(buf.data(), 0));
-    for (uint8_t const version : {0, 2}) {
+    for (uint8_t const version : {0, 3}) {
         auto other = buf;
         other[0] = version;
         EXPECT_FALSE(decode_exposure_state(other.data(), other.size())) << "version " << int{version};
@@ -109,6 +109,24 @@ TEST(ExposureImageTest, RejectsAnExposedStateWithoutAClientName) {
 TEST(ExposureImageTest, RejectsAnEndpointWithoutAHost) {
     auto s = make_exposed(2);
     s.endpoints.begin()->second.host.clear();
+    auto const buf = encode_exposure_state(s);
+    EXPECT_FALSE(decode_exposure_state(buf.data(), buf.size()));
+}
+
+TEST(ExposureImageTest, RoundTripsMemberIdsExposedOrNot) {
+    auto const members = sorted_members(2);
+    for (auto s : {exposure_state{}, make_exposed(2)}) {
+        s.member_ids = {{members[0], "replica-a"}, {members[1], "replica-b"}};
+        auto const buf = encode_exposure_state(s);
+        EXPECT_EQ(buf[0], 2);
+        EXPECT_EQ(decode_exposure_state(buf.data(), buf.size()), s);
+    }
+    EXPECT_EQ(encode_exposure_state(make_exposed(1))[0], 1) << "no ids: an older reader's version";
+}
+
+TEST(ExposureImageTest, RejectsAnEmptyMemberId) {
+    auto s = make_exposed(1);
+    s.member_ids = {{sorted_members(1)[0], ""}};
     auto const buf = encode_exposure_state(s);
     EXPECT_FALSE(decode_exposure_state(buf.data(), buf.size()));
 }
@@ -215,6 +233,51 @@ TEST_F(ExposureApplyTest, AConcealOfTheExposedClientOrOfAnyClientClearsTheExposu
         EXPECT_FALSE(r.reconcile);
         EXPECT_EQ(s, exposure_state{}) << "name '" << name << "'";
     }
+}
+
+TEST_F(ExposureApplyTest, MemberIdsAreSetOrReplacedAndOutliveExposures) {
+    auto r = apply(5, SetMemberIdsEntry{{{members[0], "a"}, {members[1], "b"}}});
+    EXPECT_TRUE(r.changed);
+    EXPECT_FALSE(r.reconcile);
+    r = apply(6, SetMemberIdsEntry{{{members[1], "b2"}, {members[2], "c"}}});
+    EXPECT_TRUE(r.changed);
+    auto const ids = std::map< peer_id_t, std::string >{{members[0], "a"}, {members[1], "b2"}, {members[2], "c"}};
+    EXPECT_EQ(s.member_ids, ids);
+
+    expose_with_endpoints();
+    EXPECT_EQ(s.member_ids, ids);
+    apply(20, k_other);
+    EXPECT_EQ(s.member_ids, ids);
+    apply(21, RemExposureEntry{""});
+    exposure_state ids_only;
+    ids_only.member_ids = ids;
+    EXPECT_EQ(s, ids_only);
+}
+
+TEST_F(ExposureApplyTest, SetMemberIdsParsesOnlyWithDistinctNonEmptyIds) {
+    auto const ids = std::map< peer_id_t, std::string >{{members[0], "a"}, {members[1], "bb"}};
+    auto key = serialize_set_member_ids(ids);
+    auto const parse = [](std::vector< uint8_t > const& k) {
+        return parse_exposure_entry(CraftEntryType::SetMemberIds,
+                                    sisl::blob{k.data(), static_cast< uint32_t >(k.size())});
+    };
+    ASSERT_TRUE(parse(key));
+    EXPECT_EQ(std::get< SetMemberIdsEntry >(*parse(key)).ids,
+              (std::vector< std::pair< peer_id_t, std::string > >{ids.begin(), ids.end()}));
+    EXPECT_TRUE(is_exposure_entry(CraftEntryType::SetMemberIds));
+
+    auto trailing = key;
+    trailing.push_back(0);
+    EXPECT_FALSE(parse(trailing));
+    EXPECT_FALSE(parse(std::vector< uint8_t >(key.begin(), key.end() - 1)));
+    EXPECT_FALSE(parse(serialize_set_member_ids({})));
+    EXPECT_FALSE(parse(serialize_set_member_ids({{members[0], ""}})));
+    // The same member twice: the second record a copy of the first.
+    auto twice = serialize_set_member_ids({{members[0], "a"}});
+    twice[1] = 2;
+    auto const record = std::vector< uint8_t >(twice.begin() + sizeof(SetMemberIdsHeader), twice.end());
+    twice.insert(twice.end(), record.begin(), record.end());
+    EXPECT_FALSE(parse(twice));
 }
 
 TEST_F(ExposureApplyTest, AConcealOfAnotherClientOrOfNoExposureChangesNothing) {

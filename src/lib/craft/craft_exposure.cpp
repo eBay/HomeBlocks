@@ -20,10 +20,12 @@
 namespace homeblocks {
 
 namespace {
+// Version 2 appends the member ids; a state without any is written as version 1, which an older reader decodes.
 constexpr uint8_t k_image_version = 1;
+constexpr uint8_t k_image_version_member_ids = 2;
 
 // The image: this header, the client's name and address, then n_endpoints × (EndpointRecord, host, username,
-// password).
+// password); version 2 then a uint32_t count × (MemberIdRecord, id).
 #pragma pack(push, 1)
 struct ImageHeader {
     uint8_t version;
@@ -81,7 +83,7 @@ private:
 
 std::vector< uint8_t > encode_exposure_state(exposure_state const& s) {
     Writer w;
-    w.put(ImageHeader{.version = k_image_version,
+    w.put(ImageHeader{.version = s.member_ids.empty() ? k_image_version : k_image_version_member_ids,
                       .epoch = s.epoch,
                       .name_len = static_cast< uint16_t >(s.client.name.size()),
                       .addr_len = static_cast< uint16_t >(s.client.addr.size()),
@@ -100,13 +102,22 @@ std::vector< uint8_t > encode_exposure_state(exposure_state const& s) {
         w.put(std::string_view{ep.username});
         w.put(std::string_view{ep.password});
     }
+    if (!s.member_ids.empty()) {
+        w.put(static_cast< uint32_t >(s.member_ids.size()));
+        for (auto const& [member, id] : s.member_ids) {
+            MemberIdRecord r{.member = {}, .id_len = static_cast< uint16_t >(id.size())};
+            std::memcpy(r.member, &member, sizeof(r.member));
+            w.put(r);
+            w.put(std::string_view{id});
+        }
+    }
     return w.take();
 }
 
 std::optional< exposure_state > decode_exposure_state(uint8_t const* buf, size_t len) {
     Reader r{buf, len};
     ImageHeader h;
-    if (!r.get(h) || h.version != k_image_version) { return std::nullopt; }
+    if (!r.get(h) || (h.version != k_image_version && h.version != k_image_version_member_ids)) { return std::nullopt; }
     exposure_state s;
     s.epoch = h.epoch;
     if (!r.get(s.client.name, h.name_len) || !r.get(s.client.addr, h.addr_len)) { return std::nullopt; }
@@ -121,6 +132,18 @@ std::optional< exposure_state > decode_exposure_state(uint8_t const* buf, size_t
         peer_id_t member;
         std::memcpy(&member, e.member, sizeof(member));
         s.endpoints.emplace_hint(s.endpoints.end(), member, std::move(ep));
+    }
+    if (h.version == k_image_version_member_ids) {
+        uint32_t n_ids;
+        if (!r.get(n_ids) || n_ids == 0) { return std::nullopt; }
+        for (uint32_t i = 0; i < n_ids; ++i) {
+            MemberIdRecord m;
+            std::string id;
+            if (!r.get(m) || !r.get(id, m.id_len) || id.empty()) { return std::nullopt; }
+            peer_id_t member;
+            std::memcpy(&member, m.member, sizeof(member));
+            s.member_ids.emplace_hint(s.member_ids.end(), member, std::move(id));
+        }
     }
     if (!r.done()) { return std::nullopt; }
     if (s.exposed() ? s.client.name.empty() : !(s.client == exposure_client{}) || !s.endpoints.empty()) {
@@ -140,11 +163,25 @@ std::optional< ExposureEntry > parse_exposure_entry(CraftEntryType type, sisl::b
     case CraftEntryType::RemExposure:
         if (auto n = parse_rem_exposure(key)) { return ExposureEntry{RemExposureEntry{std::move(*n)}}; }
         break;
+    case CraftEntryType::SetMemberIds:
+        if (auto ids = parse_set_member_ids(key)) {
+            return ExposureEntry{
+                SetMemberIdsEntry{{std::make_move_iterator(ids->begin()), std::make_move_iterator(ids->end())}}};
+        }
+        break;
     default:
         break;
     }
     return std::nullopt;
 }
+
+namespace {
+void reset_keeping_member_ids(exposure_state& s) {
+    auto ids = std::move(s.member_ids);
+    s = exposure_state{};
+    s.member_ids = std::move(ids);
+}
+} // namespace
 
 ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEntry const& e) {
     struct Visitor {
@@ -153,7 +190,7 @@ ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEnt
 
         ExposureApplied operator()(exposure_client const& c) const {
             if (s.exposed() && s.client == c) { return {.changed = false, .reconcile = true}; }
-            s = exposure_state{};
+            reset_keeping_member_ids(s);
             s.epoch = static_cast< uint64_t >(lsn);
             s.client = c;
             return {.changed = true, .reconcile = true};
@@ -173,8 +210,19 @@ ExposureApplied apply_exposure_entry(exposure_state& s, int64_t lsn, ExposureEnt
         }
         ExposureApplied operator()(RemExposureEntry const& r) const {
             if (!s.exposed() || (!r.client_name.empty() && r.client_name != s.client.name)) { return {}; }
-            s = exposure_state{};
+            reset_keeping_member_ids(s);
             return {.changed = true};
+        }
+        ExposureApplied operator()(SetMemberIdsEntry const& e) const {
+            bool changed = false;
+            for (auto const& [member, id] : e.ids) {
+                auto& cur = s.member_ids[member];
+                if (cur != id) {
+                    cur = id;
+                    changed = true;
+                }
+            }
+            return {.changed = changed};
         }
     };
     return std::visit(Visitor{s, lsn}, e);

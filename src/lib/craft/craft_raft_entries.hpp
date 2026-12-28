@@ -21,6 +21,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -56,8 +57,8 @@
 //     the RAFT group; every member creates its local volume when it commits.
 //     Applied by the volume layer (the partition has no CraftReplDev before it).
 //
-//   AddExposure, AddEndpoint, RemExposure — the partition's exposure: the client it
-//     is exposed to and each member's endpoint for it. Proposed by any member;
+//   AddExposure, AddEndpoint, RemExposure, SetMemberIds — the partition's exposure: the client it
+//     is exposed to, each member's endpoint for it, and the caller's id of each member. Proposed by any member;
 //     applied by every replica.
 //
 //   DeleteVolume — deletes the partition: proposed by whichever member is asked (remove_volume), or by a failed
@@ -67,7 +68,8 @@
 // Wire layout:
 //   header blob → CraftEntryHeader  (type, request id)
 //   key blob    → SyncRSCommitLSNPayload | InternalLoginPayload | CreateVolumeHeader | LoginAbortedPayload |
-//                 AddExposureHeader | AddEndpointHeader | RemExposureHeader | DeleteVolumePayload
+//                 AddExposureHeader | AddEndpointHeader | RemExposureHeader | DeleteVolumePayload |
+//                 SetMemberIdsHeader
 //
 // Proposed through repl_dev::propose() as one message, the header followed by the key, which every member receives
 // as the header with an empty key: split_craft_message() splits it again.
@@ -91,7 +93,7 @@ namespace homeblocks {
 // RetainOwner and ReleaseOwner (11, 12) are a receiver's own pin (CraftReplDev::tend_own_pin()).
 ENUM(CraftEntryType, uint8_t, SyncRSCommitLSN = 0, InternalLogin = 1, CreateVolume = 2, LoginAborted = 3,
      RetainFrom = 4, AddExposure = 5, AddEndpoint = 6, RemExposure = 7, InternalLogout = 8, DeleteVolume = 9,
-     ReleaseRetain = 10, RetainOwner = 11, ReleaseOwner = 12);
+     ReleaseRetain = 10, RetainOwner = 11, ReleaseOwner = 12, SetMemberIds = 13);
 static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::InternalLogin) == 1 &&
                   static_cast< uint8_t >(CraftEntryType::CreateVolume) == 2 &&
@@ -104,7 +106,8 @@ static_assert(static_cast< uint8_t >(CraftEntryType::SyncRSCommitLSN) == 0 &&
                   static_cast< uint8_t >(CraftEntryType::DeleteVolume) == 9 &&
                   static_cast< uint8_t >(CraftEntryType::ReleaseRetain) == 10 &&
                   static_cast< uint8_t >(CraftEntryType::RetainOwner) == 11 &&
-                  static_cast< uint8_t >(CraftEntryType::ReleaseOwner) == 12,
+                  static_cast< uint8_t >(CraftEntryType::ReleaseOwner) == 12 &&
+                  static_cast< uint8_t >(CraftEntryType::SetMemberIds) == 13,
               "CraftEntryType values are persisted in the RAFT log: append new types, never reorder them");
 
 // ─── header blob ─────────────────────────────────────────────────────────────
@@ -618,6 +621,17 @@ struct RemExposureHeader {
     uint8_t version;
     uint16_t name_len;
 };
+
+// Followed by `count` × (MemberIdRecord, id_len id bytes).
+struct SetMemberIdsHeader {
+    static constexpr uint8_t VERSION{1};
+    uint8_t version;
+    uint16_t count;
+};
+struct MemberIdRecord {
+    uint8_t member[sizeof(boost::uuids::uuid)];
+    uint16_t id_len;
+};
 #pragma pack(pop)
 static_assert(sizeof(AddExposureHeader) == 1 + 2 * sizeof(uint16_t) && offsetof(AddExposureHeader, version) == 0 &&
                   offsetof(AddExposureHeader, name_len) == 1 && offsetof(AddExposureHeader, addr_len) == 3,
@@ -631,6 +645,12 @@ static_assert(sizeof(AddEndpointHeader) == 1 + sizeof(uint64_t) + sizeof(boost::
 static_assert(sizeof(RemExposureHeader) == 1 + sizeof(uint16_t) && offsetof(RemExposureHeader, version) == 0 &&
                   offsetof(RemExposureHeader, name_len) == 1,
               "RemExposureHeader's fields are persisted in this order: reordering them is a format change");
+static_assert(
+    sizeof(SetMemberIdsHeader) == 1 + sizeof(uint16_t) && offsetof(SetMemberIdsHeader, version) == 0 &&
+        offsetof(SetMemberIdsHeader, count) == 1 && sizeof(MemberIdRecord) == 16 + sizeof(uint16_t) &&
+        offsetof(MemberIdRecord, member) == 0 && offsetof(MemberIdRecord, id_len) == 16,
+    "SetMemberIdsHeader's and MemberIdRecord's fields are persisted in this order: reordering them is a format "
+    "change");
 
 namespace detail {
 template < typename Header >
@@ -742,6 +762,51 @@ inline std::optional< std::string > parse_rem_exposure(sisl::blob const& key) {
         key, [](RemExposureHeader const& h) { return std::array< uint16_t, 1 >{h.name_len}; });
     if (!p) { return std::nullopt; }
     return std::move(p->second[0]);
+}
+
+// The serializer takes at most UINT16_MAX ids, each within uint16_t and not empty: callers validate them first.
+inline std::vector< uint8_t > serialize_set_member_ids(std::map< peer_id_t, std::string > const& ids) {
+    size_t len = sizeof(SetMemberIdsHeader);
+    for (auto const& [member, id] : ids) {
+        len += sizeof(MemberIdRecord) + id.size();
+    }
+    std::vector< uint8_t > buf(len);
+    SetMemberIdsHeader const h{.version = SetMemberIdsHeader::VERSION, .count = static_cast< uint16_t >(ids.size())};
+    std::memcpy(buf.data(), &h, sizeof(h));
+    auto* tail = buf.data() + sizeof(h);
+    for (auto const& [member, id] : ids) {
+        MemberIdRecord r{.member = {}, .id_len = static_cast< uint16_t >(id.size())};
+        std::memcpy(r.member, &member, sizeof(r.member));
+        std::memcpy(tail, &r, sizeof(r));
+        tail += sizeof(r);
+        std::memcpy(tail, id.data(), id.size());
+        tail += id.size();
+    }
+    return buf;
+}
+
+// std::nullopt if the key doesn't parse, names no member, names one twice or gives one an empty id.
+inline std::optional< std::map< peer_id_t, std::string > > parse_set_member_ids(sisl::blob const& key) {
+    if (key.size() < sizeof(SetMemberIdsHeader)) { return std::nullopt; }
+    SetMemberIdsHeader h;
+    std::memcpy(&h, key.cbytes(), sizeof(h));
+    if (h.version != SetMemberIdsHeader::VERSION || h.count == 0) { return std::nullopt; }
+    std::map< peer_id_t, std::string > ids;
+    auto const* pos = key.cbytes() + sizeof(h);
+    auto const* const end = key.cbytes() + key.size();
+    for (uint16_t i = 0; i < h.count; ++i) {
+        MemberIdRecord r;
+        if (static_cast< size_t >(end - pos) < sizeof(r)) { return std::nullopt; }
+        std::memcpy(&r, pos, sizeof(r));
+        pos += sizeof(r);
+        if (r.id_len == 0 || static_cast< size_t >(end - pos) < r.id_len) { return std::nullopt; }
+        peer_id_t member;
+        std::memcpy(&member, r.member, sizeof(member));
+        if (!ids.try_emplace(member, reinterpret_cast< char const* >(pos), r.id_len).second) { return std::nullopt; }
+        pos += r.id_len;
+    }
+    if (pos != end) { return std::nullopt; }
+    return ids;
 }
 
 // `key` is persisted RAFT log data replayed on apply: whether it is a DeleteVolume key of this layout.

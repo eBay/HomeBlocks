@@ -2398,6 +2398,9 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
                 ->propose(sisl::blob{reinterpret_cast< uint8_t* >(&login_hdr), sizeof(login_hdr)}, as_blob(login)));
         ASSERT_TRUE(st) << st.error().message();
         ASSERT_TRUE(homeblocks::detail::sync_get(hb()->expose_volume(id, client)));
+        auto const ids = homeblocks::detail::sync_get(hb()->set_member_ids(
+            id, {{member_id(0), "replica-0"}, {member_id(1), "replica-1"}, {member_id(2), "replica-2"}}));
+        ASSERT_TRUE(ids) << ids.error().message();
     }
     if (holder) {
         auto vol = hb()->get_volume(id);
@@ -2431,7 +2434,7 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
         EXPECT_EQ(group(id)->get_replication_quorum().size(), 3u) << "nothing changed";
         bool started = false;
         auto const asked = wait_until([&] {
-            auto const st = homeblocks::detail::sync_get(hb()->replace_member(id, out, in));
+            auto const st = homeblocks::detail::sync_get(hb()->replace_member(id, out, in, "replica-3"));
             if (!st && st.error() == std::errc::operation_in_progress) started = true;
             if (!st) LOGINFO("replace_member: {}", st.error().message());
             return st.has_value();
@@ -2441,8 +2444,13 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
         auto const members = group(id)->get_replication_quorum();
         EXPECT_EQ(std::ranges::find(members, out), members.end()) << "member 0 left";
         EXPECT_NE(std::ranges::find(members, in), members.end()) << "member 3 joined";
+        auto const named = hb()->get_exposure(id);
+        ASSERT_TRUE(named);
+        auto const in_id = named->member_ids.find(in);
+        ASSERT_NE(in_id, named->member_ids.end()) << "named before the move answered OK";
+        EXPECT_EQ(in_id->second, "replica-3");
         // Asked again, as a resend after a lost reply: OK, on any member.
-        EXPECT_TRUE(homeblocks::detail::sync_get(hb()->replace_member(id, out, in)));
+        EXPECT_TRUE(homeblocks::detail::sync_get(hb()->replace_member(id, out, in, "replica-3")));
     }
     if (me() == 0) {
         EXPECT_TRUE(wait_until([&id] { return !hb()->get_volume(id) && group(id) == nullptr; }))
@@ -2459,13 +2467,20 @@ TEST_F(CraftVolumeMultiTest, AReplaceMovesAPartitionsMember) {
     }
     ASSERT_TRUE(sync());
 
-    // The members left drop member 0's endpoint, and member 3 publishes its own.
+    // The members left drop member 0's endpoint and id, and member 3 publishes its own endpoint; its id came with the
+    // group's log or snapshot.
     if (after) {
         EXPECT_TRUE(wait_until([&id, &out, &in, &client] {
             auto const s = hb()->get_exposure(id);
             return s && s->client == client && s->endpoints.size() == 3 && !s->endpoints.contains(out) &&
                 s->endpoints.contains(in);
         }));
+        auto const ids = std::map< peer_id_t, std::string >{
+            {member_id(1), "replica-1"}, {member_id(2), "replica-2"}, {in, "replica-3"}};
+        EXPECT_TRUE(wait_until([&id, &ids] {
+            auto const s = hb()->get_exposure(id);
+            return s && s->member_ids == ids;
+        })) << "member ids after the move";
     }
     ASSERT_TRUE(sync());
 
@@ -3115,7 +3130,7 @@ TEST_F(CraftVolumeMultiTest, AMoveThatCantAddItsMemberRollsBackAndAResendComplet
 
     if (me() == 1) {
         g_helper->set_flip_point("replace_member_add_member_failure", 1);
-        auto const failed = homeblocks::detail::sync_get(hb()->replace_member(id, out, in));
+        auto const failed = homeblocks::detail::sync_get(hb()->replace_member(id, out, in, "replica-in"));
         ASSERT_FALSE(failed);
         EXPECT_EQ(failed.error(), craft::make_error_condition(craft::craft_error::INTERNAL));
         auto const rd = group(id);
@@ -3132,6 +3147,8 @@ TEST_F(CraftVolumeMultiTest, AMoveThatCantAddItsMemberRollsBackAndAResendComplet
             auto const tasks = homestore::hs()->repl_service().list_replace_member_tasks();
             return tasks && tasks->empty();
         })) << "the task is cleaned";
+        auto const unnamed = hb()->get_exposure(id);
+        EXPECT_FALSE(unnamed && unnamed->member_ids.contains(in)) << "a member never added isn't named";
 
         // The resend starts it afresh, and completes it.
         EXPECT_TRUE(wait_until([&] {
